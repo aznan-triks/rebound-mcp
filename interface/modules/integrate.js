@@ -123,11 +123,14 @@ export async function rendrePanneauIntegrer(ctx) {
     integrerSelectedPort = ctxPort;
   }
   const targetPort = integrerSelectedPort || ctxPort || 0;
-  let snips = null;
+  let snips = null, lectureRatee = '';
   try { snips = await api('snippets' + (targetPort ? '?port=' + targetPort : '')); }
-  catch {
-    const u = (dernierMcp && dernierMcp.lien) || '';
-    const s = (dernierMcp && dernierMcp.lienSse) || '';
+  catch (e) {
+    lectureRatee = e.message || t('ui.err.request_failed');
+    // The last known link stands in only for the project it belongs to; the network settings are never guessed.
+    const connu = dernierMcp && (!targetPort || Number(dernierMcp.port) === Number(targetPort)) ? dernierMcp : {};
+    const u = connu.lien || '';
+    const s = connu.lienSse || '';
     const base = location.origin;
     snips = {
       mcpUrl: u,
@@ -156,6 +159,7 @@ export async function rendrePanneauIntegrer(ctx) {
     try { await navigator.clipboard.writeText(txt); animerCopie(btn); toast(t('ui.session.connect_copied')); }
     catch { toast(t('ui.studio.copy_failed'), true); }
   };
+  const rafraichir = () => rendrePanneauIntegrer(ctx);
 
   // Unified header: 4 category tabs + live project switcher
   const headBar = Object.assign(document.createElement('div'), { className: 'integrer-head-bar' });
@@ -167,6 +171,7 @@ export async function rendrePanneauIntegrer(ctx) {
   const activeProjects = allProjects.filter(p => p && p.active && p.port);
   if (integrerSelectedPort && activeProjects.length > 0 && !activeProjects.some(p => Number(p.port) === Number(integrerSelectedPort))) {
     integrerSelectedPort = Number(activeProjects[0].port || 0);
+    return rendrePanneauIntegrer(ctx);   // the answer above was about the stopped project
   }
 
   const projSwitchWrap = Object.assign(document.createElement('div'), { className: 'integrer-proj-switch' });
@@ -244,7 +249,7 @@ export async function rendrePanneauIntegrer(ctx) {
         bBridge.addEventListener('click', () => showCat(1)); acts.append(bBridge);
       }
       const openA = Object.assign(document.createElement('a'), { className: 'mini-btn', href: cli.url, target: '_blank', rel: 'noopener', textContent: '↗', title: cli.label });
-      if (hasLink) openA.addEventListener('click', () => { navigator.clipboard.writeText(snips.mcpUrl).then(() => toast(t('ui.session.connect_copied'))).catch(() => {}); });
+      if (hasLink) openA.addEventListener('click', () => { navigator.clipboard.writeText(snips.mcpUrl).then(() => toast(t('ui.session.connect_copied'))).catch(() => toast(t('ui.studio.copy_failed'), true)); });
       acts.append(openA); card.append(badge, meta, acts); webGrid.append(card);
     }
     webSection.append(webGrid); wrap.append(webSection);
@@ -304,6 +309,17 @@ export async function rendrePanneauIntegrer(ctx) {
     const GEM_ORIGIN = 'https://' + 'gemini.google.com';
     const wrap = Object.assign(document.createElement('div'), { className: 'integrer-stack ais-flow' });
     let lastStatus = null;
+    // Every action answers: a refused or lost one is said, and the controls go back to what is really saved.
+    const agir = async corps => {
+      const r = await api('action', corps).catch(e => ({ ok: false, error: e.message }));
+      const rate = !r || r.ok === false;
+      paintStatus((r && r.status) || (rate ? lastStatus : null), rate);
+      if (!rate) return r;
+      const msg = (r && (r.error || r.message)) || t('ui.err.request_failed');
+      dErr.textContent = msg; dErr.hidden = false;
+      toast(msg, true);
+      return null;
+    };
 
     // STEP 1: Browser Status & Connection
     const step1 = Object.assign(document.createElement('section'), { className: 'ais-step' });
@@ -330,16 +346,10 @@ export async function rendrePanneauIntegrer(ctx) {
     const bLaunch = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.integrate.aistudio_launch_btn') });
     const bDisc = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn danger', hidden: true, textContent: t('ui.integrate.aistudio_disconnect_btn') });
     bOpenExt.addEventListener('click', async () => {
-      try {
-        const r = await api('action', { nom: 'aistudio-open-ext-dir' });
-        if (r && r.ok) toast(t('ui.integrate.ais_open_ext_ok'));
-      } catch { /* ignore */ }
+      if (await agir({ nom: 'aistudio-open-ext-dir' })) toast(t('ui.integrate.ais_open_ext_ok'));
     });
     bOpenFirefoxExt.addEventListener('click', async () => {
-      try {
-        const r = await api('action', { nom: 'aistudio-open-firefox-ext-dir' });
-        if (r && r.ok) toast(t('ui.integrate.ais_open_firefox_ok'));
-      } catch { /* ignore */ }
+      if (await agir({ nom: 'aistudio-open-firefox-ext-dir' })) toast(t('ui.integrate.ais_open_firefox_ok'));
     });
     bInstallUserscript.addEventListener('click', () => {
       window.open(userscriptInstallUrl, '_blank', 'noopener');
@@ -372,11 +382,8 @@ export async function rendrePanneauIntegrer(ctx) {
       btn.addEventListener('click', async () => {
         if (lastStatus && lastStatus.connected && surfName) {
           btn.disabled = true;
-          try {
-            const r = await api('action', { nom: 'aistudio-open-surface', surface: surfName });
-            if (r && r.status) paintStatus(r.status);
-            toast(r && r.ok ? t('ui.integrate.aistudio_surface_opened') : ((r && r.error) || 'Error'), !(r && r.ok));
-          } finally { btn.disabled = false; }
+          if (await agir({ nom: 'aistudio-open-surface', surface: surfName })) toast(t('ui.integrate.aistudio_surface_opened'));
+          btn.disabled = false;
         } else { window.open(fallbackUrl, '_blank', 'noopener'); }
       });
       card.append(top, desc, ptsList, btn);
@@ -404,7 +411,7 @@ export async function rendrePanneauIntegrer(ctx) {
     let currentMode = 'full_auto';
     const modeDefs = [
       { id: 'full_auto', label: t('ui.integrate.aistudio_mode_full'), sub: t('ui.integrate.ais_mode_full_sub') },
-      { id: 'read_auto', label: 'Read Auto', sub: t('ui.integrate.ais_mode_read_sub') },
+      { id: 'read_auto', label: t('ui.integrate.ais_mode_read'), sub: t('ui.integrate.ais_mode_read_sub') },
       { id: 'manual', label: t('ui.integrate.aistudio_mode_manual'), sub: t('ui.integrate.ais_mode_manual_sub') },
     ];
     const modeGrid = Object.assign(document.createElement('div'), { className: 'ais-mode-grid', role: 'group', 'aria-label': t('ui.integrate.aistudio_mode_label') });
@@ -491,11 +498,8 @@ export async function rendrePanneauIntegrer(ctx) {
       b.addEventListener('click', async () => {
         if (lastStatus && lastStatus.connected) {
           b.disabled = true;
-          try {
-            const r = await api('action', { nom: 'aistudio-open-surface', surface: surf });
-            if (r && r.status) paintStatus(r.status);
-            toast(r && r.ok ? t('ui.integrate.aistudio_surface_opened') : ((r && r.error) || 'Error'), !(r && r.ok));
-          } finally { b.disabled = false; }
+          if (await agir({ nom: 'aistudio-open-surface', surface: surf })) toast(t('ui.integrate.aistudio_surface_opened'));
+          b.disabled = false;
         } else { window.open(fallbackUrl, '_blank', 'noopener'); }
       });
       return b;
@@ -555,26 +559,21 @@ export async function rendrePanneauIntegrer(ctx) {
       const tasks = swTa.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
       if (!tasks.length) { toast(t('ui.integrate.aistudio_swarm_empty'), true); return; }
       bSwarmGo.disabled = true;
-      try {
-        const r = await api('action', { nom: 'aistudio-swarm-spawn', project: activeProjDir ? nomDossier(activeProjDir) : '', tasks, useWorktrees: !!swWtCb.checked, openCompare: !!swCmpCb.checked });
-        if (r && r.status) paintStatus(r.status);
-        toast(r && r.ok ? t('ui.integrate.aistudio_swarm_ok', { count: String((r.result && r.result.count) || tasks.length) }) : ((r && r.error) || 'Error'), !(r && r.ok));
-      } finally { bSwarmGo.disabled = false; }
+      // The full path: two projects may share a folder name.
+      const r = await agir({ nom: 'aistudio-swarm-spawn', project: activeProjDir || '', tasks, useWorktrees: !!swWtCb.checked, openCompare: !!swCmpCb.checked });
+      if (r) toast(t('ui.integrate.aistudio_swarm_ok', { count: String((r.result && r.result.count) || tasks.length) }));
+      bSwarmGo.disabled = false;
     });
     bSwarmStop.addEventListener('click', () => {
       confirmAction(t('ui.confirm.aistudio_swarm_stop'), async () => {
         bSwarmStop.disabled = true;
-        try { const r = await api('action', { nom: 'aistudio-swarm-stop' }); if (r && r.status) paintStatus(r.status); toast(t('ui.integrate.aistudio_swarm_stopped')); }
-        finally { bSwarmStop.disabled = false; }
+        if (await agir({ nom: 'aistudio-swarm-stop' })) toast(t('ui.integrate.aistudio_swarm_stopped'));
+        bSwarmStop.disabled = false;
       });
     });
 
     const saveBridgePresets = async () => {
-      try {
-        const r = await api('action', { nom: 'aistudio-prefs', bridgeSettings: { mode: currentMode || 'full_auto', maxConsecutiveTurns: Number(currentTurns), turnDelayMs: Number(delaySel.value), resultBudgetChars: Number(budgetSel.value), virtualCursor: !!vcOpt.cb.checked, autoSubmitSeed: !!asOpt.cb.checked, autoPilot: !!apOpt.cb.checked, autoMaxOutput: !!autoMaxOpt.cb.checked, autoRetryErrors: !!autoRetryOpt.cb.checked, autoWrapUpEnabled: !!autoWrapOpt.cb.checked, hideRemoteDebuggingBanner: !!hbCb.checked } });
-        if (r && r.status) paintStatus(r.status);
-        toast(t('ui.integrate.aistudio_presets_saved'));
-      } catch { /* ignore */ }
+      if (await agir({ nom: 'aistudio-prefs', bridgeSettings: { mode: currentMode || 'full_auto', maxConsecutiveTurns: Number(currentTurns), turnDelayMs: Number(delaySel.value), resultBudgetChars: Number(budgetSel.value), virtualCursor: !!vcOpt.cb.checked, autoSubmitSeed: !!asOpt.cb.checked, autoPilot: !!apOpt.cb.checked, autoMaxOutput: !!autoMaxOpt.cb.checked, autoRetryErrors: !!autoRetryOpt.cb.checked, autoWrapUpEnabled: !!autoWrapOpt.cb.checked, hideRemoteDebuggingBanner: !!hbCb.checked } })) toast(t('ui.integrate.aistudio_presets_saved'));
     };
     for (const el of [delaySel, budgetSel, vcOpt.cb, asOpt.cb, apOpt.cb, autoMaxOpt.cb, autoRetryOpt.cb, autoWrapOpt.cb, hbCb]) el.addEventListener('change', saveBridgePresets);
 
@@ -636,11 +635,10 @@ export async function rendrePanneauIntegrer(ctx) {
           const next = new Set(currentAutoLink);
           if (alCb.checked) next.add(row.fam); else next.delete(row.fam);
           currentAutoLink = [...next];
-          try {
-            const r = await api('action', { nom: 'aistudio-prefs', browser: bSel.value || 'auto', persistent: !!pCb.checked, autoApproveCdpPrompt: !!aaCb.checked, autoLinkBrowsers: currentAutoLink });
-            if (r && r.status) paintStatus(r.status);
-            if (alCb.checked && row.ready && !row.connected) { const cr = await api('action', { nom: 'aistudio-connect', browser: row.fam, autoOpen: false, persistent: true, autoApproveCdpPrompt: !!aaCb.checked }); if (cr && cr.status) paintStatus(cr.status); }
-          } catch { /* ignore */ }
+          const relier = alCb.checked && row.ready && !row.connected;
+          if (await agir({ nom: 'aistudio-prefs', browser: bSel.value || 'auto', persistent: !!pCb.checked, autoApproveCdpPrompt: !!aaCb.checked, autoLinkBrowsers: currentAutoLink }) && relier) {
+            await agir({ nom: 'aistudio-connect', browser: row.fam, autoOpen: false, persistent: true, autoApproveCdpPrompt: !!aaCb.checked });
+          }
         });
         alLbl.append(alCb, Object.assign(document.createElement('span'), { textContent: t('ui.integrate.ais_browser_auto_short') }));
         right.append(alLbl);
@@ -649,13 +647,18 @@ export async function rendrePanneauIntegrer(ctx) {
           bDiscOne.addEventListener('click', () => {
             confirmAction(t('ui.confirm.aistudio_disconnect', { target: row.name }), async () => {
               bDiscOne.disabled = true;
-              try { const r = await api('action', { nom: 'aistudio-disconnect', browser: row.connKey || row.fam }); if (r && r.status) paintStatus(r.status); } finally { bDiscOne.disabled = false; }
+              await agir({ nom: 'aistudio-disconnect', browser: row.connKey || row.fam });
+              bDiscOne.disabled = false;
             });
           });
           right.append(bDiscOne);
         } else if (row.ready) {
           const bConnOne = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.aistudio_connect_one') });
-          bConnOne.addEventListener('click', async () => { bConnOne.disabled = true; try { const r = await api('action', { nom: 'aistudio-connect', browser: row.fam, autoOpen: false, persistent: !!pCb.checked || autoLinkSet.has(row.fam), autoApproveCdpPrompt: !!aaCb.checked }); if (r && r.status) paintStatus(r.status); if (r && !r.ok) toast((r && r.error) || 'Connection failed', true); } finally { bConnOne.disabled = false; } });
+          bConnOne.addEventListener('click', async () => {
+            bConnOne.disabled = true;
+            await agir({ nom: 'aistudio-connect', browser: row.fam, autoOpen: false, persistent: !!pCb.checked || autoLinkSet.has(row.fam), autoApproveCdpPrompt: !!aaCb.checked });
+            bConnOne.disabled = false;
+          });
           right.append(bConnOne);
         } else {
           hasInactive = true;
@@ -684,7 +687,9 @@ export async function rendrePanneauIntegrer(ctx) {
       dWins.append(list);
     };
 
-    const syncBrowserSelect = (st) => {
+    // `force` also repaints the control that has the focus: after a failed save it shows a value nobody kept.
+    const syncBrowserSelect = (st, force = false) => {
+      const libre = el => force || document.activeElement !== el;
       const installed = Array.isArray(st.installedBrowsers) ? st.installedBrowsers : [];
       const det = Array.isArray(st.detectedBrowsers) ? st.detectedBrowsers : [];
       const wanted = st.selectedBrowser || bSel.value || 'auto';
@@ -708,29 +713,34 @@ export async function rendrePanneauIntegrer(ctx) {
       const sig = opts.map(o => o.v + ':' + o.l).join('|');
       if (bSel.dataset.sig !== sig) { bSel.dataset.sig = sig; bSel.replaceChildren(...opts.map(o => new Option(o.l, o.v))); }
       if ([...bSel.options].some(o => o.value === wanted)) bSel.value = wanted;
-      if (typeof st.persistent === 'boolean' && document.activeElement !== pCb) pCb.checked = st.persistent;
-      if (typeof st.autoApproveCdpPrompt === 'boolean' && document.activeElement !== aaCb) aaCb.checked = st.autoApproveCdpPrompt;
-      if (typeof st.hideRemoteDebuggingBanner === 'boolean' && document.activeElement !== hbCb) hbCb.checked = st.hideRemoteDebuggingBanner;
+      if (typeof st.persistent === 'boolean' && libre(pCb)) pCb.checked = st.persistent;
+      if (typeof st.autoApproveCdpPrompt === 'boolean' && libre(aaCb)) aaCb.checked = st.autoApproveCdpPrompt;
+      if (typeof st.hideRemoteDebuggingBanner === 'boolean' && libre(hbCb)) hbCb.checked = st.hideRemoteDebuggingBanner;
       const bs = st.bridgeSettings;
       if (bs && typeof bs === 'object') {
         if (bs.mode) setModeUi(bs.mode);
-        if (typeof bs.maxConsecutiveTurns === 'number') setTurnsUi(bs.maxConsecutiveTurns);
-        if (typeof bs.turnDelayMs === 'number' && document.activeElement !== delaySel) { const dStr = String(bs.turnDelayMs); if (![...delaySel.options].some(o => o.value === dStr)) delaySel.add(new Option(t('ui.integrate.aistudio_delay_label') + ': ' + dStr + 'ms', dStr)); delaySel.value = dStr; }
-        if (typeof bs.resultBudgetChars === 'number' && document.activeElement !== budgetSel) { const bStr = String(bs.resultBudgetChars); if (![...budgetSel.options].some(o => o.value === bStr)) budgetSel.add(new Option(t('ui.integrate.aistudio_budget_label') + ': ' + Math.round(bs.resultBudgetChars / 1000) + 'k', bStr)); budgetSel.value = bStr; }
-        if (typeof bs.virtualCursor === 'boolean' && document.activeElement !== vcOpt.cb) vcOpt.cb.checked = bs.virtualCursor;
-        if (typeof bs.autoSubmitSeed === 'boolean' && document.activeElement !== asOpt.cb) asOpt.cb.checked = bs.autoSubmitSeed;
-        if (typeof bs.autoPilot === 'boolean' && document.activeElement !== apOpt.cb) apOpt.cb.checked = bs.autoPilot;
-        if (typeof bs.autoMaxOutput === 'boolean' && document.activeElement !== autoMaxOpt.cb) autoMaxOpt.cb.checked = bs.autoMaxOutput;
-        if (typeof bs.autoRetryErrors === 'boolean' && document.activeElement !== autoRetryOpt.cb) autoRetryOpt.cb.checked = bs.autoRetryErrors;
-        if (typeof bs.autoWrapUpEnabled === 'boolean' && document.activeElement !== autoWrapOpt.cb) autoWrapOpt.cb.checked = bs.autoWrapUpEnabled;
-        if (typeof bs.hideRemoteDebuggingBanner === 'boolean' && document.activeElement !== hbCb) hbCb.checked = bs.hideRemoteDebuggingBanner;
+        if (typeof bs.maxConsecutiveTurns === 'number') setTurnsUi(bs.maxConsecutiveTurns, force);
+        if (typeof bs.turnDelayMs === 'number' && libre(delaySel)) { const dStr = String(bs.turnDelayMs); if (![...delaySel.options].some(o => o.value === dStr)) delaySel.add(new Option(t('ui.integrate.aistudio_delay_label') + ': ' + dStr + 'ms', dStr)); delaySel.value = dStr; }
+        if (typeof bs.resultBudgetChars === 'number' && libre(budgetSel)) { const bStr = String(bs.resultBudgetChars); if (![...budgetSel.options].some(o => o.value === bStr)) budgetSel.add(new Option(t('ui.integrate.aistudio_budget_label') + ': ' + Math.round(bs.resultBudgetChars / 1000) + 'k', bStr)); budgetSel.value = bStr; }
+        if (typeof bs.virtualCursor === 'boolean' && libre(vcOpt.cb)) vcOpt.cb.checked = bs.virtualCursor;
+        if (typeof bs.autoSubmitSeed === 'boolean' && libre(asOpt.cb)) asOpt.cb.checked = bs.autoSubmitSeed;
+        if (typeof bs.autoPilot === 'boolean' && libre(apOpt.cb)) apOpt.cb.checked = bs.autoPilot;
+        if (typeof bs.autoMaxOutput === 'boolean' && libre(autoMaxOpt.cb)) autoMaxOpt.cb.checked = bs.autoMaxOutput;
+        if (typeof bs.autoRetryErrors === 'boolean' && libre(autoRetryOpt.cb)) autoRetryOpt.cb.checked = bs.autoRetryErrors;
+        if (typeof bs.autoWrapUpEnabled === 'boolean' && libre(autoWrapOpt.cb)) autoWrapOpt.cb.checked = bs.autoWrapUpEnabled;
+        if (typeof bs.hideRemoteDebuggingBanner === 'boolean' && libre(hbCb)) hbCb.checked = bs.hideRemoteDebuggingBanner;
       }
     };
 
-    const paintStatus = (st) => {
+    // Before the first status the controls show defaults, not the saved settings: touching one would save them all.
+    const reglagesPont = [bSel, pCb, aaCb, hbCb, delaySel, budgetSel, turnsInput, ...modeBtns.values(), ...turnBtns.values(), ...[vcOpt, asOpt, apOpt, autoMaxOpt, autoRetryOpt, autoWrapOpt].map(o => o.cb)];
+    for (const el of reglagesPont) el.disabled = true;
+
+    const paintStatus = (st, force = false) => {
       if (!st) return;
       lastStatus = st;
-      syncBrowserSelect(st); renderBrowserDiag(st); renderAttachedTabs(st);
+      for (const el of reglagesPont) el.disabled = false;
+      syncBrowserSelect(st, force); renderBrowserDiag(st); renderAttachedTabs(st);
       if (st.connected) {
         const tel = st.telemetry || {};
         const used = Number(tel.totalTokens || 0);
@@ -770,19 +780,18 @@ export async function rendrePanneauIntegrer(ctx) {
       }
       dErr.textContent = st.error || ''; dErr.hidden = !st.error;
     };
-    const refreshDirect = async () => { try { paintStatus(await api('aistudio/status')); } catch { dState.textContent = t('ui.integrate.aistudio_status_idle'); } };
-    const savePrefsOnly = () => { api('action', { nom: 'aistudio-prefs', browser: bSel.value || 'auto', persistent: !!pCb.checked, autoApproveCdpPrompt: !!aaCb.checked, autoLinkBrowsers: currentAutoLink }).then(r => { if (r && r.status) paintStatus(r.status); }).catch(() => {}); };
+    const refreshDirect = async () => {
+      try { paintStatus(await api('aistudio/status')); }
+      catch (e) { dState.textContent = t('ui.integrate.aistudio_status_idle'); dErr.textContent = e.message; dErr.hidden = false; }
+    };
+    const savePrefsOnly = () => agir({ nom: 'aistudio-prefs', browser: bSel.value || 'auto', persistent: !!pCb.checked, autoApproveCdpPrompt: !!aaCb.checked, autoLinkBrowsers: currentAutoLink });
     bSel.addEventListener('change', savePrefsOnly); bRefWins.addEventListener('click', () => refreshDirect()); pCb.addEventListener('change', savePrefsOnly); aaCb.addEventListener('change', savePrefsOnly);
     const runDirectAction = async (nom, browserOverride = null) => {
       bAttach.disabled = true; bLaunch.disabled = true; bDisc.disabled = true; dErr.hidden = true;
-      try {
-        const browserArg = browserOverride !== null ? browserOverride : (bSel.value || 'auto');
-        const r = await api('action', { nom, browser: browserArg, autoOpen: false, persistent: !!pCb.checked, autoApproveCdpPrompt: !!aaCb.checked });
-        if (r && r.status) paintStatus(r.status);
-        if (r && r.ok) toast(nom === 'aistudio-disconnect' ? t('ui.integrate.aistudio_disconnected_toast') : t('ui.integrate.aistudio_connected_toast'));
-        else { const errMsg = (r && (r.error || r.message)) || 'Connection failed'; dErr.textContent = errMsg; dErr.hidden = false; toast(errMsg, true); }
-      } catch (e) { const errMsg = e && e.message ? e.message : String(e); dErr.textContent = errMsg; dErr.hidden = false; toast(errMsg, true); }
-      finally { bAttach.disabled = false; bLaunch.disabled = false; bDisc.disabled = false; }
+      const browserArg = browserOverride !== null ? browserOverride : (bSel.value || 'auto');
+      const r = await agir({ nom, browser: browserArg, autoOpen: false, persistent: !!pCb.checked, autoApproveCdpPrompt: !!aaCb.checked });
+      if (r) toast(nom === 'aistudio-disconnect' ? t('ui.integrate.aistudio_disconnected_toast') : t('ui.integrate.aistudio_connected_toast'));
+      bAttach.disabled = false; bLaunch.disabled = false; bDisc.disabled = false;
     };
     bAttach.addEventListener('click', () => runDirectAction('aistudio-connect'));
     bLaunch.addEventListener('click', () => runDirectAction('aistudio-launch'));
@@ -805,10 +814,7 @@ export async function rendrePanneauIntegrer(ctx) {
     const ffHint = Object.assign(document.createElement('p'), { className: 'aide doux', textContent: aiStudioFirefoxHint });
     const ffBtn = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.integrate.ais_open_firefox_btn') });
     ffBtn.addEventListener('click', async () => {
-      try {
-        const r = await api('action', { nom: 'aistudio-open-firefox-ext-dir' });
-        if (r && r.ok) toast(t('ui.integrate.ais_open_firefox_ok'));
-      } catch { /* ignore */ }
+      if (await agir({ nom: 'aistudio-open-firefox-ext-dir' })) toast(t('ui.integrate.ais_open_firefox_ok'));
     });
     ffHead.append(ffHint, ffBtn);
     const tmHead = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
@@ -834,7 +840,7 @@ export async function rendrePanneauIntegrer(ctx) {
         const code = await r.text();
         await copyText(code, tmCopy);
       } catch (e) {
-        toast((e && e.message) || 'Copy failed', true);
+        toast((e && e.message) || t('ui.studio.copy_failed'), true);
       } finally {
         tmCopy.disabled = false;
       }
@@ -897,6 +903,7 @@ export async function rendrePanneauIntegrer(ctx) {
     }
     composeWrap.append(checks);
 
+    if (!lectureRatee && !allProjects.some(p => p.slug === st.project)) st.project = '';   // removed since it was chosen
     const projOpts = [['', t('ui.integrate.project_auto')]];
     for (const p of allProjects) projOpts.push([p.slug, `${p.name} (/${p.slug})`]);
     const projSel = mkSelect(t('ui.integrate.project_label'), projOpts, st.project, v => { st.project = v; });
@@ -1102,6 +1109,7 @@ export async function rendrePanneauIntegrer(ctx) {
   let serversNetOpen = false;
   let serversRestartRequired = false;
   const renderServersPane = () => {
+    if (lectureRatee) { catBody.replaceChildren(); return; }   // nothing read: nothing to save, generate or revoke
     const wrap = Object.assign(document.createElement('div'), { className: 'integrer-stack' });
     const portNum = snips.uiConfiguredPort || snips.uiPort || 9490;
     const roTok = snips.readOnlyToken || 'YOUR_READONLY_TOKEN';
@@ -1174,14 +1182,15 @@ export async function rendrePanneauIntegrer(ctx) {
     const restartHint = Object.assign(document.createElement('small'), { className: 'doux', hidden: !serversRestartRequired, textContent: t('ui.integrate.net_restart_hint') });
     bSaveNet.addEventListener('click', async () => {
       const parsedPort = Number(fPort.inp.value === '' ? 0 : fPort.inp.value);
-      const r = await api('action', {
-        nom: 'sauver-embed-config',
-        port: Number.isFinite(parsedPort) ? parsedPort : -1,
-        host: fHost.inp.value.trim() || '127.0.0.1',
-        embedOrigins: fEmbed.inp.value,
-        corsOrigins: fCors.inp.value,
-        allowedHosts: fHosts.inp.value,
-      }).catch(e => ({ ok: false, message: e.message }));
+      // Only what was changed: the other fields may show values given on the command line for this run.
+      const corps = { nom: 'sauver-embed-config' };
+      if (parsedPort !== Number(snips.uiConfiguredPort || 0)) corps.port = Number.isFinite(parsedPort) ? parsedPort : -1;
+      const hote = fHost.inp.value.trim() || '127.0.0.1';
+      if (hote !== (snips.uiHost || '127.0.0.1')) corps.host = hote;
+      for (const [cle, champ] of [['embedOrigins', fEmbed], ['corsOrigins', fCors], ['allowedHosts', fHosts]]) {
+        if (champ.inp.value !== String(snips[cle] || "")) corps[cle] = champ.inp.value;
+      }
+      const r = await api('action', corps).catch(e => ({ ok: false, message: e.message }));
       toast(r.message || 'OK', !r.ok);
       if (r.ok) {
         snips.uiConfiguredPort = Number(fPort.inp.value || 0);
@@ -1293,6 +1302,13 @@ export async function rendrePanneauIntegrer(ctx) {
   headBar.append(catRow);
   if (projSwitchWrap.childNodes.length) headBar.append(projSwitchWrap);
   cont.replaceChildren(headBar, catBody);
+  if (lectureRatee) {
+    const bRelire = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.integrate.retry') });
+    bRelire.addEventListener('click', rafraichir);
+    const avis = Object.assign(document.createElement('p'), { className: 'alerte integrer-echec', textContent: t('ui.integrate.load_failed', { err: lectureRatee }) + ' ' });
+    avis.append(bRelire);
+    headBar.after(avis);
+  }
   showCat(integrerCatActive);
 }
 

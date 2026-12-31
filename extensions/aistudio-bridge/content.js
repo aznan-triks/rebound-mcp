@@ -69,8 +69,11 @@
   window.__reboundAiStudioBridgeTransport = transportKind;
 
   let dead = false;
+  // Chrome clears runtime.id in the pages of an extension that was reloaded: this copy is then an orphan.
+  const readRuntimeId = () => (typeof chrome !== 'undefined' && chrome && chrome.runtime && chrome.runtime.id) || '';
+  const hadRuntimeId = transportKind === 'ext' && Boolean(readRuntimeId());
   function isOwnerActive() {
-    if (dead) return false;
+    if (dead || (hadRuntimeId && !readRuntimeId())) return false;
     if (docRoot && docRoot.dataset && docRoot.dataset.reboundAistudioOwner && docRoot.dataset.reboundAistudioOwner !== instanceId) {
       return false;
     }
@@ -294,6 +297,14 @@
   let lastSyncedChatTitle = '';
   let lastTitleCheckAt = 0;
   let pendingManual = null; // { calls, turnId, turnSig }
+  let pendingSend = null; // { text, media, native }: tool results waiting for a free chat box
+  let ownComposerText = ''; // last text Rebound wrote in the chat box: anything else there is the user's draft
+  // Conversation identity. Any change of conversation raises execSeq, which cancels whatever was started before it.
+  let conversationId = newConversationId();
+  let generationSeen = false; // an answer was written in this conversation while we watched: before that, all is history
+  let threadAnchor = null; // { first, last, text }: what identifies a chat that has no address yet (/new_chat)
+  let saveCheckUntil = 0; // after /new_chat got its address, the page may still draw the previous conversation
+  let injectAttemptKey = '';
   const notifiedAskTurnSigs = new Set();
 
   function isUserDictatingInAiStudio() {
@@ -1525,7 +1536,8 @@
     if (!targetConfig.key) return;
     const configChanged = Boolean(lastInjection.configKey && lastInjection.configKey !== targetConfig.key);
     if (lastInjection.url === location.href && !configChanged) return;
-    if (configChanged) injectAttemptsForUrl = 0;
+    if (configChanged && injectAttemptKey !== targetConfig.key) injectAttemptsForUrl = 0;
+    injectAttemptKey = targetConfig.key;
     if (injectAttemptsForUrl >= 6) return;
     const ta = findSystemInstructionsTextarea();
     if (!configChanged && ta && typeof P.doesInstructionMatchConfig === 'function') {
@@ -1677,12 +1689,75 @@
     }
   }
 
+  function readComposerText(el) {
+    if (!el) return '';
+    return (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT')
+      ? String(el.value || '')
+      : String(el.innerText || el.textContent || '');
+  }
+
+  const squash = s => String(s || '').replace(/\s+/g, '');
+
+  // Why Rebound must not write in the chat box now: 'generating', 'draft' (the user's own text) or ''.
+  function composerBusy() {
+    if (isGenerating()) return 'generating';
+    const cur = squash(readComposerText(findPromptInput()));
+    return cur && cur !== squash(ownComposerText) ? 'draft' : '';
+  }
+
+  // Sends tool results, or keeps them until the chat box is free. Returns true once really sent.
+  async function sendOrHold(item) {
+    const seq = execSeq;
+    let sent = false;
+    if (!composerBusy()) {
+      sent = item.native ? item.native() : await submitPromptToAiStudio(item.text, item.media);
+    }
+    if (seq !== execSeq) return false; // stopped, or another conversation is open
+    if (sent) {
+      consecutiveAutoTurns += 1;
+      return true;
+    }
+    const busy = composerBusy();
+    if (busy) {
+      if (!pendingSend) {
+        showToast(busy === 'draft'
+          ? 'Your text is in the chat box: Rebound will send its message once you have sent or cleared it.'
+          : 'Rebound will send its message when the current answer ends.', false);
+      }
+      pendingSend = item;
+    } else {
+      showToast('Failed to submit Rebound\'s message to the AI Studio composer — click Run manually.', true);
+      addLog({ kind: 'error', label: 'Failed to submit results to AI Studio composer', ok: false });
+    }
+    renderUI();
+    return false;
+  }
+
   async function submitPromptToAiStudio(text, mediaItems) {
     const input = findPromptInput();
     if (!input) {
       showToast('Could not locate AI Studio chat input box.', true);
       return false;
     }
+    const busy = composerBusy();
+    if (busy) {
+      showToast(busy === 'draft'
+        ? 'Not sent: the chat box contains your own text. Send or clear it first.'
+        : 'Not sent: an answer is being written. Try again when it ends.', true);
+      return false;
+    }
+    const seq = execSeq;
+    const cancelled = () => {
+      syncConversation();
+      return seq !== execSeq || !isOwnerActive();
+    };
+    if (!generationSeen) markTurnsSeen();
+    if (threadState() === 'empty') {
+      // A chat without address lost its turns: redrawn, or replaced by "New chat"?
+      await waitForCondition(() => threadState() !== 'empty', 1500);
+      syncConversation(true);
+    }
+    if (cancelled()) return false;
     if (mediaItems && mediaItems.length) {
       const res = await attachImagesToComposer(input, mediaItems);
       addLog({
@@ -1692,28 +1767,46 @@
       });
       if (!res.attached) {
         text += `\n[rebound-mcp: ${mediaItems.length} attachment(s) from the tools could not be attached in this browser.]`;
+      } else {
+        mediaItems.length = 0; // already in the chat box: a later try must not add them again
       }
+      if (cancelled() || composerBusy()) return false;
     }
     const normalizeComposerText = s => String(s || '').replace(/\r\n?/g, '\n').trim();
     const normalizedTarget = normalizeComposerText(text);
     const initialTurnsCount = findModelTurns().length;
     const getActiveInput = () => (input && input.isConnected ? input : findPromptInput());
-    const readInputText = () => {
-      const el = getActiveInput();
-      if (!el) return '';
-      return (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT')
-        ? String(el.value || '')
-        : String(el.innerText || el.textContent || '');
-    };
+    const readInputText = () => readComposerText(getActiveInput());
     let hadWrittenText = false;
-    const didSubmit = () => {
+    const hasLeft = () => {
       if (isGenerating()) return true;
       if (findModelTurns().length > initialTurnsCount) return true;
-      const cur = normalizeComposerText(readInputText());
+      const cur = squash(readInputText());
       if (!cur) return hadWrittenText;
-      return cur !== normalizedTarget && !cur.startsWith(normalizedTarget.slice(0, 80));
+      return !cur.includes(squash(normalizedTarget).slice(0, 80));
+    };
+    const didSubmit = () => {
+      if (!hasLeft()) return false;
+      ownComposerText = '';
+      generationSeen = true;
+      rememberThread();
+      return true;
+    };
+    // Checked before every click or key that sends: STOP, another conversation, or words added by the user.
+    const mustNotSend = () => {
+      const cur = squash(readInputText());
+      const onlyOurs = !cur || cur === squash(normalizedTarget);
+      if (cancelled()) {
+        if (cur && onlyOurs) {
+          setNativeInputValue(getActiveInput(), '');
+          ownComposerText = '';
+        }
+        return true;
+      }
+      return !onlyOurs;
     };
 
+    ownComposerText = normalizedTarget;
     setNativeInputValue(input, text);
     if (normalizeComposerText(readInputText()).length > 0) {
       hadWrittenText = true;
@@ -1730,6 +1823,8 @@
       return null;
     };
     runBtn = await pollRunBtn(1200);
+
+    if (mustNotSend()) return false;
 
     // If Angular ignored synthetic setNativeInputValue (Run stayed disabled), wake it up via trusted CDP Input.insertText.
     if (!runBtn && typeof window.__reboundCdpSend === 'function') {
@@ -1752,6 +1847,7 @@
           await sendBg({ type: 'CDP_INSERT_TEXT', text: '\n' });
         }
         runBtn = await pollRunBtn(900);
+        if (mustNotSend()) return false;
       }
     }
 
@@ -1759,6 +1855,7 @@
       await clickAiElement(runBtn);
       // Verify composer cleared or generation started; if Angular ignored the click, fall back to Ctrl/Cmd+Enter.
       if (await waitForCondition(didSubmit, 450, 60)) return true;
+      if (mustNotSend()) return false;
     }
 
     const isMac = typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || navigator.userAgent || '');
@@ -1775,6 +1872,7 @@
         cancelable: true,
       }));
       if (await waitForCondition(didSubmit, 350, 60)) return true;
+      if (mustNotSend()) return false;
     }
 
     // Trusted CDP Ctrl+Enter / Cmd+Enter fallback (works in background tabs without stealing focus)
@@ -1783,6 +1881,7 @@
       if (targetEl) targetEl.focus();
       await sendBg({ type: 'CDP_DISPATCH_ENTER', ctrlKey: !isMac, metaKey: isMac });
       if (await waitForCondition(didSubmit, 450, 60)) return true;
+      if (mustNotSend()) return false;
     }
 
     const lateRunBtn = findRunButton(getActiveInput());
@@ -2179,6 +2278,12 @@
     }
 
     const inp = findPromptInput();
+    if (inp && composerBusy() === 'draft') {
+      try { await navigator.clipboard.writeText(seed); } catch { /* ignore */ }
+      showToast('Rebound prompt not loaded: the chat box contains your own text. The prompt is in the clipboard.', true);
+      addLog({ kind: 'info', label: 'Seed prompt copied (chat box not empty)', ok: false });
+      return;
+    }
     if (inp) {
       setNativeInputValue(inp, seed);
       showToast('Loaded Rebound handoff / swarm prompt into composer.', false);
@@ -2188,7 +2293,129 @@
 
   // ---- Turn Observation & Full-Auto Execution Loop ----
 
+  // Unsaved chats and pages without an id get a random id per opened chat; saved ones, the path of the page.
+  function newConversationId() {
+    let path = '';
+    try { path = new URL(location.href).pathname.replace(/\/+$/, ''); } catch { /* keep the random id */ }
+    if (path && !/\/(?:new_\w+|prompts|live|apps|agents|u\/\d+)$/i.test(path)) return path;
+    return `new-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+  }
+
+  function isThreadUnsaved() {
+    return conversationId.startsWith('new-') && (Date.now() < saveCheckUntil || /\/prompts\/new_\w+\/?(?:[?#]|$)/i.test(location.href));
+  }
+
+  function readThreadEnds() {
+    const first = document.querySelector('ms-chat-turn, .chat-turn-container');
+    const turns = findModelTurns();
+    return { first, last: turns[turns.length - 1] || first };
+  }
+
+  // 'same', 'other' or 'empty': does the page still show the unsaved chat we were following?
+  function threadState() {
+    if (!threadAnchor || !isThreadUnsaved()) return 'same';
+    const { first, last } = readThreadEnds();
+    if (!first && !last) return 'empty';
+    const a = threadAnchor;
+    const known = el => Boolean(el) && (el === a.first || el === a.last);
+    if (known(first) || known(last) || (a.last && a.last !== a.first && findModelTurns().includes(a.last))) return 'same';
+    return a.text && first && String(first.textContent || '').trim() === a.text ? 'same' : 'other';
+  }
+
+  function rememberThread() {
+    if (!isThreadUnsaved() || threadState() !== 'same') return;
+    const { first, last } = readThreadEnds();
+    if (first || last) threadAnchor = { first, last, text: String((first && first.textContent) || '').trim() };
+  }
+
+  // Called while the page shows its Stop button: from now on, new turns are answers written under our eyes.
+  function noteGeneration() {
+    if (!generationSeen) {
+      markTurnsSeen();
+      generationSeen = true;
+    }
+    rememberThread();
+  }
+
+  function readTurnCallText(turnEl, nativeCalls) {
+    if (nativeCalls.length && !String(turnEl.textContent || '').includes('<rebound_call')) {
+      return JSON.stringify(nativeCalls.map(c => ({ t: c.tool, a: c.arguments })));
+    }
+    return extractCleanTurnText(turnEl);
+  }
+
+  function findNativeCalls(turnEl) {
+    return PWR && typeof PWR.findNativeFunctionCallWidgets === 'function' ? PWR.findNativeFunctionCallWidgets(turnEl) : [];
+  }
+
+  // The calls already on the page are done or refused: they never run (again).
+  function markTurnsSeen() {
+    findModelTurns().forEach((turnEl, idx) => {
+      const txt = readTurnCallText(turnEl, findNativeCalls(turnEl));
+      if (txt) seenTurnSignatures.add(`${idx}:${P.fnv1aHex(txt)}`);
+    });
+  }
+
+  // Follows the address of the page. Returns true when another conversation is open: the work in progress is cancelled.
+  function syncConversation(emptyMeansOther) {
+    const moved = location.href !== lastUrl;
+    const thread = threadState();
+    let other = thread === 'other' || (thread === 'empty' && Boolean(emptyMeansOther));
+    if (!moved && !other) return false;
+    const prevUrl = lastUrl;
+    lastUrl = location.href;
+    if (moved && !other) {
+      const isFirstSave = typeof P.isNewAiStudioChatSaveTransition === 'function'
+        && P.isNewAiStudioChatSaveTransition(prevUrl, lastUrl);
+      const samePath = prevUrl.split(/[?#]/)[0] === lastUrl.split(/[?#]/)[0];
+      // An address given to the current chat: its turns are still there, or its first answer is being written.
+      other = isFirstSave ? !(threadAnchor ? thread === 'same' : isGenerating()) : !samePath;
+      if (!other) {
+        // AI Studio just assigned a Drive prompt ID to this active new_chat (or only changed its parameters):
+        // keep the live turn eligible for execution and preserve lastInjection & sessionWrapUpSent.
+        if (isFirstSave) saveCheckUntil = Date.now() + 10000;
+        if (lastInjection.url === prevUrl) {
+          lastInjection.url = lastUrl;
+        }
+        if (autoMaxOutputAppliedForUrl === prevUrl) {
+          autoMaxOutputAppliedForUrl = lastUrl;
+        }
+        if (transientRetryState.turnKey && transientRetryState.turnKey.startsWith(prevUrl + '#')) {
+          transientRetryState.turnKey = lastUrl + transientRetryState.turnKey.slice(prevUrl.length);
+        }
+        renderUI();
+        return false;
+      }
+    }
+    const dropped = executing || pendingSend;
+    execSeq += 1;
+    executing = false;
+    executingStartedAt = 0;
+    autoMaxOutputAppliedForUrl = '';
+    activeMediaTask = null;
+    maxTokensRecoveredTurns.clear();
+    transientRetryState = { turnKey: '', attempts: 0, maxAttempts: 4, nextAt: 0, kind: '', reason: '', triedModels: [], inProgress: false };
+    lastInjection = { url: '', configKey: '', profileName: '', projects: [], action: '', verified: false, verifyNote: '', projectCount: 0, toolCount: 0 };
+    injectAttemptsForUrl = 0;
+    lastTitleCheckAt = 0;
+    snapshotExistingHistory();
+    if (dropped) {
+      showToast('Another conversation is open: the tool results of the previous one were not sent.', true);
+      addLog({ kind: 'info', label: 'Results not sent: another conversation was opened', ok: false });
+    }
+    renderUI();
+    if (bridgeState.settings && bridgeState.settings.autoInject) {
+      setTimeout(() => { ensurePersistentInjection().catch(() => {}); }, 600);
+    }
+    return true;
+  }
+
   function snapshotExistingHistory() {
+    conversationId = newConversationId();
+    generationSeen = false;
+    threadAnchor = null;
+    saveCheckUntil = 0;
+    pendingSend = null;
     seenTurnSignatures.clear();
     textStability.clear();
     lastProcessedTurnEl = null;
@@ -2202,13 +2429,38 @@
     sessionWrapUpSent = false;
     turnLimitWrapUpSent = false;
     runawayStoppedTurn = -1;
-    const turns = findModelTurns();
-    turns.forEach((turnEl, idx) => {
-      const txt = extractCleanTurnText(turnEl);
-      if (txt) {
-        seenTurnSignatures.add(`${idx}:${P.fnv1aHex(txt)}`);
-      }
-    });
+    markTurnsSeen();
+  }
+
+  // STOP, from the pill or from the page: nothing already prepared may leave.
+  function stopByUser() {
+    aborted = true;
+    pausedByManualStop = true;
+    execSeq += 1;
+    executing = false;
+    executingStartedAt = 0;
+    pendingSend = null;
+    transientRetryState.nextAt = 0;
+    if (stabilityTimer) {
+      clearTimeout(stabilityTimer);
+      stabilityTimer = null;
+    }
+  }
+
+  function resumeOnUserSend() {
+    // What was stopped, or was there before the user wrote, stays as it is: only the next answers may run.
+    if (aborted || !generationSeen) markTurnsSeen();
+    consecutiveAutoTurns = 0;
+    sessionWrapUpSent = false;
+    turnLimitWrapUpSent = false;
+    const wasPaused = pausedByManualStop;
+    aborted = false;
+    pausedByManualStop = false;
+    runawayStoppedTurn = -1;
+    if (wasPaused) {
+      addLog({ kind: 'info', label: 'User sent a new message — resuming auto-execution', ok: true });
+      renderUI();
+    }
   }
 
   function getLiveAiStudioStateMeta(turnOffset = 0) {
@@ -2502,10 +2754,11 @@
         if (!textToAppend) return makeRes(false, '', 'Missing "text" or "prompt" for append_turn.');
         const input = findPromptInput();
         if (!input) return makeRes(false, '', 'AI Studio prompt composer not found.');
+        if (composerBusy()) return makeRes(false, '', 'The chat box contains the user\'s own text (or an answer is being written): nothing was added.');
         setNativeInputValue(input, textToAppend);
         await bgSleep(120);
         if (PWR && typeof PWR.humanPressKey === 'function') {
-          await PWR.humanPressKey('Enter', { altKey: true });
+          await PWR.humanPressKey('Enter', { altKey: true }, input);
         } else {
           input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', altKey: true, bubbles: true, cancelable: true }));
         }
@@ -2703,11 +2956,16 @@
   }
 
   async function executeAndReply(calls, turnId, turnSig, userApproved = false) {
-    if (!isOwnerActive() || executing) return;
+    if (!isOwnerActive() || executing || syncConversation()) return;
     const myExecSeq = ++execSeq;
+    const cancelled = () => {
+      syncConversation();
+      return !isOwnerActive() || myExecSeq !== execSeq;
+    };
     executing = true;
     executingStartedAt = Date.now();
     aborted = false;
+    pausedByManualStop = false;
     pendingManual = null;
     transientRetryState.nextAt = 0;
     transientRetryState.inProgress = false;
@@ -2737,6 +2995,7 @@
         if (isMeta(c)) {
           hasMetaCalls = true;
           orderedResults[i] = await executeAiStudioMetaTool(c, metaBudget);
+          if (cancelled()) return;
         } else {
           mcpPositions.push(i);
           mcpCalls.push(c);
@@ -2745,29 +3004,27 @@
 
       const hasNativeWidgets = calls.some(c => c && c.native && c.responseInput && c.responseInput.isConnected);
       let resp = { ok: true, results: [], formatted: '', images: [] };
+      // Seen before it leaves: without an answer (timeout, lost connection) the tools may have run all the same.
+      seenTurnSignatures.add(turnSig);
       if (mcpCalls.length) {
         resp = await sendBg({
           type: 'EXECUTE_CALLS',
           calls: mcpCalls,
           turnId,
+          conversationId,
+          modeOverride: tabAutoModeOverride || undefined,
           userApproved: Boolean(userApproved),
           webToolsActive: hasActiveWebTools(),
           compactResults: !hasMetaCalls && !hasNativeWidgets,
         });
       }
-      if (!isOwnerActive() || myExecSeq !== execSeq) return;
-      if (aborted) {
-        addLog({ kind: 'info', label: 'Stopped by user before replying', ok: false });
-        return;
-      }
+      if (cancelled()) return;
       if (!resp || !resp.ok) {
+        if (/Receiving end does not exist/i.test(String(resp && resp.error))) seenTurnSignatures.delete(turnSig); // never left
         showToast(resp && resp.error ? resp.error : 'Tool execution failed', true);
         addLog({ kind: 'error', label: (resp && resp.error) || 'Execution error', ok: false });
         return;
       }
-      // Mark turn seen only after MCP dispatch succeeds (transient network/MCP errors stay retryable).
-      seenTurnSignatures.add(turnSig);
-
       const mcpResList = resp.results || [];
       for (let k = 0; k < mcpPositions.length; k++) {
         orderedResults[mcpPositions[k]] = mcpResList[k] || { ok: false, tool: mcpCalls[k]?.tool || 'unknown', error: 'Missing tool result' };
@@ -2915,12 +3172,11 @@
       if (delay > 0) {
         await bgSleep(delay);
       }
-      if (aborted || myExecSeq !== execSeq) return;
+      if (cancelled()) return;
 
       // If calls originated from AI Studio Native Function Calling widgets with inline response boxes, fill them directly.
       const nativeWidgets = calls.filter(c => c && c.native && c.responseInput && c.responseInput.isConnected);
-      let sent = false;
-      if (nativeWidgets.length && nativeWidgets.length === resultsList.length) {
+      const fillNativeWidgets = () => {
         for (let i = 0; i < nativeWidgets.length; i++) {
           const w = nativeWidgets[i];
           const r = resultsList[i];
@@ -2940,17 +3196,14 @@
         }
         const runBtn = findRunButton(findPromptInput());
         if (runBtn) runBtn.click();
-        sent = true;
-      } else {
-        sent = await submitPromptToAiStudio(formattedPayload, allMedia);
-        if (!sent) {
-          showToast('Failed to submit <rebound_results> to AI Studio composer — click Run manually.', true);
-          addLog({ kind: 'error', label: 'Failed to submit results to AI Studio composer', ok: false });
-        }
-      }
-      if (sent) {
-        consecutiveAutoTurns += 1;
-      }
+        return true;
+      };
+      const isNative = nativeWidgets.length > 0 && nativeWidgets.length === resultsList.length;
+      const held = pendingSend; // earlier results still waiting: they leave first, in the same message
+      pendingSend = null;
+      await sendOrHold(held
+        ? { text: `${held.text}\n${formattedPayload}`, media: [...held.media, ...allMedia] }
+        : { text: formattedPayload, media: allMedia, native: isNative ? fillNativeWidgets : null });
     } catch (err) {
       const errMsg = (err && err.message ? err.message : String(err)).slice(0, 140);
       try { console.error('[rebound-mcp] executeAndReply failed:', err); } catch { /* ignore */ }
@@ -2971,6 +3224,7 @@
     const now = Date.now();
     if (!immediate && transientRetryState.nextAt > now) return;
 
+    const seq = execSeq;
     transientRetryState.inProgress = true;
     transientRetryState.nextAt = 0;
     transientRetryState.attempts += 1;
@@ -2998,6 +3252,8 @@
         }
       }
 
+      syncConversation();
+      if (seq !== execSeq || !turnEl.isConnected) return; // stopped, or another conversation is open
       const rerunBtn = PWR && typeof PWR.findTurnRerunButton === 'function'
         ? PWR.findTurnRerunButton(turnEl, document)
         : null;
@@ -3021,42 +3277,8 @@
 
   async function scanLatestTurn() {
     if (!isOwnerActive()) return;
-    if (location.href !== lastUrl) {
-      const prevUrl = lastUrl;
-      lastUrl = location.href;
-      const isFirstSave = typeof P.isNewAiStudioChatSaveTransition === 'function'
-        && P.isNewAiStudioChatSaveTransition(prevUrl, lastUrl);
-      if (isFirstSave) {
-        // AI Studio just assigned a Drive prompt ID to this active new_chat:
-        // keep the live turn eligible for execution and preserve lastInjection & sessionWrapUpSent.
-        if (lastInjection.url === prevUrl) {
-          lastInjection.url = lastUrl;
-        }
-        if (autoMaxOutputAppliedForUrl === prevUrl) {
-          autoMaxOutputAppliedForUrl = lastUrl;
-        }
-        if (transientRetryState.turnKey && transientRetryState.turnKey.startsWith(prevUrl + '#')) {
-          transientRetryState.turnKey = lastUrl + transientRetryState.turnKey.slice(prevUrl.length);
-        }
-        renderUI();
-      } else {
-        sessionWrapUpSent = false;
-        turnLimitWrapUpSent = false;
-        autoMaxOutputAppliedForUrl = '';
-        activeMediaTask = null;
-        maxTokensRecoveredTurns.clear();
-        transientRetryState = { turnKey: '', attempts: 0, maxAttempts: 4, nextAt: 0, kind: '', reason: '', triedModels: [], inProgress: false };
-        lastInjection = { url: '', configKey: '', profileName: '', projects: [], action: '', verified: false, verifyNote: '', projectCount: 0, toolCount: 0 };
-        injectAttemptsForUrl = 0;
-        lastTitleCheckAt = 0;
-        snapshotExistingHistory();
-        renderUI();
-        if (bridgeState.settings && bridgeState.settings.autoInject) {
-          setTimeout(() => { ensurePersistentInjection().catch(() => {}); }, 600);
-        }
-        return;
-      }
-    }
+    if (syncConversation()) return;
+    const scanSeq = execSeq;
     const targetCfg = getTargetInstructionConfig();
     if (
       bridgeState.settings &&
@@ -3093,8 +3315,10 @@
 
     // Check streaming state BEFORE cloning the turn DOM.
     const stopBtn = findStopButton();
+    rememberThread();
     const rawText = lastTurn.textContent || '';
     if (stopBtn) {
+      noteGeneration();
       if (transientRetryState.nextAt > 0) {
         transientRetryState.nextAt = 0;
         renderUI();
@@ -3156,6 +3380,30 @@
       }
     }
 
+    // Results kept back (user draft, answer in progress): they leave now, or with the results of a newer call.
+    if (pendingSend && !pendingManual) {
+      const newest = `${lastIdx}:${P.fnv1aHex(readTurnCallText(lastTurn, findNativeCalls(lastTurn)))}`;
+      const newCall = (rawText.includes('<rebound_call') || findNativeCalls(lastTurn).length) && !seenTurnSignatures.has(newest);
+      if (!newCall) {
+        if (composerBusy()) return;
+        const item = pendingSend;
+        pendingSend = null;
+        const seq = ++execSeq;
+        executing = true;
+        executingStartedAt = Date.now();
+        try {
+          await sendOrHold(item);
+        } finally {
+          if (seq === execSeq) {
+            executing = false;
+            executingStartedAt = 0;
+          }
+          renderUI();
+        }
+        return;
+      }
+    }
+
     // Check scheduled transient error retry countdown even when turn DOM hasn't changed!
     if (transientRetryState.nextAt > 0 && !transientRetryState.inProgress) {
       if (Date.now() >= transientRetryState.nextAt) {
@@ -3175,9 +3423,7 @@
       }
     }
 
-    const nativeCalls = (PWR && typeof PWR.findNativeFunctionCallWidgets === 'function')
-      ? PWR.findNativeFunctionCallWidgets(lastTurn)
-      : [];
+    const nativeCalls = findNativeCalls(lastTurn);
     const surfaceNow = (PWR && typeof PWR.detectAiStudioSurface === 'function')
       ? PWR.detectAiStudioSurface(location.href)
       : 'chat';
@@ -3232,6 +3478,7 @@
         getEffectiveMode() === 'full_auto' &&
         bridgeState.settings.autoMaxOutput !== false &&
         !maxTokensRecoveredTurns.has(maxTokKey) &&
+        !(getTurnCap() > 0 && consecutiveAutoTurns >= getTurnCap()) &&
         rawText.trim().length > 200
       ) {
         maxTokensRecoveredTurns.add(maxTokKey);
@@ -3243,7 +3490,11 @@
           } catch { /* best-effort */ }
         }
         addLog({ kind: 'info', label: 'MAX_TOKENS hit -> maximized output & resuming', ok: true });
-        await submitPromptToAiStudio('Your previous output was truncated at MAX_TOKENS. Output length has been set to maximum — continue cleanly from exactly where you stopped without repeating previous text.', []);
+        if (scanSeq !== execSeq) return;
+        await sendOrHold({
+          text: 'Your previous output was truncated at MAX_TOKENS. Output length has been set to maximum — continue cleanly from exactly where you stopped without repeating previous text.',
+          media: [],
+        });
       }
       if (hasLiveAskTag(rawText)) {
         const askSig = `ask:${lastIdx}:${P.fnv1aHex(rawText.slice(-240))}`;
@@ -3267,7 +3518,7 @@
       return;
     }
 
-    const txt = hasTagCall ? extractCleanTurnText(lastTurn) : JSON.stringify(nativeCalls.map(c => ({ t: c.tool, a: c.arguments })));
+    const txt = readTurnCallText(lastTurn, nativeCalls);
     if (hasTagCall && (!txt || !txt.includes('<rebound_call'))) {
       lastProcessedTurnEl = lastTurn;
       lastProcessedRaw = rawText;
@@ -3275,6 +3526,11 @@
     }
 
     const turnSig = `${lastIdx}:${P.fnv1aHex(txt)}`;
+    if (!generationSeen && !seenTurnSignatures.has(turnSig)) {
+      // The history of the conversation finished loading after we started: this call is not a new one.
+      markTurnsSeen();
+      addLog({ kind: 'info', label: 'Tool call already in this conversation: not run again', ok: true });
+    }
     if (seenTurnSignatures.has(turnSig)) {
       lastProcessedTurnEl = lastTurn;
       lastProcessedRaw = rawText;
@@ -3336,8 +3592,12 @@
       return;
     }
 
+    if (scanSeq !== execSeq) return; // stopped, or another conversation was opened, during this scan
+    const quoted = calls.some(c => c.needsApproval);
+
     if (
       turnLimitHit &&
+      !quoted &&
       effectiveMode !== 'manual' &&
       !(effectiveMode === 'read_auto' && hasWrite) &&
       !turnLimitWrapUpSent &&
@@ -3368,10 +3628,11 @@
           executing = false;
           executingStartedAt = 0;
         }
+        if (scanSeq !== execSeq) return;
       }
     }
 
-    if (effectiveMode === 'manual' || (effectiveMode === 'read_auto' && hasWrite) || turnLimitHit) {
+    if (effectiveMode === 'manual' || (effectiveMode === 'read_auto' && hasWrite) || turnLimitHit || quoted) {
       pendingManual = {
         calls,
         turnId: `${lastIdx}-${P.fnv1aHex(txt)}`,
@@ -3380,6 +3641,7 @@
         maxTurns,
         reason: turnLimitHit
           ? `Turn limit reached (${maxTurns}/${maxTurns}) — session complete, wrap up for next session`
+          : quoted ? 'Text follows the tool call: it may be a quoted example'
           : (webToolsActive && mode !== 'read_auto' && mode !== 'manual'
             ? 'Web tool active (Search/URL Context/Maps) — write tool requires approval'
             : (effectiveMode === 'read_auto' ? 'Write tool requires approval' : 'Manual approval mode')),
@@ -3411,19 +3673,11 @@
       renderUI();
       return;
     }
-    if (ev.isTrusted && !executing && (ev.key === 'Enter')) {
-      if (ev.target === host || (ev.target && host.contains(ev.target))) return;
-      consecutiveAutoTurns = 0;
-      sessionWrapUpSent = false;
-      turnLimitWrapUpSent = false;
-      const wasPaused = pausedByManualStop;
-      aborted = false;
-      pausedByManualStop = false;
-      runawayStoppedTurn = -1;
-      if (wasPaused) {
-        addLog({ kind: 'info', label: 'User sent a new message — resuming auto-execution', ok: true });
-        renderUI();
-      }
+    // Only a key that sends: not a line break (Shift), an append (Alt), an IME validation or another field.
+    if (ev.isTrusted && !executing && ev.key === 'Enter' && !ev.shiftKey && !ev.altKey && !ev.isComposing && ev.keyCode !== 229) {
+      const input = findPromptInput();
+      if (!input || !(ev.target === input || input.contains(ev.target))) return;
+      resumeOnUserSend();
     }
   };
   const onDocClick = ev => {
@@ -3433,32 +3687,14 @@
     if (!target || target === host || (target.closest && host.contains(target))) return;
     const stopBtn = findStopButton();
     if (stopBtn && (target === stopBtn || stopBtn.contains(target))) {
-      aborted = true;
-      pausedByManualStop = true;
-      transientRetryState.nextAt = 0;
-      if (stabilityTimer) {
-        clearTimeout(stabilityTimer);
-        stabilityTimer = null;
-      }
+      stopByUser();
       addLog({ kind: 'info', label: 'Paused: you clicked Stop (send a message to resume)', ok: true });
       renderUI();
       return;
     }
     if (!executing) {
       const runBtn = target.closest && target.closest('ms-run-button, button.run-button');
-      if (runBtn) {
-        consecutiveAutoTurns = 0;
-        sessionWrapUpSent = false;
-        turnLimitWrapUpSent = false;
-        const wasPaused = pausedByManualStop;
-        aborted = false;
-        pausedByManualStop = false;
-        runawayStoppedTurn = -1;
-        if (wasPaused) {
-          addLog({ kind: 'info', label: 'User sent a new message — resuming auto-execution', ok: true });
-          renderUI();
-        }
-      }
+      if (runBtn) resumeOnUserSend();
     }
   };
   const onDocPointerDown = ev => {
@@ -3823,7 +4059,7 @@
 
   function renderPill() {
     const connectedProjects = bridgeState.projects.filter(p => p.enabled && p.connected);
-    const selectedProjects = getSelectedProjects(connectedProjects);
+    const selectedProjects = getSelectedPresetProjects();
     const displayProjs = selectedProjects.length ? selectedProjects : connectedProjects;
     const targetConfig = getTargetInstructionConfig();
     const instStatus = getInstructionStatus(targetConfig);
@@ -3838,7 +4074,7 @@
       : '';
     const dotCls = executing || transientRetryState.inProgress || !initialStateLoaded
       ? 'busy'
-      : pausedByManualStop || retryWaitSec > 0 || pendingManual || instStatus === 'outdated'
+      : pausedByManualStop || retryWaitSec > 0 || pendingManual || pendingSend || instStatus === 'outdated'
         ? 'warn'
         : connectedProjects.length
           ? 'ok'
@@ -3855,6 +4091,8 @@
           ? `Rebound · Retry in ${retryWaitSec}s (${transientRetryState.attempts + 1}/${transientRetryState.maxAttempts})`
           : pendingManual
             ? 'Rebound · Approve (' + pendingManual.calls.length + ')'
+            : pendingSend
+              ? 'Rebound · Message waiting (chat box in use)'
             : !connectedProjects.length
               ? 'Rebound · No active project'
               : instStatus === 'outdated'
@@ -3893,16 +4131,13 @@
       txt.textContent = statusText;
       pill.append(txt);
     }
-    if (executing) {
+    if (executing || pendingSend) {
       const stopBtn = document.createElement('button');
       stopBtn.className = 'stop-mini';
       stopBtn.textContent = 'STOP';
       stopBtn.addEventListener('click', ev => {
         ev.stopPropagation();
-        aborted = true;
-        execSeq += 1;
-        executing = false;
-        executingStartedAt = 0;
+        stopByUser();
         showToast('Auto-execution stopped.', true);
         renderUI();
       });
@@ -4037,6 +4272,7 @@
       const bRun = Object.assign(document.createElement('button'), { className: 'btn primary sm', textContent: 'Run & reply' });
       bRun.addEventListener('click', () => {
         const pm = pendingManual;
+        if (!pm) return;
         consecutiveAutoTurns = 0;
         sessionWrapUpSent = false;
         turnLimitWrapUpSent = false;
@@ -4056,16 +4292,14 @@
         });
         bWrap.addEventListener('click', async () => {
           const pm = pendingManual;
-          seenTurnSignatures.add(pm.turnSig);
-          pendingManual = null;
-          renderUI();
+          if (!pm || syncConversation()) return;
           const notice = P.buildTurnLimitWrapUpNotice(pm.maxTurns || consecutiveAutoTurns, pm.maxTurns || consecutiveAutoTurns, { mcpName: resolveWrapUpMcpName() });
-          if (notice) {
-            sessionWrapUpSent = true;
-            turnLimitWrapUpSent = true;
-            await submitPromptToAiStudio(notice, []);
-            addLog({ kind: 'info', label: 'Sent session wrap-up instruction', ok: true });
-          }
+          if (!notice || !(await submitPromptToAiStudio(notice, []))) return;
+          seenTurnSignatures.add(pm.turnSig);
+          if (pendingManual === pm) pendingManual = null;
+          sessionWrapUpSent = true;
+          turnLimitWrapUpSent = true;
+          addLog({ kind: 'info', label: 'Sent session wrap-up instruction', ok: true });
         });
         pRow.append(bRun, bWrap, bSkip);
       } else {
@@ -4789,7 +5023,7 @@
           renderUI();
           const sentOk = await submitPromptToAiStudio(promptText, []);
           showToast(
-            sentOk ? `Sent ${HARNESS_COMMAND} prompt to AI Studio.` : 'Could not submit /rebound-harness prompt — composer not found.',
+            sentOk ? `Sent ${HARNESS_COMMAND} prompt to AI Studio.` : 'Could not submit /rebound-harness prompt — chat box not found, in use, or holding your own text.',
             !sentOk
           );
           addLog({ kind: 'harness', label: sentOk ? `Sent ${HARNESS_COMMAND} prompt` : `Failed to send ${HARNESS_COMMAND}`, ok: Boolean(sentOk) });
@@ -4823,7 +5057,7 @@
       }
 
       // Collapsible Multi-Tab Swarm & AI Studio Surfaces (Compare / Build / Live)
-      if (isDirect) {
+      if (isDirect && !window.__reboundUserscriptMode) {
         const swDet = document.createElement('details');
         swDet.className = 'preview-box';
         swDet.open = openDetailsKeys.has('swarm');
@@ -4947,7 +5181,8 @@
           if (r && r.state) bridgeState = r.state;
           renderUI();
         });
-        item.append(meta, bRm);
+        item.append(meta);
+        if (!window.__reboundUserscriptMode) item.append(bRm); // the userscript server refuses REMOVE_PROJECT
         extCard.append(item);
       }
       const impInput = document.createElement('textarea');
@@ -4968,7 +5203,7 @@
           showToast((r && r.error) || 'Invalid bundle or URL.', true);
         }
       });
-      extCard.append(impInput, impBtn);
+      if (!window.__reboundUserscriptMode) extCard.append(impInput, impBtn); // nor IMPORT_BUNDLE
       drawer.append(extCard);
     }
 
@@ -5079,9 +5314,15 @@
     window.addEventListener('resize', onWinResize);
     document.addEventListener('visibilitychange', onVisChange);
 
+    let lastGenerationCheckAt = 0;
     const observer = new MutationObserver(muts => {
       if (!isOwnerActive()) return;
       if (muts.every(m => m.target && host.contains(m.target))) return;
+      // The scan below waits for a quiet page: a short answer could start and end before it.
+      if ((!generationSeen || isThreadUnsaved()) && Date.now() - lastGenerationCheckAt >= 100) {
+        lastGenerationCheckAt = Date.now();
+        if (!syncConversation() && isGenerating()) noteGeneration();
+      }
       if (scanTimer) clearTimeout(scanTimer);
       scanTimer = setTimeout(() => {
         positionWrapAboveChatBar();
@@ -5173,8 +5414,11 @@
     };
     document.addEventListener('rebound-aistudio-takeover', onTakeover);
 
+    let unmounted = false;
     function unmountSelf() {
-      if (dead) return;
+      // Not `dead`: a reloaded extension sets it first, and everything below would stay on the page.
+      if (unmounted) return;
+      unmounted = true;
       dead = true;
       aborted = true;
       try { unsubCdpTick(); } catch { /* ignore */ }
@@ -5206,5 +5450,8 @@
     window.__reboundAiStudioBridgeUnmount = unmountSelf;
   }
 
-  init().catch(() => {});
+  init().catch(err => {
+    // A silent failure here leaves the page without any bridge: always say why.
+    try { console.error('[rebound-mcp] AI Studio bridge failed to start:', err); } catch { /* ignore */ }
+  });
 })();

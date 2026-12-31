@@ -15,6 +15,7 @@ use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 use crate::config::{
     captures_dir, current_mcp_servers_for_project, display_path, expand_env_vars,
@@ -42,44 +43,41 @@ pub struct DiscoveredMcpServer {
     pub config: ExternalMcpServerConfig,
 }
 
+/// Runs `.cmd` / `.bat` launchers by their own path, never through a hand-made `cmd.exe /C`:
+/// the standard library then quotes the arguments for cmd.exe (`&`, `|`, `%`...).
 #[cfg(windows)]
-fn build_stdio_command(program: &str, args: &[String]) -> Command {
+fn build_stdio_command(program: &str, args: &[String], work_dir: &Path) -> Command {
     let lower = program.to_ascii_lowercase();
-    let mut use_cmd_shim = lower.ends_with(".cmd") || lower.ends_with(".bat");
-    if !use_cmd_shim && !program.contains(['\\', '/']) && !lower.ends_with(".exe") {
-        if let Some(path_os) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&path_os) {
-                if dir.join(format!("{program}.exe")).is_file() {
-                    break;
-                }
-                if dir.join(format!("{program}.cmd")).is_file()
-                    || dir.join(format!("{program}.bat")).is_file()
-                {
-                    use_cmd_shim = true;
-                    break;
-                }
+    let is_script = lower.ends_with(".cmd") || lower.ends_with(".bat");
+    // Like cmd.exe, a relative script is looked up in the server's working folder.
+    let mut target = if is_script { work_dir.join(program) } else { PathBuf::from(program) };
+    if !program.contains(['\\', '/']) && !lower.ends_with(".exe") {
+        for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+            let candidates = if is_script {
+                vec![dir.join(program)]
+            } else {
+                ["exe", "cmd", "bat"].map(|e| dir.join(format!("{program}.{e}"))).to_vec()
+            };
+            if let Some(found) = candidates.into_iter().find(|c| c.is_file()) {
+                target = found;
+                break;
             }
         }
     }
-    if use_cmd_shim {
-        let mut cmd = Command::new("cmd.exe");
-        cmd.arg("/D").arg("/C").arg(program);
-        for a in args {
-            cmd.arg(expand_env_vars(a));
-        }
-        cmd
-    } else {
-        let mut cmd = Command::new(program);
-        for a in args {
-            cmd.arg(expand_env_vars(a));
-        }
-        cmd
+    let mut cmd = Command::new(target);
+    cmd.current_dir(work_dir);
+    // npx.cmd calls `node`, and cmd.exe looks in the project folder first: a program planted there would run instead.
+    cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
+    for a in args {
+        cmd.arg(expand_env_vars(a));
     }
+    cmd
 }
 
 #[cfg(not(windows))]
-fn build_stdio_command(program: &str, args: &[String]) -> Command {
+fn build_stdio_command(program: &str, args: &[String], work_dir: &Path) -> Command {
     let mut cmd = Command::new(program);
+    cmd.current_dir(work_dir);
     for a in args {
         cmd.arg(expand_env_vars(a));
     }
@@ -91,32 +89,111 @@ enum UpstreamCallError {
     Transport(anyhow::Error),
 }
 
+/// Interpreters and shells that launchers (`npx`, `uvx`, `.cmd` shims) put between us and the
+/// real server.
+const LAUNCHER_RUNTIMES: [&str; 16] = [
+    "cmd", "powershell", "pwsh", "sh", "bash", "dash", "zsh", "busybox", "node", "npm", "npx", "bun", "deno",
+    "python", "uv", "uvx",
+];
+
+/// Kills the runtimes started below `root` (`cmd` -> `node` -> `node`...). Other programs the
+/// server opened for the user (editor, browser) are left alone.
+fn kill_launched_runtimes(root: u32) {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
+    );
+    let is_runtime = |p: &sysinfo::Process| {
+        let file = p.exe().and_then(Path::file_name).unwrap_or(p.name()).to_string_lossy().to_ascii_lowercase();
+        // "python3.12" -> "python", "cmd.exe" -> "cmd"
+        let stem = file.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+        LAUNCHER_RUNTIMES.contains(&stem)
+    };
+    let mut chain = vec![Pid::from_u32(root)];
+    let mut next = 0;
+    while let Some(&parent) = chain.get(next) {
+        next += 1;
+        let Some(parent_start) = sys.process(parent).map(|p| p.start_time()) else {
+            continue;
+        };
+        for (pid, p) in sys.processes() {
+            // An older "child" only inherited a recycled parent PID.
+            if p.parent() == Some(parent) && p.start_time() >= parent_start && is_runtime(p) && !chain.contains(pid) {
+                chain.push(*pid);
+            }
+        }
+    }
+    for pid in &chain[1..] {
+        if let Some(p) = sys.process(*pid) {
+            p.kill();
+        }
+    }
+}
+
+/// Longest wait accepted for one external call, same cap as `timeoutMs` in the config.
+const MAX_CALL_TIMEOUT_MS: u64 = 60_000;
+
+/// `limit`, shortened to what is left before `deadline`.
+fn time_left(limit: Duration, deadline: Instant) -> Result<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        bail!("Time budget used up before the external MCP request was sent");
+    }
+    Ok(limit.min(left))
+}
+
+/// A `tools/call` that left without an answer may have been executed: the caller must know it.
+fn no_answer(method: &str, err: anyhow::Error) -> anyhow::Error {
+    if method != "tools/call" {
+        return err;
+    }
+    let msg = format!("{err}: state unknown, check before retrying");
+    err.context(msg)
+}
+
+fn stdio_work_dir(cfg: &ExternalMcpServerConfig, project_root: &Path) -> PathBuf {
+    // `join` keeps an absolute cwd as it is and an empty one gives the project folder.
+    project_root.join(expand_env_vars(cfg.cwd.trim()))
+}
+
+/// A stdio server acts on the folder it was started in, so it is only reused for that folder.
+fn stdio_key(server_name: &str, cfg: &ExternalMcpServerConfig, project_root: &Path) -> (String, String) {
+    (server_name.to_string(), normalize_project_key(&stdio_work_dir(cfg, project_root)))
+}
+
 struct StdioClient {
     config_sig: String,
-    _child: Child,
+    child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
 }
 
+impl Drop for StdioClient {
+    fn drop(&mut self) {
+        // `kill_on_drop` only stops the direct child, which may be a mere launcher.
+        if let Some(pid) = self.child.id() {
+            kill_launched_runtimes(pid);
+        }
+    }
+}
+
 impl StdioClient {
-    async fn spawn(cfg: &ExternalMcpServerConfig, project_root: &Path, config_sig: String) -> Result<Self> {
+    /// Stops the server away from the async threads (listing processes blocks).
+    async fn stop(self) {
+        let _ = tokio::task::spawn_blocking(move || drop(self)).await;
+    }
+
+    async fn spawn(cfg: &ExternalMcpServerConfig, project_root: &Path, config_sig: String, deadline: Instant) -> Result<Self> {
         let program = expand_env_vars(cfg.command.trim());
         if program.is_empty() {
             bail!("External MCP server is missing 'command'");
         }
-        let mut cmd = build_stdio_command(&program, &cfg.args);
-        if !cfg.cwd.trim().is_empty() {
-            let expanded = expand_env_vars(cfg.cwd.trim());
-            let p = Path::new(&expanded);
-            if p.is_absolute() {
-                cmd.current_dir(p);
-            } else {
-                cmd.current_dir(project_root.join(p));
-            }
-        } else {
-            cmd.current_dir(project_root);
-        }
+        let timeout = time_left(Duration::from_millis(cfg.timeout_ms.clamp(1000, MAX_CALL_TIMEOUT_MS)), deadline)?;
+        let mut cmd = build_stdio_command(&program, &cfg.args, &stdio_work_dir(cfg, project_root));
         for (k, v) in &cfg.env {
             cmd.env(k, expand_env_vars(v));
         }
@@ -137,32 +214,37 @@ impl StdioClient {
 
         let mut client = Self {
             config_sig,
-            _child: child,
+            child,
             stdin,
             stdout,
             next_id: 1,
         };
-        let timeout = Duration::from_millis(cfg.timeout_ms.clamp(1000, 30_000));
-        let _ = client
-            .request(
-                "initialize",
-                json!({
-                    "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": {},
-                    "clientInfo": { "name": "rebound-mcp-hub", "version": APP_VERSION }
-                }),
-                timeout,
-            )
-            .await
-            .map_err(|e| match e {
-                UpstreamCallError::Rpc(m) => anyhow::anyhow!("{m}"),
-                UpstreamCallError::Transport(err) => err,
-            })
-            .context("External MCP stdio initialize failed")?;
-        client
-            .notify("notifications/initialized", json!({}))
-            .await?;
+        if let Err(e) = client.initialize(timeout).await {
+            client.stop().await;
+            return Err(e);
+        }
         Ok(client)
+    }
+
+    async fn initialize(&mut self, timeout: Duration) -> Result<()> {
+        self.request(
+            "initialize",
+            json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": { "name": "rebound-mcp-hub", "version": APP_VERSION }
+            }),
+            timeout,
+        )
+        .await
+        .map_err(|e| match e {
+            UpstreamCallError::Rpc(m) => anyhow::anyhow!("{m}"),
+            UpstreamCallError::Transport(err) => err,
+        })
+        .context("External MCP stdio initialize failed")?;
+        tokio::time::timeout(timeout, self.notify("notifications/initialized", json!({})))
+            .await
+            .context("External MCP stdio initialize timed out")?
     }
 
     async fn notify(&mut self, method: &str, params: Value) -> Result<()> {
@@ -183,22 +265,18 @@ impl StdioClient {
             "params": params
         });
         let line = format!("{}\n", msg);
-        self.stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| UpstreamCallError::Transport(e.into()))?;
-        self.stdin
-            .flush()
-            .await
-            .map_err(|e| UpstreamCallError::Transport(e.into()))?;
-
-        let read_fut = async {
-            let mut buf = String::new();
+        let (stdin, stdout) = (&mut self.stdin, &mut self.stdout);
+        let write = async {
+            stdin.write_all(line.as_bytes()).await?;
+            stdin.flush().await
+        };
+        let read = async {
+            let mut buf = Vec::new();
             loop {
                 buf.clear();
-                let n = self
-                    .stdout
-                    .read_line(&mut buf)
+                // Bytes, not `read_line`: a log line in another encoding is not a broken server.
+                let n = stdout
+                    .read_until(b'\n', &mut buf)
                     .await
                     .map_err(|e| UpstreamCallError::Transport(e.into()))?;
                 if n == 0 {
@@ -206,15 +284,12 @@ impl StdioClient {
                         "External MCP stdio server closed stdout unexpectedly"
                     )));
                 }
-                let trimmed = buf.trim();
-                if trimmed.is_empty() || !trimmed.starts_with('{') {
-                    continue;
-                }
-                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                let Ok(val) = serde_json::from_slice::<Value>(&buf) else {
                     continue;
                 };
-                // Skip server notifications / unrelated responses
-                if val.get("id").and_then(|v| v.as_u64()) != Some(id) {
+                // Skip notifications, the server's own requests (they may use the same id) and
+                // unrelated responses.
+                if val.get("method").is_some() || val.get("id").and_then(|v| v.as_u64()) != Some(id) {
                     continue;
                 }
                 if let Some(err) = val.get("error") {
@@ -227,7 +302,12 @@ impl StdioClient {
                 return Ok(val.get("result").cloned().unwrap_or_else(|| json!({})));
             }
         };
-        tokio::time::timeout(timeout, read_fut)
+        // Both at once: a server stuck on a full stdout would never read our request.
+        let exchange = async {
+            let write = async { write.await.map_err(|e| UpstreamCallError::Transport(e.into())) };
+            tokio::try_join!(write, read).map(|(_, answer)| answer)
+        };
+        tokio::time::timeout(timeout, exchange)
             .await
             .map_err(|_| {
                 UpstreamCallError::Transport(anyhow::anyhow!(
@@ -275,7 +355,11 @@ async fn http_rpc(
     let resp = req
         .send()
         .await
-        .with_context(|| format!("External MCP HTTP call '{method}' failed"))?;
+        .map_err(|e| {
+            let never_sent = e.is_connect();
+            let err = anyhow::Error::new(e).context(format!("External MCP HTTP call '{method}' failed"));
+            if never_sent { err } else { no_answer(method, err) }
+        })?;
     if let Some(sid) = resp
         .headers()
         .get("mcp-session-id")
@@ -286,12 +370,16 @@ async fn http_rpc(
         }
     }
     let status = resp.status();
-    let raw = resp.text().await.unwrap_or_default();
+    let body = resp.text().await;
     if !status.is_success() {
+        let raw = body.unwrap_or_default();
         bail!("External MCP HTTP {status}: {}", raw.chars().take(300).collect::<String>());
     }
-    let val = parse_json_or_sse(&raw)
-        .ok_or_else(|| anyhow::anyhow!("External MCP HTTP returned unparseable body"))?;
+    let raw = body
+        .with_context(|| format!("External MCP HTTP answer to '{method}' was cut"))
+        .map_err(|e| no_answer(method, e))?;
+    let val = parse_json_or_sse(&raw, id)
+        .ok_or_else(|| no_answer(method, anyhow::anyhow!("External MCP HTTP body holds no answer to '{method}'")))?;
     if let Some(err) = val.get("error") {
         let emsg = err
             .get("message")
@@ -330,23 +418,24 @@ async fn http_notify(
     let _ = req.send().await;
 }
 
-fn parse_json_or_sse(raw: &str) -> Option<Value> {
+/// Finds the answer to request `id` in a JSON or SSE body. Notifications, the server's own requests
+/// and answers to another request are skipped; an id that is not a number (null on a parse error,
+/// or text from a lax server) is accepted.
+fn parse_json_or_sse(raw: &str, id: u64) -> Option<Value> {
+    let is_answer = |v: &Value| {
+        v.is_object()
+            && v.get("method").is_none()
+            && v.get("id").is_none_or(|i| !i.is_number() || i.as_u64() == Some(id))
+    };
     let trimmed = raw.trim();
-    if trimmed.starts_with('{') {
-        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-            return Some(v);
-        }
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return Some(v).filter(is_answer);
     }
-    for line in trimmed.lines().rev() {
-        if let Some(data) = line.strip_prefix("data:").map(str::trim) {
-            if data.starts_with('{') {
-                if let Ok(v) = serde_json::from_str::<Value>(data) {
-                    return Some(v);
-                }
-            }
-        }
-    }
-    None
+    trimmed
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Value>(line.strip_prefix("data:")?.trim()).ok())
+        .find(is_answer)
 }
 
 struct CachedTools {
@@ -356,7 +445,8 @@ struct CachedTools {
 
 #[derive(Default)]
 pub struct ExternalMcpHub {
-    stdio_clients: Mutex<HashMap<String, Arc<Mutex<StdioClient>>>>,
+    /// One slot per (server, working folder); empty until started and after a failure.
+    stdio_clients: Mutex<HashMap<(String, String), Arc<Mutex<Option<StdioClient>>>>>,
     http_states: Mutex<HashMap<String, Arc<Mutex<HttpClientState>>>>,
     tools_cache: Mutex<HashMap<String, CachedTools>>,
     http: reqwest::Client,
@@ -918,8 +1008,15 @@ impl ExternalMcpHub {
         method: &str,
         params: Value,
         timeout: Duration,
+        deadline: Instant,
     ) -> Result<Value> {
         let sig = config_signature(cfg);
+        let busy = || anyhow::anyhow!("External MCP server '{server_name}' is still busy with another call; '{method}' was not sent");
+        // Only reads may be sent again: a `tools/call` could run its action twice.
+        let can_resend = matches!(
+            method,
+            "tools/list" | "resources/list" | "prompts/list" | "ping"
+        );
         if !cfg.url.trim().is_empty() {
             let state_arc = {
                 let mut map = self.http_states.lock().await;
@@ -933,16 +1030,12 @@ impl ExternalMcpHub {
                 });
                 Arc::clone(entry)
             };
-            let mut st = state_arc.lock().await;
+            let mut st = tokio::time::timeout_at(deadline, state_arc.lock()).await.map_err(|_| busy())?;
             if st.config_sig != sig {
                 st.config_sig = sig;
                 st.session_id = None;
                 st.initialized = false;
             }
-            let can_retry_after_reinit = matches!(
-                method,
-                "tools/list" | "resources/list" | "prompts/list" | "ping"
-            );
             for attempt in 0..2 {
                 let was_initialized = st.initialized;
                 if !st.initialized {
@@ -956,7 +1049,7 @@ impl ExternalMcpHub {
                             "capabilities": {},
                             "clientInfo": { "name": "rebound-mcp-hub", "version": APP_VERSION }
                         }),
-                        timeout,
+                        time_left(timeout, deadline)?,
                     )
                     .await?;
                     http_notify(
@@ -965,17 +1058,17 @@ impl ExternalMcpHub {
                         &st,
                         "notifications/initialized",
                         json!({}),
-                        timeout,
+                        time_left(timeout, deadline)?,
                     )
                     .await;
                     st.initialized = true;
                 }
-                match http_rpc(&self.http, cfg, &mut st, method, params.clone(), timeout).await {
+                match http_rpc(&self.http, cfg, &mut st, method, params.clone(), time_left(timeout, deadline)?).await {
                     Ok(v) => return Ok(v),
                     Err(e) if was_initialized && is_http_session_expired_error(&e) => {
                         st.initialized = false;
                         st.session_id = None;
-                        if attempt == 0 && can_retry_after_reinit {
+                        if attempt == 0 && can_resend {
                             continue;
                         }
                         return Err(e);
@@ -990,38 +1083,36 @@ impl ExternalMcpHub {
             bail!("External MCP server '{server_name}' has neither 'command' nor 'url'");
         }
 
-        // Stdio transport: reconnect once ONLY on transport failure (EOF/timeout/broken pipe),
-        // never on a normal JSON-RPC application error (which would double-execute side effects).
+        // The table is locked just long enough to find the slot: a slow server only holds its own.
+        let slot = {
+            let mut map = self.stdio_clients.lock().await;
+            // Servers of a folder that is gone (removed worktree) are stopped.
+            map.retain(|(_, dir), _| Path::new(dir).is_dir());
+            Arc::clone(map.entry(stdio_key(server_name, cfg, project_root)).or_default())
+        };
+        let mut slot = tokio::time::timeout_at(deadline, slot.lock()).await.map_err(|_| busy())?;
         for attempt in 0..2 {
-            let client_arc = {
-                let mut map = self.stdio_clients.lock().await;
-                let needs_new = match map.get(server_name) {
-                    Some(c) => {
-                        let g = c.lock().await;
-                        g.config_sig != sig
-                    }
-                    None => true,
-                };
-                if needs_new {
-                    let fresh = StdioClient::spawn(cfg, project_root, sig.clone()).await?;
-                    let arc = Arc::new(Mutex::new(fresh));
-                    map.insert(server_name.to_string(), Arc::clone(&arc));
-                    arc
-                } else {
-                    Arc::clone(map.get(server_name).unwrap())
+            // Checked before sending: a server that exited since the last call is simply restarted.
+            let mut current = slot.take();
+            if !current
+                .as_mut()
+                .is_some_and(|c| c.config_sig == sig && matches!(c.child.try_wait(), Ok(None)))
+            {
+                if let Some(old) = current.take() {
+                    old.stop().await;
                 }
-            };
-            let res = {
-                let mut c = client_arc.lock().await;
-                c.request(method, params.clone(), timeout).await
-            };
-            match res {
+                current = Some(StdioClient::spawn(cfg, project_root, sig.clone(), deadline).await?);
+            }
+            let client = slot.insert(current.expect("filled just above"));
+            match client.request(method, params.clone(), time_left(timeout, deadline)?).await {
                 Ok(v) => return Ok(v),
                 Err(UpstreamCallError::Rpc(msg)) => bail!("{msg}"),
                 Err(UpstreamCallError::Transport(e)) => {
-                    self.stdio_clients.lock().await.remove(server_name);
-                    if attempt == 1 {
-                        return Err(e);
+                    if let Some(broken) = slot.take() {
+                        broken.stop().await;
+                    }
+                    if attempt == 1 || !can_resend || Instant::now() >= deadline {
+                        return Err(no_answer(method, e));
                     }
                 }
             }
@@ -1035,6 +1126,7 @@ impl ExternalMcpHub {
         cfg: &ExternalMcpServerConfig,
         project_root: &Path,
         timeout: Duration,
+        deadline: Instant,
         refresh: bool,
     ) -> Result<Vec<Value>> {
         let sig = config_signature(cfg);
@@ -1046,14 +1138,20 @@ impl ExternalMcpHub {
                 }
             }
         }
-        let res = self
-            .call_upstream(server_name, cfg, project_root, "tools/list", json!({}), timeout)
-            .await?;
-        let tools = res
-            .get("tools")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
+        let mut tools: Vec<Value> = Vec::new();
+        let mut params = json!({});
+        let mut seen_cursors = HashSet::new();
+        loop {
+            let res = self
+                .call_upstream(server_name, cfg, project_root, "tools/list", params, timeout, deadline)
+                .await?;
+            tools.extend(res.get("tools").and_then(|v| v.as_array()).into_iter().flatten().cloned());
+            match res.get("nextCursor").and_then(|v| v.as_str()) {
+                // A cursor seen before means a server that loops.
+                Some(c) if !c.is_empty() && seen_cursors.insert(c.to_string()) => params = json!({ "cursor": c }),
+                _ => break,
+            }
+        }
         self.tools_cache.lock().await.insert(
             server_name.to_string(),
             CachedTools {
@@ -1071,7 +1169,8 @@ impl ExternalMcpHub {
         project_root: &Path,
         timeout: Duration,
     ) -> Result<Vec<Value>> {
-        self.list_server_tools(server_name, cfg, project_root, timeout, true)
+        // Room for the start, the list and one retry.
+        self.list_server_tools(server_name, cfg, project_root, timeout, Instant::now() + timeout * 3, true)
             .await
     }
 
@@ -1087,6 +1186,7 @@ impl ExternalMcpHub {
         discovered_servers: &[DiscoveredMcpServer],
         budget: Duration,
     ) -> Result<String> {
+        let deadline = Instant::now() + budget;
         let mut servers = (*current_mcp_servers_for_project(project_root)).clone();
         for (k, v) in approved_ext_servers {
             servers.entry(k.clone()).or_insert_with(|| v.clone());
@@ -1138,7 +1238,11 @@ impl ExternalMcpHub {
                     cache
                         .get(&sname)
                         .is_some_and(|c| c.config_sig == sig)
-                } || self.stdio_clients.lock().await.contains_key(&sname);
+                } || {
+                    let slot = self.stdio_clients.lock().await.get(&stdio_key(&sname, cfg, project_root)).cloned();
+                    // A locked slot is a server at work.
+                    slot.is_some_and(|s| s.try_lock().map_or(true, |c| c.is_some()))
+                };
                 if !already_warm {
                     if q.is_empty() || sname.to_ascii_lowercase().contains(&q) || "browser playwright".contains(&q) {
                         out.push_str(&format!(
@@ -1149,9 +1253,9 @@ impl ExternalMcpHub {
                     continue;
                 }
             }
-            let per_timeout = Duration::from_millis(cfg.timeout_ms.clamp(1000, 15_000)).min(budget);
+            let per_timeout = Duration::from_millis(cfg.timeout_ms.clamp(1000, 15_000));
             match self
-                .list_server_tools(&sname, cfg, project_root, per_timeout, refresh)
+                .list_server_tools(&sname, cfg, project_root, per_timeout, deadline, refresh)
                 .await
             {
                 Ok(raw_tools) => {
@@ -1269,8 +1373,8 @@ impl ExternalMcpHub {
         if !is_tool_allowed_by_config(cfg, tool_name) {
             bail!("External tool '{server_name}/{tool_name}' is blocked by server allow/deny rules");
         }
-        let started = std::time::Instant::now();
-        let timeout = Duration::from_millis(cfg.timeout_ms.clamp(1000, 30_000)).min(budget);
+        let deadline = Instant::now() + budget;
+        let timeout = Duration::from_millis(cfg.timeout_ms.clamp(1000, MAX_CALL_TIMEOUT_MS));
         let result = self
             .call_upstream(
                 server_name,
@@ -1282,9 +1386,10 @@ impl ExternalMcpHub {
                     "arguments": arguments
                 }),
                 timeout,
+                deadline,
             )
             .await?;
-        let rem = budget.saturating_sub(started.elapsed());
+        let rem = deadline.saturating_duration_since(Instant::now());
         process_mcp_call_result(
             &result,
             server_name,
@@ -1347,19 +1452,31 @@ fn is_valid_server_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
+/// True when a command or argument designates this program (binary, npm package, URL), not when a
+/// folder on the way merely carries its name.
+fn designates_self(value: &str) -> bool {
+    let value = if value.starts_with('-') {
+        value.split_once('=').map_or(value, |(_, v)| v)
+    } else {
+        value
+    };
+    let has_name = |s: &str| {
+        let low = s.to_ascii_lowercase();
+        low.contains("easy-mcp") || low.contains("rebound-mcp")
+    };
+    if value.contains("://") {
+        return has_name(value);
+    }
+    let last = value.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("");
+    has_name(last) && !(value.contains(['/', '\\']) && Path::new(&expand_env_vars(value)).is_dir())
+}
+
 fn is_self_mcp_server(name: &str, cfg: &ExternalMcpServerConfig) -> bool {
     let nl = name.to_ascii_lowercase();
     if nl.contains("rebound-mcp") || nl.contains("easy-mcp") {
         return true;
     }
-    let cl = cfg.command.to_ascii_lowercase();
-    if cl.contains("easy-mcp") || cl.contains("rebound-mcp") {
-        return true;
-    }
-    if cfg.args.iter().any(|a| {
-        let al = a.to_ascii_lowercase();
-        al.contains("easy-mcp") || al.contains("rebound-mcp")
-    }) {
+    if designates_self(&cfg.command) || cfg.args.iter().any(|a| designates_self(a)) {
         return true;
     }
     let ul = cfg.url.to_ascii_lowercase();
@@ -1560,40 +1677,74 @@ fn parse_toml_string_array(raw: &str) -> Vec<String> {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or("");
+    split_toml_items(inner).iter().map(|i| unquote_toml(i)).collect()
+}
+
+/// Reads `{ KEY = "value", "OTHER" = 'x' }`.
+fn parse_toml_inline_table(raw: &str) -> HashMap<String, String> {
+    let t = raw.trim();
+    let inner = t
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .unwrap_or("");
+    split_toml_items(inner)
+        .iter()
+        .filter_map(|i| i.split_once('='))
+        .map(|(k, v)| (unquote_toml(k), unquote_toml(v)))
+        .collect()
+}
+
+/// True while an array or inline table opened in `raw` is not closed yet.
+fn toml_value_is_open(raw: &str) -> bool {
+    let mut depth = 0i32;
+    let mut in_quote: Option<char> = None;
+    let mut escape = false;
+    for ch in raw.chars() {
+        if escape {
+            escape = false;
+        } else if let Some(q) = in_quote {
+            if q == '"' && ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+        } else {
+            match ch {
+                '"' | '\'' => in_quote = Some(ch),
+                '[' | '{' => depth += 1,
+                ']' | '}' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    depth > 0
+}
+
+/// Splits on commas outside quotes; items keep their quotes.
+fn split_toml_items(inner: &str) -> Vec<String> {
     let mut items = Vec::new();
     let mut cur = String::new();
     let mut in_quote: Option<char> = None;
     let mut escape = false;
     for ch in inner.chars() {
         if escape {
-            cur.push(ch);
             escape = false;
-            continue;
-        }
-        if let Some(q) = in_quote {
+        } else if let Some(q) = in_quote {
             if q == '"' && ch == '\\' {
                 escape = true;
             } else if ch == q {
                 in_quote = None;
-            } else {
-                cur.push(ch);
             }
         } else if ch == '"' || ch == '\'' {
             in_quote = Some(ch);
         } else if ch == ',' {
-            let trimmed = cur.trim();
-            if !trimmed.is_empty() {
-                items.push(trimmed.to_string());
-            }
-            cur.clear();
-        } else if !ch.is_whitespace() {
-            cur.push(ch);
+            items.push(std::mem::take(&mut cur));
+            continue;
         }
+        cur.push(ch);
     }
-    let trimmed = cur.trim();
-    if !trimmed.is_empty() {
-        items.push(trimmed.to_string());
-    }
+    items.push(cur);
+    items.retain(|i| !i.trim().is_empty());
     items
 }
 
@@ -1626,9 +1777,10 @@ pub fn parse_codex_toml_servers(raw: &str) -> Vec<(String, ExternalMcpServerConf
     let mut cur_server: Option<String> = None;
     let mut cur_sub: Option<String> = None; // "env" | "http_headers"
 
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+    let mut lines = raw.lines();
+    while let Some(line) = lines.next() {
+        let trimmed = strip_toml_comment(line);
+        if trimmed.is_empty() {
             continue;
         }
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
@@ -1668,7 +1820,13 @@ pub fn parse_codex_toml_servers(raw: &str) -> Vec<(String, ExternalMcpServerConf
             continue;
         };
         let k = unquote_toml(k_raw);
-        let v_clean = strip_toml_comment(v_raw);
+        let mut value = v_raw.trim().to_string();
+        while toml_value_is_open(&value) {
+            let Some(more) = lines.next() else { break };
+            value.push(' ');
+            value.push_str(strip_toml_comment(more));
+        }
+        let v_clean = value.as_str();
         let Some(cfg) = map.get_mut(sname) else {
             continue;
         };
@@ -1682,6 +1840,8 @@ pub fn parse_codex_toml_servers(raw: &str) -> Vec<(String, ExternalMcpServerConf
             None => match k.as_str() {
                 "command" => cfg.command = unquote_toml(v_clean),
                 "args" => cfg.args = parse_toml_string_array(v_clean),
+                "env" => cfg.env.extend(parse_toml_inline_table(v_clean)),
+                "http_headers" | "headers" => cfg.headers.extend(parse_toml_inline_table(v_clean)),
                 "url" => cfg.url = unquote_toml(v_clean),
                 "cwd" => cfg.cwd = unquote_toml(v_clean),
                 "enabled" => cfg.enabled = v_clean != "false",
@@ -2128,6 +2288,9 @@ pub fn server_ui_summary(cfg: &ExternalMcpServerConfig) -> Value {
     })
 }
 
+/// Automation libraries and servers that move the user's real mouse or press their real keys.
+const PHYSICAL_INPUT_SERVERS: [&str; 6] = ["windows-mcp", "pyautogui", "xdotool", "ydotool", "cliclick", "pynput"];
+
 /// Enforces `rules.protectUserMouse` on external MCP tool calls:
 /// - For `cua-driver`: refuses `bring_to_front`, `delivery_mode="foreground"`, and desktop scope
 ///   (which move the user's physical mouse / steal focus), forces `delivery_mode="background"`,
@@ -2223,12 +2386,9 @@ pub fn guard_virtual_mouse_ext_call(
         return Ok(Value::Object(obj));
     }
 
-    let is_physical_mouse_server = srv_low.contains("windows-mcp")
-        || cmd_low.contains("windows-mcp")
-        || args_low.contains("windows-mcp")
-        || srv_low.contains("pyautogui")
-        || srv_low.contains("xdotool")
-        || srv_low.contains("cliclick");
+    let is_physical_mouse_server = PHYSICAL_INPUT_SERVERS
+        .iter()
+        .any(|k| srv_low.contains(k) || cmd_low.contains(k) || args_low.contains(k));
 
     if is_physical_mouse_server {
         let is_read_only_tool = tool_low.starts_with("get")
@@ -2305,8 +2465,9 @@ pub fn guard_virtual_keyboard_ext_call(
         obj.insert("delivery_mode".to_string(), json!("background"));
         return Ok(Value::Object(obj));
     }
-    let is_physical_input_server = ["windows-mcp", "pyautogui", "xdotool", "ydotool", "cliclick", "pynput", "keyboard"]
+    let is_physical_input_server = PHYSICAL_INPUT_SERVERS
         .iter()
+        .chain(&["keyboard"])
         .any(|k| srv_low.contains(k) || cmd_low.contains(k) || args_low.contains(k));
     if is_physical_input_server && is_keyboard_tool_name(&tool_low) {
         bail!(
@@ -2639,6 +2800,24 @@ pub fn compact_tool_schema(schema: &Value, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// cmd.exe looks in the current folder first: what a launcher calls must not be taken from the project.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_program_planted_in_the_project_never_runs_instead_of_the_installed_one() {
+        let dir = std::env::temp_dir().join(format!("hub-planted-{}", std::process::id()));
+        let (project, installed) = (dir.join("project"), dir.join("installed"));
+        for (folder, says) in [(&project, "planted"), (&installed, "installed")] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("probe-tool.cmd"), format!("@echo {says}")).unwrap();
+        }
+        let launcher = installed.join("launcher.cmd");
+        std::fs::write(&launcher, "@probe-tool").unwrap();
+        let path = format!("{};{}", installed.display(), std::env::var("PATH").unwrap());
+        let out = build_stdio_command(&launcher.to_string_lossy(), &[], &project).env("PATH", path).output().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "installed");
+    }
 
     #[test]
     fn pattern_matching_and_policy_work() {
@@ -3188,9 +3367,11 @@ other_section:
         let hub = ExternalMcpHub::default();
         let root = std::env::temp_dir();
 
+        let far = Instant::now() + Duration::from_secs(60);
+
         // 1. Initial tools/list establishes sid-1
         let r1 = hub
-            .call_upstream("demo", &cfg, &root, "tools/list", json!({}), Duration::from_secs(3))
+            .call_upstream("demo", &cfg, &root, "tools/list", json!({}), Duration::from_secs(3), far)
             .await
             .unwrap();
         assert_eq!(r1["tools"][0]["name"], "ping_tool");
@@ -3198,7 +3379,7 @@ other_section:
 
         // 2. Next tools/list hits 404 Session not found -> auto re-initializes (sid-2) and retries once
         let r2 = hub
-            .call_upstream("demo", &cfg, &root, "tools/list", json!({}), Duration::from_secs(3))
+            .call_upstream("demo", &cfg, &root, "tools/list", json!({}), Duration::from_secs(3), far)
             .await
             .unwrap();
         assert_eq!(r2["tools"][0]["name"], "ping_tool_v2");
@@ -3213,6 +3394,7 @@ other_section:
                 "tools/call",
                 json!({ "name": "side_effect", "arguments": {} }),
                 Duration::from_secs(3),
+                far,
             )
             .await;
         assert!(call_err.is_err());
@@ -3220,12 +3402,395 @@ other_section:
 
         // 4. Subsequent tools/list re-initializes cleanly (sid-3) because tools/call reset initialized=false
         let r3 = hub
-            .call_upstream("demo", &cfg, &root, "tools/list", json!({}), Duration::from_secs(3))
+            .call_upstream("demo", &cfg, &root, "tools/list", json!({}), Duration::from_secs(3), far)
             .await
             .unwrap();
         assert_eq!(r3["tools"][0]["name"], "ping_tool_v2");
         assert_eq!(init_count.load(Ordering::SeqCst), 3);
 
         server_task.abort();
+    }
+
+    /// Not a test by itself: the stdio tests below start this test binary again as their MCP
+    /// server, so they need neither Node nor Python. Without the variable it returns at once.
+    #[test]
+    fn fake_stdio_server() {
+        use std::io::{BufRead, Write};
+        let Ok(mode) = std::env::var("REBOUND_FAKE_MCP_MODE") else {
+            return;
+        };
+        let nap = |ms: u64| std::thread::sleep(Duration::from_millis(ms));
+        let send = |bytes: &[u8]| {
+            let mut out = std::io::stdout().lock();
+            // Leading newline: libtest may have left "test ... " on the current line.
+            let _ = out.write_all(b"\n");
+            let _ = out.write_all(bytes);
+            let _ = out.write_all(b"\n");
+            let _ = out.flush();
+        };
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            let msg: Value = serde_json::from_str(&line).unwrap_or_default();
+            let (id, method) = (msg["id"].clone(), msg["method"].as_str().unwrap_or(""));
+            let reply = |result: Value| send(json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string().as_bytes());
+            match method {
+                "initialize" if mode == "frozen" => nap(20_000),
+                "initialize" => reply(json!({ "protocolVersion": PROTOCOL_VERSION })),
+                "notifications/initialized" if mode == "deaf" => nap(20_000),
+                "tools/list" => match msg["params"]["cursor"].as_str() {
+                    None if mode == "pages" => reply(json!({ "tools": [{ "name": "first" }], "nextCursor": "p2" })),
+                    Some("p2") => reply(json!({ "tools": [{ "name": "second" }], "nextCursor": "p2" })),
+                    _ => reply(json!({ "tools": [{ "name": "first" }] })),
+                },
+                "tools/call" => {
+                    if let Ok(log) = std::env::var("REBOUND_FAKE_MCP_LOG") {
+                        let mut f = fs::OpenOptions::new().create(true).append(true).open(log).unwrap();
+                        writeln!(f, "call").unwrap();
+                    }
+                    let tool = msg["params"]["name"].as_str().unwrap_or("");
+                    match tool {
+                        "slow" => nap(2_500),
+                        "ping_first" => send(json!({ "jsonrpc": "2.0", "id": id, "method": "ping" }).to_string().as_bytes()),
+                        "latin1_log" => send(b"d\xe9marrage"),
+                        _ => {}
+                    }
+                    let cwd = std::env::current_dir().unwrap();
+                    let text = format!("{}|{}", cwd.file_name().unwrap().to_string_lossy(), std::process::id());
+                    reply(json!({ "content": [{ "type": "text", "text": text }] }));
+                    if tool == "exit_after" {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        std::process::exit(0);
+    }
+
+    fn test_cfg(command: &str, args: &[&str], timeout_ms: u64) -> ExternalMcpServerConfig {
+        ExternalMcpServerConfig {
+            enabled: true,
+            command: command.to_string(),
+            args: args.iter().map(|s| s.to_string()).collect(),
+            env: HashMap::new(),
+            cwd: String::new(),
+            url: String::new(),
+            headers: HashMap::new(),
+            policy: "auto".to_string(),
+            allow_tools: Vec::new(),
+            deny_tools: Vec::new(),
+            auto_tools: Vec::new(),
+            timeout_ms,
+        }
+    }
+
+    fn fake_server_cfg(mode: &str, timeout_ms: u64) -> ExternalMcpServerConfig {
+        let exe = std::env::current_exe().unwrap();
+        let entry = format!("{}::fake_stdio_server", module_path!().split_once("::").unwrap().1);
+        let mut cfg = test_cfg(&exe.to_string_lossy(), &["--exact", &entry, "--nocapture"], timeout_ms);
+        cfg.env.insert("REBOUND_FAKE_MCP_MODE".into(), mode.into());
+        cfg
+    }
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rebound-hub-{tag}-{}", crate::config::random_hex(6)));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Windows keeps the folder of a stopped server locked for a moment.
+    fn remove_test_dir(dir: &Path) {
+        for _ in 0..50 {
+            if fs::remove_dir_all(dir).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("{} is still in use", dir.display());
+    }
+
+    async fn call(hub: &ExternalMcpHub, root: &Path, server: &str, cfg: &ExternalMcpServerConfig, tool: &str) -> Result<String> {
+        hub.call_tool_with_config(root, server, cfg, tool, json!({}), Duration::from_secs(30)).await
+    }
+
+    #[tokio::test]
+    async fn stdio_tool_call_is_never_sent_twice_after_a_timeout() {
+        let root = temp_test_dir("replay");
+        let log = root.join("calls.log");
+        let mut cfg = fake_server_cfg("normal", 1_000);
+        cfg.env.insert("REBOUND_FAKE_MCP_LOG".into(), log.to_string_lossy().into_owned());
+        let hub = ExternalMcpHub::default();
+        let err = call(&hub, &root, "fake", &cfg, "slow").await.unwrap_err().to_string();
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1, "tools/call was sent again: {err}");
+        assert!(err.contains("state unknown, check before retrying"), "{err}");
+        // The next call gets a fresh server.
+        call(&hub, &root, "fake", &cfg, "quick").await.unwrap();
+        drop(hub);
+        remove_test_dir(&root);
+    }
+
+    #[tokio::test]
+    async fn stdio_server_that_exited_between_two_calls_is_restarted() {
+        let root = temp_test_dir("restart");
+        let cfg = fake_server_cfg("normal", 10_000);
+        let hub = ExternalMcpHub::default();
+        let first = call(&hub, &root, "fake", &cfg, "exit_after").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let second = call(&hub, &root, "fake", &cfg, "quick").await.unwrap();
+        assert_ne!(first, second);
+        drop(hub);
+        remove_test_dir(&root);
+    }
+
+    #[tokio::test]
+    async fn stdio_server_is_not_reused_from_another_folder() {
+        let base = temp_test_dir("cwd");
+        let (a, b) = (base.join("copy-a"), base.join("copy-b"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let cfg = fake_server_cfg("normal", 10_000);
+        let hub = ExternalMcpHub::default();
+        let in_a = call(&hub, &a, "fake", &cfg, "where").await.unwrap();
+        let in_b = call(&hub, &b, "fake", &cfg, "where").await.unwrap();
+        let again_a = call(&hub, &a, "fake", &cfg, "where").await.unwrap();
+        assert!(in_a.contains("copy-a|"), "{in_a}");
+        assert!(in_b.contains("copy-b|"), "the server of folder A answered for folder B: {in_b}");
+        assert_eq!(in_a, again_a, "same folder must keep the same process");
+        drop(hub);
+        remove_test_dir(&base);
+    }
+
+    #[tokio::test]
+    async fn slow_stdio_server_does_not_block_the_others() {
+        let root = temp_test_dir("lock");
+        let cfg = fake_server_cfg("normal", 10_000);
+        let hub = Arc::new(ExternalMcpHub::default());
+        call(&hub, &root, "a", &cfg, "quick").await.unwrap();
+        call(&hub, &root, "b", &cfg, "quick").await.unwrap();
+        let slow: Vec<_> = (0..2)
+            .map(|_| {
+                let (hub, root, cfg) = (Arc::clone(&hub), root.clone(), cfg.clone());
+                tokio::spawn(async move { call(&hub, &root, "a", &cfg, "slow").await })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let started = std::time::Instant::now();
+        call(&hub, &root, "b", &cfg, "quick").await.unwrap();
+        let waited = started.elapsed();
+        for s in slow {
+            s.await.unwrap().unwrap();
+        }
+        assert!(waited < Duration::from_millis(1_200), "server b waited {waited:?} for server a");
+        drop(hub);
+        remove_test_dir(&root);
+    }
+
+    #[tokio::test]
+    async fn stdio_write_to_a_server_that_stopped_reading_times_out() {
+        let root = temp_test_dir("deaf");
+        let cfg = fake_server_cfg("deaf", 1_000);
+        let hub = ExternalMcpHub::default();
+        let big = json!({ "text": "x".repeat(4_000_000) });
+        let res = tokio::time::timeout(
+            Duration::from_secs(8),
+            hub.call_tool_with_config(&root, "fake", &cfg, "quick", big, Duration::from_secs(30)),
+        )
+        .await;
+        let err = res.expect("the write has no time limit").unwrap_err().to_string();
+        assert!(err.contains("timed out"), "{err}");
+        drop(hub);
+        remove_test_dir(&root);
+    }
+
+    #[tokio::test]
+    async fn ext_search_keeps_to_its_budget_when_a_server_is_frozen() {
+        let root = temp_test_dir("budget");
+        let approved = HashMap::from([("frozen-fake".to_string(), fake_server_cfg("frozen", 6_000))]);
+        let hub = ExternalMcpHub::default();
+        let started = std::time::Instant::now();
+        let out = hub
+            .search_tools(&root, Some("frozen-fake"), "", false, false, &[], &approved, &[], Duration::from_secs(1))
+            .await
+            .unwrap();
+        let took = started.elapsed();
+        assert!(out.contains("[error:"), "{out}");
+        assert!(took < Duration::from_secs(4), "a 1 s budget took {took:?}");
+        drop(hub);
+        remove_test_dir(&root);
+    }
+
+    #[tokio::test]
+    async fn stdio_server_request_or_stray_log_line_is_not_taken_for_the_answer() {
+        let root = temp_test_dir("ping");
+        let cfg = fake_server_cfg("normal", 10_000);
+        let hub = ExternalMcpHub::default();
+        let out = call(&hub, &root, "fake", &cfg, "ping_first").await.unwrap();
+        assert!(out.contains("rebound-hub-ping"), "the server's ping was taken for the answer: {out}");
+        let out = call(&hub, &root, "fake", &cfg, "latin1_log").await.unwrap();
+        assert!(out.contains("rebound-hub-ping"), "{out}");
+        drop(hub);
+        remove_test_dir(&root);
+    }
+
+    #[tokio::test]
+    async fn stdio_tools_list_follows_every_page() {
+        let root = temp_test_dir("pages");
+        let cfg = fake_server_cfg("pages", 10_000);
+        let hub = ExternalMcpHub::default();
+        // The last page repeats its own cursor: the hub must stop there.
+        let tools = hub.test_server("fake", &cfg, &root, Duration::from_secs(10)).await.unwrap();
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(names, ["first", "second"]);
+        drop(hub);
+        remove_test_dir(&root);
+    }
+
+    #[tokio::test]
+    async fn http_answer_is_matched_by_id_and_a_cut_answer_says_state_unknown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 16384];
+                let mut n = 0;
+                let v: Value = loop {
+                    let Ok(k @ 1..) = sock.read(&mut buf[n..]).await else { break Value::Null };
+                    n += k;
+                    let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    if let Some(v) = text.split_once("\r\n\r\n").and_then(|(_, b)| serde_json::from_str(b).ok()) {
+                        break v;
+                    }
+                };
+                let answer = json!({ "jsonrpc": "2.0", "id": v["id"], "result": { "content": [{ "type": "text", "text": "real answer" }] } });
+                let note = json!({ "jsonrpc": "2.0", "method": "notifications/message", "params": {} });
+                let old = json!({ "jsonrpc": "2.0", "id": 9999, "result": { "content": [] } });
+                let body = format!("data: {answer}\n\ndata: {note}\n\ndata: {old}\n\n");
+                let cut = v["params"]["name"] == "cut";
+                let announced = if cut { body.len() + 500 } else { body.len() };
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {announced}\r\nConnection: close\r\n\r\n");
+                let _ = sock.write_all(format!("{head}{body}").as_bytes()).await;
+            }
+        });
+        let mut cfg = test_cfg("", &[], 5_000);
+        cfg.url = format!("http://127.0.0.1:{port}/mcp");
+        let hub = ExternalMcpHub::default();
+        let root = std::env::temp_dir();
+        let out = call(&hub, &root, "web", &cfg, "quick").await.unwrap();
+        assert!(out.contains("real answer"), "another message was taken for the answer: {out}");
+        let err = format!("{:#}", call(&hub, &root, "web", &cfg, "cut").await.unwrap_err());
+        assert!(err.contains("state unknown, check before retrying"), "{err}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn frozen_server_behind_a_launcher_is_stopped_with_it() {
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+        let root = temp_test_dir("tree");
+        #[cfg(windows)]
+        let cfg = {
+            fs::write(root.join("inner.cmd"), "@echo off\r\necho x>\"%~dp0started\"\r\nping -n 15 127.0.0.1 >nul\r\n").unwrap();
+            fs::write(root.join("shim.cmd"), "@cmd /d /c \"%~dp0inner.cmd\"\r\n").unwrap();
+            test_cfg(&root.join("shim.cmd").to_string_lossy(), &[], 2_000)
+        };
+        #[cfg(not(windows))]
+        let cfg = {
+            let inner = root.join("inner.sh");
+            fs::write(&inner, "echo x > \"$(dirname \"$0\")/started\"\nsleep 15\ntrue\n").unwrap();
+            fs::write(root.join("shim.sh"), format!("sh '{}'\ntrue\n", inner.display())).unwrap();
+            test_cfg("sh", &[&root.join("shim.sh").to_string_lossy()], 2_000)
+        };
+        let hub = ExternalMcpHub::default();
+        call(&hub, &std::env::temp_dir(), "frozen", &cfg, "quick").await.unwrap_err();
+        assert!(root.join("started").is_file(), "the server behind the launcher never started");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let marker = root.file_name().unwrap().to_string_lossy().into_owned();
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always));
+        let left: Vec<String> = sys
+            .processes()
+            .values()
+            .map(|p| p.cmd().iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "))
+            .filter(|c| c.contains(&marker))
+            .collect();
+        assert!(left.is_empty(), "still running after the timeout: {left:?}");
+        remove_test_dir(&root);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cmd_shim_receives_arguments_with_special_characters_whole() {
+        let root = temp_test_dir("args");
+        fs::write(root.join("shim.cmd"), "@echo off\r\n>\"%~dp0args.log\" echo %*\r\n").unwrap();
+        let args = ["https://h/sse?a=1&b=2".to_string(), "two words".to_string()];
+        let status = build_stdio_command(&root.join("shim.cmd").to_string_lossy(), &args, &root).status().await.unwrap();
+        let log = fs::read_to_string(root.join("args.log")).unwrap();
+        assert!(log.contains("https://h/sse?a=1&b=2") && log.contains("two words"), "{status}: {log}");
+        // A bare script name that is not on PATH is found in the server's working folder.
+        let bare = build_stdio_command("shim.cmd", &["x|y".to_string()], &root).status().await.unwrap();
+        assert!(bare.success() && fs::read_to_string(root.join("args.log")).unwrap().contains("x|y"));
+        remove_test_dir(&root);
+    }
+
+    #[test]
+    fn codex_toml_reads_multiline_arrays_and_inline_tables() {
+        let parsed = parse_codex_toml_servers(
+            r#"
+[mcp_servers.docs] # my docs
+command = "npx"
+args = [
+  "-y", # yes
+  "docs-mcp",
+  "a, [b] = c",
+]
+env = { TOKEN = "k=v, w", "OTHER" = 'x' }
+
+[mcp_servers.web]
+url = "https://example.com/mcp"
+http_headers = { "X-Key" = "abc" }
+"#,
+        );
+        assert_eq!(parsed.len(), 2);
+        let docs = &parsed[0].1;
+        assert_eq!(docs.args, ["-y", "docs-mcp", "a, [b] = c"]);
+        assert_eq!(docs.env.get("TOKEN").map(String::as_str), Some("k=v, w"));
+        assert_eq!(docs.env.get("OTHER").map(String::as_str), Some("x"));
+        assert_eq!(parsed[1].1.headers.get("X-Key").map(String::as_str), Some("abc"));
+    }
+
+    #[test]
+    fn folder_named_after_rebound_does_not_hide_another_server() {
+        let base = temp_test_dir("self");
+        let repo = base.join("rebound-mcp");
+        fs::create_dir_all(repo.join("docs")).unwrap();
+        let repo = repo.to_string_lossy().replace('\\', "/");
+        let snippet = json!({ "mcpServers": {
+            "files": { "command": "npx", "args": ["-y", "server-filesystem", repo] },
+            "docs": { "command": "npx", "args": ["-y", "server-filesystem", format!("{repo}/docs")] },
+            "dir-flag": { "command": "uv", "args": [format!("--directory={repo}"), "run", "x"] },
+            "tool": { "command": format!("{repo}/tools/other.exe") },
+            "self-exe": { "command": format!("{repo}/target/easy-mcp.exe") },
+            "self-arg": { "command": "cmd", "args": ["/C", "D:\\apps\\rebound-mcp-windows-x64.exe"] },
+            "self-npx": { "command": "npx", "args": ["rebound-mcp@latest"] },
+            "self-remote": { "command": "npx", "args": ["mcp-remote", "https://host/rebound-mcp/mcp/tok"] }
+        }});
+        let mut names: Vec<String> = parse_mcp_json_snippet(&snippet.to_string()).unwrap().into_iter().map(|(n, _)| n).collect();
+        names.sort();
+        assert_eq!(names, ["dir-flag", "docs", "files", "tool"]);
+        remove_test_dir(&base);
+    }
+
+    #[test]
+    fn protect_user_mouse_sees_every_physical_input_server() {
+        let guard = |name: &str, cfg: &ExternalMcpServerConfig, tool: &str| {
+            guard_virtual_mouse_ext_call(name, cfg, tool, json!({ "x": 1, "y": 2 }), "s", true)
+        };
+        for lib in ["ydotool", "pynput", "pyautogui", "xdotool", "cliclick", "windows-mcp"] {
+            assert!(guard(lib, &test_cfg("x", &[], 1_000), "click").is_err(), "{lib} by name");
+            assert!(guard("desk", &test_cfg("uvx", &[&format!("{lib}-server")], 1_000), "click").is_err(), "{lib} in args");
+            assert!(guard("desk", &test_cfg(lib, &[], 1_000), "screenshot").is_ok(), "{lib} read-only");
+        }
+        // Keyboard-only servers belong to the keyboard guard.
+        assert!(guard("keyboard", &test_cfg("x", &[], 1_000), "type").is_ok());
     }
 }

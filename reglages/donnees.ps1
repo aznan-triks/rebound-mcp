@@ -8,7 +8,7 @@ function Resolve-EasyMcpHome {
   $local = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $HOME 'AppData\Local' }
   $ptr = Join-Path $local 'rebound-mcp\data-dir.txt'
   if (Test-Path -LiteralPath $ptr -PathType Leaf) {
-    $raw = (Get-Content -LiteralPath $ptr -Raw -ErrorAction SilentlyContinue)
+    $raw = (Get-Content -LiteralPath $ptr -Raw -Encoding UTF8 -ErrorAction SilentlyContinue)
     if ($raw -and $raw.Trim()) { return [Environment]::ExpandEnvironmentVariables($raw.Trim().Trim('"')) }
   }
   return (Join-Path $HOME '.easy-mcp')
@@ -44,7 +44,7 @@ function Get-Texte([string]$Cle, [hashtable]$Vars = @{}) {
 }
 
 function Test-Registre([string]$p) {
-  try { $j = Get-Content -LiteralPath $p -Raw | ConvertFrom-Json } catch { return (Get-Texte 'err.registry_json' @{ err = $_.Exception.Message }) }
+  try { $j = Get-Content -LiteralPath $p -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return (Get-Texte 'err.registry_json' @{ err = $_.Exception.Message }) }
   if ($null -eq $j.outils) { return (Get-Texte 'err.registry_list') }
 }
 
@@ -178,7 +178,7 @@ $Champs = @(
 function Read-ReglagesFichier([string]$Cle) {
   $f = $ReglagesFichiers[$Cle]
   if (-not (Test-Path -LiteralPath $f)) { return [pscustomobject]@{} }
-  Get-Content -LiteralPath $f -Raw | ConvertFrom-Json
+  Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json
 }
 
 function Get-Valeur($Objet, [string]$Chemin) {
@@ -288,7 +288,7 @@ function Add-DossierRecent([string]$Dossier) {  # same list and limit (10) as se
 
 function Get-DossiersRecents {
   if (-not (Test-Path -LiteralPath $ReglagesRecents)) { return @() }
-  @(Get-Content -LiteralPath $ReglagesRecents -Raw | ConvertFrom-Json) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) }
+  (Get-Content -LiteralPath $ReglagesRecents -Raw -Encoding UTF8 | ConvertFrom-Json) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) }
 }
 
 # ---- UI themes: palettes in themes.json, chosen id stored in ~\.easy-mcp\interface.json ----
@@ -297,7 +297,7 @@ $ThemeChoixFichier = Join-Path $EasyMcpHome 'interface.json'
 
 # List of themes (id + name; styling is in interface/themes.css); throws explicitly if unreadable or incomplete.
 function Get-Themes {
-  $liste = @((Get-Content -LiteralPath $ThemesFichier -Raw | ConvertFrom-Json).themes)
+  $liste = @((Get-Content -LiteralPath $ThemesFichier -Raw -Encoding UTF8 | ConvertFrom-Json).themes)
   if (-not $liste.Count) { throw "themes.json: no themes." }
   foreach ($th in $liste) {
     if ("$($th.id)" -notmatch '^[a-z0-9-]+$' -or -not $th.nom) { throw "themes.json: a theme has a missing or invalid id (a-z, 0-9, hyphen) or no name." }
@@ -308,7 +308,7 @@ function Get-Themes {
 # Stored theme; if no valid choice (missing file, removed theme), falls back to the first one.
 function Get-ThemeChoisi($Themes) {
   $id = $null
-  if (Test-Path -LiteralPath $ThemeChoixFichier) { try { $id = (Get-Content -LiteralPath $ThemeChoixFichier -Raw | ConvertFrom-Json).theme } catch { $id = $null } }
+  if (Test-Path -LiteralPath $ThemeChoixFichier) { try { $id = (Get-Content -LiteralPath $ThemeChoixFichier -Raw -Encoding UTF8 | ConvertFrom-Json).theme } catch { $id = $null } }
   $t = $Themes | Where-Object { $_.id -eq $id } | Select-Object -First 1
   if ($t) { $t } else { $Themes[0] }
 }
@@ -318,7 +318,7 @@ function Set-ThemeChoisi([string]$Id) { Set-Interface 'theme' $Id }
 # ---- Window state (same file as theme): last chosen folder, window size and position, language ----
 function Get-Interface {
   if (-not (Test-Path -LiteralPath $ThemeChoixFichier)) { return [pscustomobject]@{} }
-  try { Get-Content -LiteralPath $ThemeChoixFichier -Raw | ConvertFrom-Json } catch { [pscustomobject]@{} }   # damaged file: reset to empty
+  try { Get-Content -LiteralPath $ThemeChoixFichier -Raw -Encoding UTF8 | ConvertFrom-Json } catch { [pscustomobject]@{} }   # damaged file: reset to empty
 }
 function Set-Interface([string]$Cle, $Valeur) {
   New-Item -ItemType Directory -Force (Split-Path $ThemeChoixFichier) | Out-Null

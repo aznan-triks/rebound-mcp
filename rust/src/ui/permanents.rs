@@ -1,5 +1,8 @@
 use super::*;
 
+/// Held around every load-change-save of the project list, so two actions never overwrite each other.
+pub(super) static PERM_LIST_LOCK: Mutex<()> = Mutex::new(());
+
 pub(super) fn find_free_port(start: u16) -> u16 {
     for p in start..=start.saturating_add(50) {
         if std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() {
@@ -63,8 +66,6 @@ pub(super) fn spawn_permanent_child(inst: &PermanentInstance) -> std::result::Re
         "serve".to_string(),
         "--port".to_string(),
         inst.port.to_string(),
-        "--token".to_string(),
-        inst.token.clone(),
         "--path-slug".to_string(),
         inst.slug.clone(),
         "--no-open".to_string(),
@@ -90,7 +91,9 @@ pub(super) fn spawn_permanent_child(inst: &PermanentInstance) -> std::result::Re
         .unwrap_or_else(|_| Stdio::null());
 
     let mut cmd = std::process::Command::new(&exe);
+    // The token goes through the environment: arguments are readable by every local user.
     cmd.args(&args)
+        .env("EASY_MCP_TOKEN", &inst.token)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr_stdio);
@@ -126,9 +129,10 @@ pub(super) fn spawn_permanent_child(inst: &PermanentInstance) -> std::result::Re
 /// Ensures `port` is free before spawning a permanent MCP server:
 /// - If an orphaned easy-mcp / rebound-mcp process is holding it without an admin file, cleans it up.
 /// - If another program owns the port, refuses safely with an explicit error.
-pub(super) async fn ensure_port_ready_for_start(state: &UiState, port: u16) -> std::result::Result<(), String> {
+pub(super) async fn ensure_port_ready_for_start(state: &UiState, port: u16, folder: &str) -> std::result::Result<(), String> {
     if let Some(pid) = crate::platform::listening_pid(port) {
-        if crate::platform::is_rebound_mcp_process(pid) {
+        // Only an orphan of this very project: another data folder may run its own server on this port.
+        if crate::platform::is_rebound_mcp_process(pid) && crate::platform::process_has_arg(pid, folder) {
             append_supervisor_log(&format!(
                 "Cleaning up orphaned rebound-mcp instance on port {port} (pid {pid}) before restart"
             ));
@@ -160,10 +164,10 @@ pub(super) async fn start_permanent_instance(
     inst: &PermanentInstance,
 ) -> std::result::Result<(), String> {
     state.invalidate_instances_cache();
-    if state.list_instances().iter().any(|r| r.port == inst.port) {
+    if state.list_instances().iter().any(|r| runs_here(r, inst)) {
         return Ok(());
     }
-    ensure_port_ready_for_start(state, inst.port).await?;
+    ensure_port_ready_for_start(state, inst.port, &inst.folder).await?;
     let mut child = spawn_permanent_child(inst).map_err(|e| {
         state.t(
             "srv.err.perm_start_failed",
@@ -204,6 +208,7 @@ pub(super) async fn start_permanent_instance(
             state.invalidate_instances_cache();
             state.mark_perm_started(inst.port);
             schedule_funnel_refresh(state);
+            crate::platform::reap(Ok(child));
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -212,6 +217,7 @@ pub(super) async fn start_permanent_instance(
         state.invalidate_instances_cache();
         state.mark_perm_started(inst.port);
         schedule_funnel_refresh(state);
+        crate::platform::reap(Ok(child));
         Ok(())
     } else {
         let stderr_detail = crate::debug_log::read_serve_log_tail(inst.port, 6);
@@ -235,16 +241,59 @@ pub(super) async fn start_permanent_instance(
     }
 }
 
-pub(super) async fn stop_permanent_by_port(state: &UiState, port: u16, slug: &str) -> bool {
+async fn process_gone_within(pid: u32, limit: Duration) -> bool {
+    let _ = tokio::task::spawn_blocking(move || crate::updater::wait_for_pid_exit(pid, limit)).await;
+    !is_process_alive(pid)
+}
+
+/// Waits for a server asked to stop, and ends it when it does not; false when it is still there.
+/// The request is only acknowledged at first: saving sessions and worktrees comes after the answer.
+pub(super) async fn finish_shutdown(rec: &AdminRecord, asked: bool) -> bool {
+    let pid = rec.pid;
+    let mut gone = process_gone_within(pid, Duration::from_secs(if asked { 15 } else { 2 })).await;
+    if !gone && pid != std::process::id() && crate::platform::is_rebound_mcp_process(pid) {
+        append_supervisor_log(&format!("Server on port {} did not stop, ending process {pid}", rec.port));
+        let _ = tokio::task::spawn_blocking(move || crate::platform::kill_process_tree(pid)).await;
+        gone = process_gone_within(pid, Duration::from_secs(3)).await;
+    }
+    if gone {
+        let _ = fs::remove_file(crate::config::admin_file(rec.port));
+    }
+    gone
+}
+
+/// Asks a server to stop and returns once its process is really gone.
+pub(super) async fn shutdown_and_wait(state: &UiState, rec: &AdminRecord) -> std::result::Result<(), String> {
+    let asked = state.call_mcp_admin("shutdown", Some(json!({})), rec.port).await.is_ok();
+    let gone = finish_shutdown(rec, asked).await;
+    state.invalidate_instances_cache();
+    if gone {
+        Ok(())
+    } else {
+        Err(state.t("srv.err.perm_stop_failed", &[("port", rec.port.to_string())]))
+    }
+}
+
+/// Whether `rec` is the server of this saved project, and not another project that took its port meanwhile.
+/// An agent may have moved the server to another folder: the one it was started with still counts.
+pub(crate) fn runs_here(rec: &AdminRecord, inst: &PermanentInstance) -> bool {
+    rec.port == inst.port
+        && (rec.project.is_empty()
+            || crate::config::normalize_project_key(Path::new(&rec.project)) == crate::config::normalize_project_key(Path::new(&inst.folder))
+            || crate::platform::process_has_arg(rec.pid, &inst.folder))
+}
+
+/// Stops the project server on its port. `Ok(false)`: nothing was running.
+pub(super) async fn stop_permanent(state: &UiState, inst: &PermanentInstance, slug: &str) -> std::result::Result<bool, String> {
+    let port = inst.port;
     state.clear_perm_started(port);
     state.invalidate_instances_cache();
     let mut stopped = false;
-    if state.list_instances().iter().any(|r| r.port == port) {
-        if state.call_mcp_admin("shutdown", Some(json!({})), port).await.is_ok() {
-            stopped = true;
-        }
+    if let Some(rec) = state.pick_instance(port).filter(|r| runs_here(r, inst)) {
+        shutdown_and_wait(state, &rec).await?;
+        stopped = true;
     } else if let Some(pid) = crate::platform::listening_pid(port) {
-        if crate::platform::is_rebound_mcp_process(pid) {
+        if crate::platform::is_rebound_mcp_process(pid) && crate::platform::process_has_arg(pid, &inst.folder) {
             append_supervisor_log(&format!(
                 "Stopping orphaned rebound-mcp instance on port {port} (pid {pid})"
             ));
@@ -256,7 +305,7 @@ pub(super) async fn stop_permanent_by_port(state: &UiState, port: u16, slug: &st
     state.invalidate_instances_cache();
     let slug_owned = slug.to_string();
     let _ = tokio::task::spawn_blocking(move || remove_funnel_path(&slug_owned)).await;
-    stopped
+    Ok(stopped)
 }
 
 pub(super) fn build_permanentes_json(state: &UiState, running: &[AdminRecord]) -> Vec<Value> {
@@ -273,7 +322,7 @@ pub(super) fn build_permanentes_json(state: &UiState, running: &[AdminRecord]) -
     load_permanent_instances()
         .into_iter()
         .map(|inst| {
-            let actif = running.iter().any(|r| r.port == inst.port);
+            let actif = running.iter().any(|r| runs_here(r, &inst));
             let in_grace = is_in_tunnel_grace(started_snapshot.get(&inst.port).copied(), now);
             let tunnel_mode = effective_tunnel_mode_for_folder(&inst.folder);
             let (tunnel_ok, tunnel_repairing, link_ready, apercu) = if tunnel_mode == "none" {
@@ -298,7 +347,7 @@ pub(super) fn build_permanentes_json(state: &UiState, running: &[AdminRecord]) -
                 let preview = if host.is_empty() {
                     format!("/{}/mcp/•••", inst.slug)
                 } else {
-                    format!("https://{host}/{}/mcp/•••", inst.slug)
+                    format!("{}/mcp/•••", crate::tunnel::funnel_public_url(&host, &inst.slug))
                 };
                 (ok, repairing, actif && route_live, preview)
             };

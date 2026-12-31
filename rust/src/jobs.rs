@@ -251,12 +251,22 @@ impl JobManager {
             return false;
         };
         let mut g = entry.lock().unwrap();
+        // A finished job keeps its result, and its process number may belong to another program by now.
+        if g.status != "running" {
+            return true;
+        }
         g.stdin_tx = None;
         if let Some(pid) = g.pid {
             kill_process_tree(pid);
         }
         g.status = "stopped".to_string();
         true
+    }
+
+    pub fn kill_all(&self) {
+        for id in self.jobs.keys() {
+            self.stop_job(id);
+        }
     }
 }
 
@@ -521,30 +531,16 @@ fn attach_child_to_manager(
         m.prune_finished();
     }
 
-    let stdout_task = child.stdout.take().map(|mut out| {
+    let stdout_task = child.stdout.take().map(|out| {
         let e = entry.clone();
         tokio::spawn(async move {
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = out.read(&mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                let chunk = decode_shell_bytes(&buf[..n]);
-                append_log(&e, &chunk);
-            }
+            pump_output(out, &e).await
         })
     });
-    let stderr_task = child.stderr.take().map(|mut err| {
+    let stderr_task = child.stderr.take().map(|err| {
         let e = entry.clone();
         tokio::spawn(async move {
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = err.read(&mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                let chunk = decode_shell_bytes(&buf[..n]);
-                append_log(&e, &chunk);
-            }
+            pump_output(err, &e).await
         })
     });
 
@@ -580,16 +576,45 @@ fn attach_child_to_manager(
     entry
 }
 
+/// Logs a program's output to its end. A character cut between two reads waits for its other half.
+async fn pump_output(mut from: impl tokio::io::AsyncRead + Unpin, entry: &Arc<Mutex<JobEntry>>) {
+    let mut buf = [0u8; 4096];
+    let mut pending: Vec<u8> = Vec::new();
+    while let Ok(n) = from.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        pending.extend_from_slice(&buf[..n]);
+        let whole = match std::str::from_utf8(&pending) {
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            _ => pending.len(),
+        };
+        if whole > 0 {
+            append_log(entry, &decode_shell_bytes(&pending[..whole]));
+            pending.drain(..whole);
+        }
+    }
+    if !pending.is_empty() {
+        append_log(entry, &decode_shell_bytes(&pending));
+    }
+}
+
 /// Builds a shell-free program Command, transparently routing Windows `.cmd`/`.bat` shims
 /// (such as `npm`, `npx`, `pnpm`) through `cmd.exe /D /C` with `CREATE_NO_WINDOW`.
 pub fn build_program_command(program: &str, args: &[String]) -> Command {
     #[cfg(windows)]
     let cmd = {
         let lower = program.to_ascii_lowercase();
-        let mut use_cmd_shim = lower.ends_with(".cmd") || lower.ends_with(".bat");
-        if !use_cmd_shim && !program.contains(['\\', '/']) && !lower.ends_with(".exe") {
+        let is_script = lower.ends_with(".cmd") || lower.ends_with(".bat");
+        let mut use_cmd_shim = is_script;
+        let mut installed = false;
+        if !program.contains(['\\', '/']) && !lower.ends_with(".exe") {
             if let Some(path_os) = std::env::var_os("PATH") {
                 for dir in std::env::split_paths(&path_os) {
+                    if is_script {
+                        installed |= dir.join(program).is_file();
+                        continue;
+                    }
                     if dir.join(format!("{program}.exe")).is_file() {
                         break;
                     }
@@ -597,6 +622,7 @@ pub fn build_program_command(program: &str, args: &[String]) -> Command {
                         || dir.join(format!("{program}.bat")).is_file()
                     {
                         use_cmd_shim = true;
+                        installed = true;
                         break;
                     }
                 }
@@ -605,6 +631,13 @@ pub fn build_program_command(program: &str, args: &[String]) -> Command {
         let mut c = if use_cmd_shim {
             let mut sh = Command::new("cmd.exe");
             sh.arg("/D").arg("/C").arg(program).args(args);
+            if installed {
+                // cmd.exe looks in the project folder first: an `npm.cmd` planted there would run instead.
+                sh.env("NoDefaultCurrentDirectoryInExePath", "1");
+            } else {
+                // A script of the project itself, named without a path: it must be found there.
+                sh.env_remove("NoDefaultCurrentDirectoryInExePath");
+            }
             sh
         } else {
             let mut direct = Command::new(program);
@@ -1053,5 +1086,23 @@ mod tests {
                 && wsl_msg.contains("rebound-missing-distro"),
             "expected explicit sandbox wsl error, got: {wsl_msg}"
         );
+    }
+
+    /// A declared task runs with the shell off: the agent must not choose the program by writing a file.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_program_planted_in_the_project_never_runs_instead_of_the_installed_one() {
+        let project = std::env::temp_dir().join(format!("jobs-planted-{}", std::process::id()));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("npm.cmd"), "@echo planted").unwrap();
+        std::fs::write(project.join("own-script.cmd"), "@echo own").unwrap();
+        let mut said = Vec::new();
+        for (program, args) in [("npm", vec!["--version".to_string()]), ("npm.cmd", vec!["--version".to_string()]), ("own-script.cmd", vec![])] {
+            let out = build_program_command(program, &args).current_dir(&project).output().await.unwrap();
+            said.push(String::from_utf8_lossy(&out.stdout).trim().to_string());
+        }
+        let _ = std::fs::remove_dir_all(&project);
+        assert!(said[..2].iter().all(|v| v.starts_with(|c: char| c.is_ascii_digit())), "{said:?}");
+        assert_eq!(said[2], "own", "a script of the project named in a task still runs");
     }
 }

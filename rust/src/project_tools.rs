@@ -82,7 +82,10 @@ pub fn select_linux_asset(assets: &[Value], ext: &str) -> Result<(String, String
     select_linux_asset_for(assets, ext, std::env::consts::ARCH)
 }
 
-async fn save_archive(c: &reqwest::Client, cache: &Path, name: &str, url: &str) -> Result<PathBuf> {
+/// `release` (repository and version) is part of the place: many archives have the same name in every version.
+async fn save_archive(c: &reqwest::Client, cache: &Path, release: &str, name: &str, url: &str) -> Result<PathBuf> {
+    let cache = cache.join(release.replace(['/', '\\', ':'], "_"));
+    fs::create_dir_all(&cache)?;
     let f = cache.join(name);
     if !f.is_file() {
         let bytes = c.get(url).send().await?.error_for_status()?.bytes().await?;
@@ -183,7 +186,7 @@ pub async fn prepare_project_tools(folder: &Path, target: &Path) -> Result<Vec<S
         let (repo, version) = spec.split_once('@').unwrap();
         let rel = release_for(&c, repo, version).await?;
         let (an, au) = select_linux_asset(rel["assets"].as_array().map(|v| v.as_slice()).unwrap_or(&[]), ".zip")?;
-        let zip = save_archive(&c, &cache, &an, &au).await?;
+        let zip = save_archive(&c, &cache, &spec, &an, &au).await?;
         let tmp = cache.join(format!("x-{name}"));
         let _ = fs::remove_dir_all(&tmp);
         extract(&zip, &tmp).await?;
@@ -213,7 +216,7 @@ pub async fn prepare_project_tools(folder: &Path, target: &Path) -> Result<Vec<S
     let tag = ps["tag_name"].as_str().unwrap_or_default().to_string();
     if done.get("pwsh").and_then(|v| v.as_str()) != Some(tag.as_str()) {
         let (an, au) = select_linux_asset(ps["assets"].as_array().map(|v| v.as_slice()).unwrap_or(&[]), ".tar.gz")?;
-        let tgz = save_archive(&c, &cache, &an, &au).await?;
+        let tgz = save_archive(&c, &cache, &format!("PowerShell@{tag}"), &an, &au).await?;
         let dest = target.join("pwsh");
         let _ = fs::remove_dir_all(&dest);
         extract(&tgz, &dest).await?;
@@ -255,6 +258,30 @@ mod tests {
         fs::create_dir_all(dir.join("sub")).unwrap();
         fs::write(dir.join("sub").join("rokit.toml"), "[tools]\nrojo = \"rojo-rbx/rojo@7.7.1\"\n# x = \"bad\"\n").unwrap();
         assert_eq!(rokit_tools(&dir), vec![("rojo".to_string(), "rojo-rbx/rojo@7.7.1".to_string())]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn another_version_is_downloaded_again() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!("easy-mcp-cache-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let n = socket.read(&mut buf).await.unwrap();
+                let path = String::from_utf8_lossy(&buf[..n]).split(' ').nth(1).unwrap().to_string();
+                let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{path}", path.len());
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        for version in ["1", "2"] {
+            let url = format!("{base}/{version}");
+            let file = save_archive(&client().unwrap(), &dir, &format!("o/r@{version}"), "tool.zip", &url).await.unwrap();
+            assert_eq!(fs::read_to_string(file).unwrap(), format!("/{version}"));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

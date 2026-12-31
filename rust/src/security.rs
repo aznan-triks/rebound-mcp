@@ -2,15 +2,17 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use globset::GlobBuilder;
 use regex::{Regex, RegexBuilder};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::config::{display_path, RulesConfig};
+use crate::config::{display_path, easy_mcp_home, RulesConfig};
 
 pub fn sha256_hex(s: &str) -> String {
     let mut hasher = Sha256::new();
@@ -67,6 +69,7 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
 pub fn realpath_or_ancestor(abs: &Path) -> PathBuf {
     let mut cur = abs.to_path_buf();
     let mut tail = Vec::new();
+    let mut hops = 0;
     loop {
         if let Ok(canon) = fs::canonicalize(&cur) {
             let mut result = canon;
@@ -74,6 +77,15 @@ pub fn realpath_or_ancestor(abs: &Path) -> PathBuf {
                 result.push(part);
             }
             return result;
+        }
+        // A link whose target does not exist yet: a write would create that target, so judge the target.
+        if hops < 40 {
+            if let Ok(target) = fs::read_link(&cur) {
+                hops += 1;
+                cur.pop();
+                cur = normalize_lexical(&cur.join(target));
+                continue;
+            }
         }
         if let Some(name) = cur.file_name() {
             tail.push(name.to_os_string());
@@ -91,9 +103,20 @@ pub fn resolve_in_project(project_root: &Path, input: &str, skip_jail: bool) -> 
     let rel_input = if input.is_empty() { "." } else { input };
     let abs = normalize_lexical(&project_root.join(rel_input));
     if skip_jail {
+        refuse_trailing_dot(rel_input, input)?;
         return Ok(abs);
     }
     jail_in(project_root, project_root, rel_input, input)
+}
+
+/// Windows drops the dots and spaces that end a name, unless the path starts with `\\?\`: `server.pem.` would open
+/// `server.pem` under a name no rule knows.
+fn refuse_trailing_dot(input: &str, shown: &str) -> Result<()> {
+    let odd = |name: &str| name.ends_with(['.', ' ']) && !matches!(name, "." | "..");
+    if cfg!(windows) && input.split(['/', '\\']).any(odd) {
+        bail!("Path not allowed (a name ends with a dot or a space): {shown}");
+    }
+    Ok(())
 }
 
 pub fn resolve_read(
@@ -134,6 +157,7 @@ pub fn resolve_read(
 }
 
 pub fn jail_in(project_root: &Path, root_dir: &Path, rel_input: &str, shown: &str) -> Result<PathBuf> {
+    refuse_trailing_dot(rel_input, shown)?;
     let abs = normalize_lexical(&root_dir.join(rel_input));
 
     // Windows ADS (file::$DATA) — block cross-platform for NTFS safety, plus 8.3 short names (DIR~1) on Windows.
@@ -793,23 +817,87 @@ pub fn assert_command_allowed(rules: &RulesConfig, command: &str) -> Result<()> 
     Ok(())
 }
 
-fn git_config_text(repo: &Path) -> Result<String> {
-    let dotgit = repo.join(".git");
-    let mut txt = fs::read_to_string(dotgit.join("config")).unwrap_or_default();
-    let wt = dotgit.join("config.worktree");
-    if wt.is_file() {
-        if let Ok(w) = fs::read_to_string(wt) {
-            txt.push('\n');
-            txt.push_str(&w);
-        }
-    }
-    Ok(txt)
+/// Where git finds a repository: its working folder, its own data, and the data shared between linked worktrees.
+struct GitDirs {
+    top: PathBuf,
+    own: PathBuf,
+    shared: PathBuf,
 }
 
+fn read_git_pointer(file: &Path, prefix: &str) -> Result<PathBuf> {
+    let raw = fs::read_to_string(file).with_context(|| format!("Cannot read {}", display_path(file)))?;
+    let target = raw.lines().next().and_then(|l| l.trim().strip_prefix(prefix)).map(str::trim).unwrap_or("");
+    if target.is_empty() {
+        bail!("Invalid Git pointer: {}", display_path(file));
+    }
+    Ok(realpath_or_ancestor(&normalize_lexical(&file.parent().unwrap_or(file).join(target))))
+}
+
+fn shared_git_dir(own: &Path) -> Result<PathBuf> {
+    let pointer = own.join("commondir");
+    if pointer.is_file() { read_git_pointer(&pointer, "") } else { Ok(own.to_path_buf()) }
+}
+
+/// Same test as git: a valid `HEAD`, `objects` and `refs`.
+fn is_git_dir(dir: &Path) -> Result<bool> {
+    let Ok(head) = fs::read(dir.join("HEAD")) else {
+        return Ok(false);
+    };
+    let head = String::from_utf8_lossy(&head);
+    let valid = match head.strip_prefix("ref:") {
+        Some(target) => target.trim_start().starts_with("refs/"),
+        None => head.trim().len() >= 40 && head.trim().chars().all(|c| c.is_ascii_hexdigit()),
+    };
+    let shared = shared_git_dir(dir)?;
+    Ok(valid && shared.join("objects").exists() && shared.join("refs").exists())
+}
+
+/// Finds the repository git would use from `repo`, walking up like git does.
+fn find_git_dirs(repo: &Path) -> Result<Option<GitDirs>> {
+    let start = realpath_or_ancestor(repo);
+    for top in start.ancestors() {
+        let dot = top.join(".git");
+        if dot.exists() {
+            let own = if dot.is_file() { read_git_pointer(&dot, "gitdir:")? } else { realpath_or_ancestor(&dot) };
+            if !is_git_dir(&own)? {
+                bail!("{} is damaged: git refused on host", display_path(&dot));
+            }
+            let shared = shared_git_dir(&own)?;
+            return Ok(Some(GitDirs { top: top.to_path_buf(), own, shared }));
+        }
+        if is_git_dir(top)? {
+            bail!("{} holds Git data without a .git folder: git refused on host (needs user review)", display_path(top));
+        }
+    }
+    Ok(None)
+}
+
+fn read_git_config(path: &Path) -> Result<String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => bail!("Cannot read {}: {e}", display_path(path)),
+    }
+}
+
+/// Every settings file of the repository itself (not the user's own `~/.gitconfig`).
+fn git_config_text(repo: &Path) -> Result<String> {
+    let Some(dirs) = find_git_dirs(repo)? else {
+        return Ok(String::new());
+    };
+    let mut files = vec![dirs.shared.join("config"), dirs.shared.join("config.worktree")];
+    if dirs.own != dirs.shared {
+        files.push(dirs.own.join("config.worktree"));
+    }
+    let texts = files.iter().map(|p| read_git_config(p)).collect::<Result<Vec<_>>>()?;
+    Ok(texts.join("\n"))
+}
+
+// A key may follow its section on the same line: `[core] sshCommand = ...`.
 fn git_danger_re() -> &'static Regex {
     static DANGER_RE: OnceLock<Regex> = OnceLock::new();
     DANGER_RE.get_or_init(|| {
-        Regex::new(r"(?im)^\s*(?:\[\s*(?:filter|include|includeif|pager|alias)\b|(?:[a-z0-9]*command|gitproxy|program|cmd|external|askpass|editor|pager|textconv|helper|proxy|uploadpack|receivepack|worktree)\s*=)").unwrap()
+        Regex::new(r"(?im)(?:^|\])\s*(?:\[\s*(?:filter|include|includeif|pager|alias|protocol)\b|(?:[a-z0-9]*command|gitproxy|program|cmd|external|askpass|editor|pager|textconv|helper|proxy|uploadpack|receivepack|worktree)\s*=)").unwrap()
     })
 }
 
@@ -817,10 +905,117 @@ fn check_git_config_text(cfg: &str) -> Result<()> {
     if let Some(m) = git_danger_re().find(cfg) {
         bail!(
             ".git/config contains \"{}\", which could launch a program: git refused on host (needs user review)",
-            m.as_str().trim()
+            m.as_str().trim_start_matches(']').trim()
         );
     }
     Ok(())
+}
+
+/// What even `git status` would run: content filters, and other files pulled into the settings. The filter that
+/// `git lfs install --local` writes is the one exception.
+fn check_git_read_config(cfg: &str) -> Result<()> {
+    static LFS_RE: OnceLock<Regex> = OnceLock::new();
+    static READ_RE: OnceLock<Regex> = OnceLock::new();
+    let lfs = LFS_RE.get_or_init(|| {
+        Regex::new(r#"(?m)^\s*\[filter "lfs"\][ \t\r]*\n(?:[ \t]*(?:clean = git-lfs clean -- %f|smudge = git-lfs smudge (?:--skip )?-- %f|process = git-lfs filter-process(?: --skip)?|required = true)[ \t\r]*(?:\n|\z))+"#).unwrap()
+    });
+    let danger = READ_RE.get_or_init(|| {
+        Regex::new(r#"(?im)(?:^|\])\s*(?:\[\s*(?:filter|include|includeif)\b|\[\s*lfs[\s".]+(?:customtransfer|extension)|(?:clean|smudge|process)\s*=)"#).unwrap()
+    });
+    if let Some(m) = danger.find(&lfs.replace_all(cfg, "\n")) {
+        bail!(
+            ".git/config contains \"{}\", which could launch a program: git refused on host (needs user review)",
+            m.as_str().trim_start_matches(']').trim()
+        );
+    }
+    Ok(())
+}
+
+/// Refuses a repository whose own settings would start a program on `git status` or `git diff`, submodules
+/// included: git looks into each of them with its own settings.
+fn assert_git_read_safe(repo: &Path, depth: usize) -> Result<()> {
+    let Some(dirs) = find_git_dirs(repo)? else {
+        return Ok(());
+    };
+    if depth > 20 {
+        bail!("Submodules nested too deep in {}: git refused on host", display_path(&dirs.top));
+    }
+    let cfg = git_config_text(&dirs.top)?;
+    check_git_read_config(&cfg)?;
+    static WORKTREE_RE: OnceLock<Regex> = OnceLock::new();
+    let moved = WORKTREE_RE.get_or_init(|| Regex::new(r"(?im)(?:^|\])\s*worktree\s*=\s*(.*?)\s*$").unwrap());
+    if dirs.own == dirs.shared {
+        for caps in moved.captures_iter(&cfg) {
+            let target = normalize_lexical(&dirs.own.join(caps[1].trim_matches('"')));
+            if realpath_or_ancestor(&target) != dirs.top {
+                bail!(".git/config points at another folder ({}): git refused on host (needs user review)", &caps[1]);
+            }
+        }
+    }
+    let index = git_output(&dirs.top, &["ls-files", "--stage", "-z"], false, false, GIT_MAX)?;
+    for sub in index.split('\0').filter_map(|e| e.strip_prefix("160000 ")).filter_map(|e| e.split_once('\t')) {
+        let dir = dirs.top.join(sub.1);
+        if dir.join(".git").exists() {
+            assert_git_read_safe(&dir, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+/// A git command that lasts longer is stuck (network, sign-in window): it is stopped.
+const GIT_MAX: Duration = Duration::from_secs(300);
+
+/// Runs git on this computer for an agent. Unless the user allows it (`allow_unsafe`), a repository that would
+/// start a program of its own is refused.
+pub fn run_host_git(repo: &Path, args: &[&str], allow_unsafe: bool) -> Result<String> {
+    if !allow_unsafe {
+        assert_git_read_safe(repo, 0)?;
+    }
+    // Fetching missing objects on the fly would use the repository's own network settings.
+    let may_fetch = allow_unsafe || git_config_text(repo).and_then(|cfg| check_git_config_text(&cfg)).is_ok();
+    git_output(repo, args, allow_unsafe, may_fetch, GIT_MAX)
+}
+
+fn git_output(repo: &Path, args: &[&str], allow_hooks: bool, may_fetch: bool, limit: Duration) -> Result<String> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo).args(["--no-pager", "-c", "core.pager=cat", "-c", "core.fsmonitor=false"]);
+    if !allow_hooks {
+        let no_hooks = easy_mcp_home().join("sans-hooks");
+        let _ = fs::create_dir_all(&no_hooks);
+        cmd.args(["-c", &format!("core.hooksPath={}", no_hooks.display()), "-c", "commit.gpgsign=false"]);
+    }
+    if !may_fetch {
+        cmd.env("GIT_NO_LAZY_FETCH", "1").env("GIT_ALLOW_PROTOCOL", "none");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = cmd.spawn().context("failed to run git")?;
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(child.wait_with_output()));
+    let out = match rx.recv_timeout(limit) {
+        Ok(out) => out.context("failed to run git")?,
+        Err(_) => {
+            crate::platform::kill_process_tree(pid);
+            bail!("git {} did not finish within {} s and was stopped", args.join(" "), limit.as_secs());
+        }
+    };
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let err = String::from_utf8_lossy(&out.stderr);
+    if !err.trim().is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(err.trim_end());
+    }
+    if !out.status.success() {
+        bail!("git {} failed: {}", args.join(" "), text.trim());
+    }
+    Ok(text.trim_end().to_string())
 }
 
 pub fn assert_host_git_safe(repo: &Path, shown: &str) -> Result<()> {
@@ -831,8 +1026,7 @@ pub fn assert_host_git_safe(repo: &Path, shown: &str) -> Result<()> {
     if !dotgit.is_dir() {
         bail!(".git is a file (linked worktree): git refused on host");
     }
-    let cfg = git_config_text(repo)?;
-    check_git_config_text(&cfg)
+    check_git_config_text(&git_config_text(repo)?)
 }
 
 /// Host git safety check for a server-managed session worktree: validates the main repo's
@@ -848,36 +1042,17 @@ pub fn assert_host_git_safe_managed_worktree(
     if !wt_dotgit.is_file() {
         bail!("Managed session worktree is missing .git pointer in {shown}");
     }
-    let raw = fs::read_to_string(&wt_dotgit)?;
-    let target = raw
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("gitdir:"))
-        .map(str::trim)
-        .unwrap_or("");
-    if target.is_empty() {
-        bail!("Invalid worktree .git pointer in {shown}");
-    }
-    let resolved = {
-        let p = PathBuf::from(target);
-        let joined = if p.is_absolute() { p } else { wt_repo.join(p) };
-        realpath_or_ancestor(&joined)
-    };
+    let resolved = read_git_pointer(&wt_dotgit, "gitdir:")?;
     let expected_parent = realpath_or_ancestor(&main_repo.join(".git").join("worktrees"));
     if !resolved.starts_with(&expected_parent) {
         bail!("Managed worktree .git pointer escapes repository admin dir: {shown}");
     }
-    let wt_cfg = resolved.join("config.worktree");
-    if wt_cfg.is_file() {
-        if let Ok(txt) = fs::read_to_string(&wt_cfg) {
-            check_git_config_text(&txt)?;
-        }
-    }
-    Ok(())
+    check_git_config_text(&git_config_text(wt_repo)?)
 }
 
 pub fn repo_hooks(repo: &Path, names: &[&str]) -> Vec<String> {
     static HOOKS_PATH_RE: OnceLock<Regex> = OnceLock::new();
-    let re = HOOKS_PATH_RE.get_or_init(|| Regex::new(r"(?im)^\s*hookspath\s*=\s*(.+?)\s*$").unwrap());
+    let re = HOOKS_PATH_RE.get_or_init(|| Regex::new(r"(?im)(?:^|\])\s*hookspath\s*=\s*(.+?)\s*$").unwrap());
     let cfg = git_config_text(repo).unwrap_or_default();
     let hooks_dir = if let Some(caps) = re.captures(&cfg) {
         let raw = caps[1].trim().trim_matches('"');
@@ -980,6 +1155,34 @@ mod rules_tests {
             assert!(jail_in(&root, &root, "sub/DIR~1/x.txt", "sub/DIR~1/x.txt").is_err());
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_trailing_dot_or_space_never_opens_a_secret_file() {
+        let dir = std::env::temp_dir().join(format!("rebound-dot-{}", std::process::id()));
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        for name in ["server.pem", "sub/.netrc", "private.txt"] {
+            fs::write(dir.join(name), "hidden").unwrap();
+        }
+        let rules = RulesConfig { blocked_paths: vec!["private.txt".into()], ..Default::default() };
+        let mut leaks = Vec::new();
+        for root in [dir.clone(), fs::canonicalize(&dir).unwrap()] {
+            for name in ["server.pem.", "server.pem ", "sub/.netrc.", "private.txt.", "server.pem"] {
+                let absolute = dir.join(name).to_string_lossy().into_owned();
+                for (input, skip_jail) in [(name, false), (name, true), (&absolute, false), (&absolute, true)] {
+                    let opened = resolve_read(&root, &HashMap::new(), input, skip_jail).and_then(|abs| {
+                        assert_read_allowed(&rules, &rel_of(&root, &HashMap::new(), &abs), &abs, input)?;
+                        Ok(fs::read_to_string(abs)?)
+                    });
+                    if opened.is_ok() {
+                        let kind = if input == name { "relative" } else { "absolute" };
+                        leaks.push(format!("{name:?} {kind} root={} skip_jail={skip_jail}", root == dir));
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(leaks.is_empty(), "opened:\n{}", leaks.join("\n"));
     }
 
     #[test]

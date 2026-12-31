@@ -326,6 +326,45 @@ pub struct SpawnedChild {
 #[derive(Default)]
 pub struct WebSessionRegistry {
     children: HashMap<String, SpawnedChild>,
+    opening: usize, // spawns under way: they already count
+}
+
+/// Place kept for a child while its tab opens; given back if the spawn fails.
+struct SpawnSlot {
+    used: bool,
+}
+
+impl SpawnSlot {
+    fn reserve(depth: u8) -> Result<Self> {
+        let mut reg = registry().lock().unwrap();
+        reg.can_spawn(depth)?;
+        reg.opening += 1;
+        Ok(Self { used: false })
+    }
+
+    fn register(mut self, child: SpawnedChild) {
+        let mut reg = registry().lock().unwrap();
+        self.used = true;
+        reg.opening -= 1;
+        reg.register(child);
+    }
+}
+
+impl Drop for SpawnSlot {
+    fn drop(&mut self) {
+        if !self.used {
+            registry().lock().unwrap().opening -= 1;
+        }
+    }
+}
+
+/// Depth of a new child: at least the one recorded for the tab it is opened from.
+fn spawn_depth(args: &Value, parent: Option<&str>) -> u8 {
+    let asked = args["parent_depth"].as_u64().unwrap_or(0).min(u64::from(u8::MAX)) as u8;
+    let known = parent
+        .and_then(|p| registry().lock().unwrap().get(p))
+        .map_or(0, |c| c.depth);
+    asked.max(known)
 }
 
 impl WebSessionRegistry {
@@ -335,11 +374,11 @@ impl WebSessionRegistry {
                 "Spawn depth limit reached (depth={depth}, max={MAX_SPAWN_DEPTH}): child web sessions cannot spawn grandchildren."
             );
         }
-        if self.children.len() >= MAX_CONCURRENT_CHILDREN {
+        if self.children.len() + self.opening >= MAX_CONCURRENT_CHILDREN {
             let ids: Vec<String> = self.children.keys().cloned().collect();
             bail!(
                 "Concurrent child web session limit reached ({}/{}). Close an existing child tab first (active: {}).",
-                self.children.len(),
+                self.children.len() + self.opening,
                 MAX_CONCURRENT_CHILDREN,
                 ids.join(", ")
             );
@@ -392,8 +431,20 @@ impl WebSessionRegistry {
         self.children.keys().cloned().collect()
     }
 
-    pub fn prune_closed(&mut self, open_target_ids: &HashSet<String>) {
-        self.children.retain(|tid, _| open_target_ids.contains(tid));
+    /// Forgets the children whose tab is closed, among the browsers that really gave their tabs.
+    pub fn prune_closed(
+        &mut self,
+        open_target_ids: &HashSet<String>,
+        ext_clients: &HashSet<String>,
+        cdp_ports: &HashSet<u16>,
+    ) {
+        self.children.retain(|tid, c| {
+            open_target_ids.contains(tid)
+                || match ext_client_id_from_target(tid) {
+                    Some(cid) => !ext_clients.contains(&cid),
+                    None => !cdp_ports.contains(&c.cdp_port),
+                }
+        });
     }
 
     pub fn list(&self) -> Vec<SpawnedChild> {
@@ -416,22 +467,22 @@ fn now_ms() -> u64 {
 }
 
 pub fn detect_surface_kind(url: &str) -> Option<WebSurfaceKind> {
-    let low = url.to_ascii_lowercase();
-    if low.contains(AISTUDIO_HOST) {
-        Some(WebSurfaceKind::AiStudio)
-    } else if low.contains(GEMINI_HOST) {
-        Some(WebSurfaceKind::GeminiWeb)
-    } else if low.contains(CLAUDE_HOST) {
-        Some(WebSurfaceKind::ClaudeWeb)
-    } else if low.contains(CHATGPT_HOST) {
-        Some(WebSurfaceKind::ChatGpt)
-    } else if low.contains(DEEPSEEK_HOST) {
-        Some(WebSurfaceKind::DeepSeek)
-    } else if low.contains(QWEN_HOST) {
-        Some(WebSurfaceKind::Qwen)
-    } else {
-        None
+    let parsed = url::Url::parse(url).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
     }
+    let host = parsed.host_str()?;
+    [
+        (AISTUDIO_HOST, WebSurfaceKind::AiStudio),
+        (GEMINI_HOST, WebSurfaceKind::GeminiWeb),
+        (CLAUDE_HOST, WebSurfaceKind::ClaudeWeb),
+        (CHATGPT_HOST, WebSurfaceKind::ChatGpt),
+        (DEEPSEEK_HOST, WebSurfaceKind::DeepSeek),
+        (QWEN_HOST, WebSurfaceKind::Qwen),
+    ]
+    .into_iter()
+    .find(|(h, _)| host.strip_prefix("www.").unwrap_or(host) == *h)
+    .map(|(_, surface)| surface)
 }
 
 pub fn extract_google_account_prefix(url: &str) -> String {
@@ -443,7 +494,32 @@ pub fn extract_google_account_prefix(url: &str) -> String {
             return format!("/u/{digits}");
         }
     }
-    String::new()
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.query_pairs().find(|(k, _)| k == "authuser").map(|(_, v)| v.into_owned()))
+        .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()))
+        .map(|n| format!("/u/{n}"))
+        .unwrap_or_default()
+}
+
+/// Account Shield key of a tab: browser, site and account, like the key the page itself reports.
+/// Never the window: it changes at every restart.
+fn account_guard_profile(browser: &str, url: &str) -> String {
+            let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+    let account = extract_google_account_prefix(url);
+    let account = account.strip_prefix("/u/").map_or("default".to_string(), |n| format!("u{n}"));
+    format!("{}:{host}:{account}", normalize_browser_family(browser))
+}
+
+/// Google account of a new chat: the one asked for, else the parent tab's.
+fn spawn_account_prefix(args: &Value, parent: Option<&CdpTab>) -> String {
+    args["account_prefix"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| s.starts_with("/u/"))
+        .map(String::from)
+        .or_else(|| parent.map(|t| extract_google_account_prefix(&t.url)))
+        .unwrap_or_default()
 }
 
 pub fn normalize_effort(raw: Option<&str>) -> Result<String> {
@@ -490,17 +566,24 @@ pub fn is_high_effort_label(label: &str) -> bool {
     if is_junk_ui_token(label) {
         return false;
     }
-    let low = label.trim().to_ascii_lowercase();
-    low.contains("high")
-        || low.contains("xhigh")
-        || low.contains("max")
-        || low.contains("extended")
-        || low.contains("deep")
-        || low.contains("pro")
-        || low.contains("thinking")
-        || low.contains("neon")
-        || low.contains("on")
-        || low == "true"
+    let low = label.to_lowercase();
+    let has = |set: &[&str]| low.split(|c: char| !c.is_alphanumeric()).any(|w| set.contains(&w));
+    !has(&["off", "false", "unchecked", "disabled", "low", "medium", "minimal"])
+        && has(&["high", "xhigh", "max", "extended", "deep", "deepthink", "pro", "thinking", "neon", "on", "true"])
+}
+
+/// Effort to use for a `send` without any: the one the child was opened with, not the default.
+fn send_effort(
+    explicit: Option<&str>,
+    default_effort: &str,
+    require_default: bool,
+    require_arg: Option<bool>,
+    child: Option<&SpawnedChild>,
+) -> (String, bool) {
+    match child.map(|c| c.effort.as_str()).filter(|s| !s.is_empty()) {
+        Some(eff) if explicit.is_none() => (eff.to_string(), resolve_require_max_effort(eff, require_arg)),
+        _ => (default_effort.to_string(), require_default),
+    }
 }
 
 pub fn build_new_chat_url(
@@ -741,8 +824,11 @@ pub fn build_gemini_mcp_mention_candidates(
         }
     };
 
+    // The parent tab may be bound to another project: its worker would then write there.
     if let Some(pc) = parent_connector.map(str::trim).filter(|s| !s.is_empty()) {
-        push_mention(pc);
+        if classify_mcp_connector_for_project(pc, project_slug, project_name) != ConnectorProjectMatch::OtherProject {
+            push_mention(pc);
+        }
     }
     let slug = project_slug.trim();
     if !slug.is_empty() {
@@ -882,6 +968,9 @@ pub fn classify_worker_state(
     if status == "loading" {
         return "loading";
     }
+    if status == "unknown" {
+        return "unknown";
+    }
     let trimmed = last_reply.trim();
     let tail_chars: String = trimmed
         .chars()
@@ -918,8 +1007,15 @@ pub fn classify_worker_state(
         let ac_enabled = ac.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
         let ac_status = ac.get("status").and_then(|v| v.as_str()).unwrap_or("");
         let ac_reason = ac.get("statusReason").and_then(|v| v.as_str()).unwrap_or("");
-        if ac_reason.contains("needs_user_input") || ac_reason.contains("Waiting for your answer") {
+        if ac_status == "safe_pending"
+            || ["needs_user_input", "Waiting for your answer", "MCP approval needed"]
+                .iter()
+                .any(|r| ac_reason.contains(r))
+        {
             return "needs_user_input";
+        }
+        if ac_reason.to_ascii_lowercase().contains("blocked") {
+            return "stopped";
         }
         if matches!(ac_status, "done" | "wrap_up_done") && !looks_partial_cap {
             return "done";
@@ -1117,8 +1213,12 @@ pub fn merge_extension_and_cdp_tabs(ext_tabs: Vec<CdpTab>, cdp_tabs: Vec<CdpTab>
                     return false;
                 }
                 if generic {
+                // A home page looks the same in every profile: another account is another tab.
                     let e_title = ext_tab.title.trim().to_ascii_lowercase();
+                let same = |a: &str, b: &str| a.is_empty() || b.is_empty() || a.eq_ignore_ascii_case(b);
                     e_title == c_title
+                    && same(&ext_tab.account_label, &cdp_tab.account_label)
+                    && same(&ext_tab.mcp_connector, &cdp_tab.mcp_connector)
                 } else {
                     true
                 }
@@ -1277,6 +1377,15 @@ pub fn resolve_spawn_parent_index(
     )
     .ok();
 
+    let asked = [browser_context_id, url_contains, title];
+    if parent_idx.is_none() && asked.iter().flatten().any(|s| !s.trim().is_empty()) {
+        bail!(
+            "No open AI tab matches browser_context_id={:?}, url_contains={:?}, title={:?}: nothing was opened. Call web_agent_sessions(action='detect_surface') and pass parent_target_id.",
+            browser_context_id.unwrap_or(""),
+            url_contains.unwrap_or(""),
+            title.unwrap_or("")
+        );
+    }
     if parent_idx.is_none() && browser_count > 1 && browser_filter.is_none() {
         bail!(
             "Refused to guess which browser to open the child chat in ({browser_count} browsers are open and no parent AI tab matched). Call web_agent_sessions(action='detect_surface') first and pass parent_target_id or browser='<name>'."
@@ -1753,7 +1862,7 @@ fn js_caller_probe_script(surface: WebSurfaceKind, project_needles: &[String]) -
     )
 }
 
-fn js_open_sibling_tab_script(new_url: &str, background_modifier: bool) -> String {
+pub(crate) fn js_open_sibling_tab_script(new_url: &str, background_modifier: bool) -> String {
     let bg = if background_modifier { "true" } else { "false" };
     format!(
         r#"(function() {{
@@ -1867,6 +1976,10 @@ fn js_composer_ready_script(surface: WebSurfaceKind) -> String {
     )
 }
 
+/// Page text that is never an account notice: the chat (both sides), the input box, the history.
+/// The same list is in `background.js`.
+const CHAT_TEXT_SELECTOR: &str = "user-query, .user-query-container, model-response, message-content, .model-response-text, .response-content, ms-chat-turn, .font-user-message, .font-claude-response, .font-claude-message, [data-is-streaming], [data-testid=\"user-message\"], [data-testid=\"user-prompt-bubble\"], .ds-markdown, .ds-message, [data-message-author-role], .response-message-content, .user-message, .chat-user-message, textarea, [contenteditable=\"true\"], nav, aside, bard-sidenav, mat-sidenav";
+
 fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
     let surf = surface.as_str();
     format!(
@@ -1882,6 +1995,12 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
     return cs.display !== 'none' && cs.visibility !== 'hidden';
   }};
   const isOwnUi = (el) => Boolean(el && el.closest && el.closest('#rebound-autocontinue-host, #rebound-aistudio-host'));
+  // Answers keep their lines: code is unusable without them.
+  const keep = (s) => String(s || '').trim();
+  const lastChars = (s, n) => Array.from(s).slice(-n).join('');
+  const firstChars = (s, n) => Array.from(s).slice(0, n).join('');
+  const chatText = {CHAT_TEXT_SELECTOR:?};
+  const isChatText = (el) => Boolean((el.closest && el.closest(chatText)) || (el.querySelector && el.querySelector(chatText)));
   const isJunk = (s) => {{
     const low = norm(s).toLowerCase();
     if (!low) return true;
@@ -1974,14 +2093,14 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
     if (respWrappers.length > 0) {{
       for (const r of respWrappers) {{
         const inner = r.querySelector('message-content') || r.querySelector('.markdown, .model-response-text');
-        let t = norm(inner ? inner.innerText : r.innerText);
+        let t = keep(inner ? inner.innerText : r.innerText);
         t = t.replace(/^Gemini said\s*/i, '').trim();
         if (t && !/^Connecting to\b/i.test(t)) assistantTexts.push(t);
       }}
     }} else {{
       const nodes = document.querySelectorAll('message-content, [data-message-author-role="model"], .model-response-text');
       for (const n of nodes) {{
-        const t = norm(n.innerText);
+        const t = keep(n.innerText);
         if (t) assistantTexts.push(t);
       }}
     }}
@@ -1998,7 +2117,7 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
     streaming = Boolean(stopBtn && isVisible(stopBtn));
     const nodes = document.querySelectorAll('[data-is-streaming], .font-claude-response, .font-claude-message');
     for (const n of nodes) {{
-      const t = norm(n.innerText);
+      const t = keep(n.innerText);
       if (t) assistantTexts.push(t);
     }}
     collectThoughts(['[data-testid*="thinking" i]', '[class*="thinking-content" i]', '[class*="thought-content" i]']);
@@ -2011,7 +2130,7 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
     streaming = Boolean(stopBtn);
     const nodes = document.querySelectorAll('ms-chat-turn[data-turn-role="Model"], .model-prompt-container');
     for (const n of nodes) {{
-      const t = norm(n.innerText);
+      const t = keep(n.innerText);
       if (t) assistantTexts.push(t);
     }}
     collectThoughts(['ms-thought-chunk', '[class*="thought-content" i]', '[class*="thinking-content" i]']);
@@ -2031,7 +2150,7 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
     for (const n of nodes) {{
       const clone = n.cloneNode(true);
       clone.querySelectorAll('.ds-think-content, .ds-thinking-content, [data-testid="think-content"], button').forEach(x => x.remove());
-      const t = norm(clone.innerText || clone.textContent);
+      const t = keep(clone.innerText || clone.textContent);
       if (t) assistantTexts.push(t);
     }}
   }} else if (surface === 'qwen') {{
@@ -2051,7 +2170,7 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
     for (const n of nodes) {{
       const clone = n.cloneNode(true);
       clone.querySelectorAll('.qwen-chat-thinking-status-card-title-text, [class*="thinking-status"], [class*="think-content"], button').forEach(x => x.remove());
-      const t = norm(clone.innerText || clone.textContent);
+      const t = keep(clone.innerText || clone.textContent);
       if (t) assistantTexts.push(t);
     }}
   }} else {{
@@ -2061,7 +2180,7 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
     streaming = Boolean(stopBtn && isVisible(stopBtn));
     const nodes = document.querySelectorAll('[data-message-author-role="assistant"]');
     for (const n of nodes) {{
-      const t = norm(n.innerText);
+      const t = keep(n.innerText);
       if (t) assistantTexts.push(t);
     }}
   }}
@@ -2084,7 +2203,7 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
         accountRisk = {{ kind: 'captcha_challenge', reason: 'CAPTCHA / Turnstile iframe detected', lockedUntilMs: 0, snippet: String(el.getAttribute('src') || 'captcha').slice(0, 140) }};
         break;
       }}
-      if (el.closest && el.closest('.ds-markdown, .font-claude-response, model-response, [data-message-author-role="assistant"], [data-message-author-role="user"]')) continue;
+      if (isChatText(el)) continue;
       const raw = norm(el.innerText || el.textContent);
       if (!raw || raw.length < 12 || raw.length > 360) continue;
       const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
@@ -2120,11 +2239,11 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
     autoContinue,
     accountRisk,
     messageCount: assistantTexts.length,
-    lastReply: lastReply.slice(0, maxChars),
-    preview: lastReply.slice(0, 280),
+    lastReply: lastChars(lastReply, maxChars),
+    preview: firstChars(lastReply, 280),
     thoughtChars: lastThought.length,
-    lastThought: lastThought.slice(0, maxChars),
-    thoughtPreview: lastThought.slice(0, 280),
+    lastThought: lastChars(lastThought, maxChars),
+    thoughtPreview: firstChars(lastThought, 280),
   }};
 }})()"#
     )
@@ -2714,7 +2833,7 @@ fn js_submit_composer_script(expected_prompt: &str) -> String {
   const isExcludedControl = (b) => {{
     if (b.closest && b.closest(excluded)) return true;
     const label = norm((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
-    return /dictat|microphone|voice|speech|\bmicro\b|voix|deepthink|\bsearch\b|recherch|attach|upload|joindre|\u6df1\u5ea6\u601d\u8003|\u8054\u7f51\u641c\u7d22/.test(label) || b.getAttribute('aria-pressed') !== null;
+    return /\bstop\b|arr\u00eater|dictat|microphone|voice|speech|\bmicro\b|voix|deepthink|\bsearch\b|recherch|attach|upload|joindre|\u6df1\u5ea6\u601d\u8003|\u8054\u7f51\u641c\u7d22/.test(label) || b.getAttribute('aria-pressed') !== null;
   }};
   const sendSelectors = [
     '.message-input-right-button-send',
@@ -2790,8 +2909,9 @@ fn js_verify_submitted_script(surface: WebSurfaceKind, expected_prompt: &str) ->
     streaming = Boolean(sb && isVisible(sb));
   }}
   return {{
-    submitted: !stillInComposer || streaming,
+    submitted: !stillInComposer,
     stillInComposer,
+    composerChars: curText.length,
     streaming
   }};
 }})()"#
@@ -3031,6 +3151,18 @@ async fn send_prompt_to_tab_with_connectors(
     connector_candidates: &[String],
     timeout: Duration,
 ) -> Result<Value> {
+    // A prompt typed while the chat answers stays in the box, and a draft there would be lost.
+    let before = cdp
+        .eval_json(session_id, &js_verify_submitted_script(surface, prompt), timeout)
+        .await
+        .unwrap_or(Value::Null);
+    if before["streaming"] == true {
+        bail!("The chat is still answering: nothing was sent. Wait until its status is no longer 'streaming'.");
+    }
+    if before["composerChars"].as_u64().unwrap_or(0) > 0 && before["stillInComposer"] == false {
+        bail!("composer_not_empty: the input box already holds a draft: nothing was sent.");
+    }
+
     let mut chosen_prompt = prompt.to_string();
     let mut chosen_connector: Option<String> = None;
     let mut connector_chip_verified: Option<bool> = None;
@@ -3131,12 +3263,14 @@ async fn send_prompt_to_tab_with_connectors(
     // Verify submission actually took effect (composer cleared or streaming started); retry once if needed.
     let verify_js = js_verify_submitted_script(surface, &chosen_prompt);
     let mut submit_verified = false;
+    let mut seen_after = false;
     for check_idx in 0..2 {
         tokio::time::sleep(Duration::from_millis(600)).await;
         if let Ok(v) = cdp
             .eval_json(session_id, &verify_js, timeout.min(Duration::from_secs(2)))
             .await
         {
+            seen_after = true;
             if v.get("submitted").and_then(|x| x.as_bool()) == Some(true) {
                 submit_verified = true;
                 break;
@@ -3171,6 +3305,9 @@ async fn send_prompt_to_tab_with_connectors(
             }
         }
     }
+    if !submit_verified && !seen_after {
+        bail!("State unknown: the page did not answer after the prompt was sent. Read the tab before sending again.");
+    }
     if !submit_verified {
         bail!(
             "Prompt was inserted into composer but submission was NOT verified after {trigger_attempts} attempt(s) (composer did not clear and streaming did not start)."
@@ -3184,6 +3321,7 @@ async fn poll_new_tab_after_open(
     ep: &CdpEndpoint,
     before_ids: &HashSet<String>,
     parent_ctx: &str,
+    new_url: &str,
     max_wait: Duration,
     step_timeout: Duration,
 ) -> Option<CdpTab> {
@@ -3191,19 +3329,17 @@ async fn poll_new_tab_after_open(
     while start.elapsed() < max_wait {
         tokio::time::sleep(Duration::from_millis(120)).await;
         if let Ok(after_tabs) = list_page_tabs(cdp, ep, step_timeout.min(Duration::from_secs(2))).await {
-            let added: Vec<CdpTab> = after_tabs
-                .into_iter()
-                .filter(|t| !before_ids.contains(&t.target_id))
-                .collect();
-            if added.is_empty() {
-                continue;
+            // The user may open a tab at the same moment: only the page asked for, in the parent's
+            // profile (a click cannot leave it), is the child.
+            let host = |u: &str| url::Url::parse(u).ok().and_then(|p| p.host_str().map(String::from));
+            let child = after_tabs.into_iter().find(|t| {
+                !before_ids.contains(&t.target_id)
+                    && (parent_ctx.is_empty() || t.browser_context_id == parent_ctx)
+                    && host(&t.url).is_some_and(|h| Some(&h) == host(new_url).as_ref() || h == "accounts.google.com")
+            });
+            if child.is_some() {
+                return child;
             }
-            if !parent_ctx.is_empty() {
-                if let Some(matched) = added.iter().find(|t| t.browser_context_id == parent_ctx) {
-                    return Some(matched.clone());
-                }
-            }
-            return added.into_iter().next();
         }
     }
     None
@@ -3248,11 +3384,13 @@ async fn spawn_tab_in_parent_profile(
                 ep,
                 &before_ids,
                 parent_ctx,
-                Duration::from_millis(1800),
+                new_url,
+                Duration::from_millis(4000),
                 step_timeout,
             )
             .await
             {
+                detach_tab(cdp, &parent_sid).await;
                 if let Err(err) = verify_spawned_profile(parent_ctx, &child.browser_context_id) {
                     let _ = cdp
                         .send_cmd(
@@ -3285,11 +3423,13 @@ async fn spawn_tab_in_parent_profile(
                     step_timeout,
                 )
                 .await;
+            detach_tab(cdp, &parent_sid).await;
             if let Some(child) = poll_new_tab_after_open(
                 cdp,
                 ep,
                 &before_ids,
                 parent_ctx,
+                new_url,
                 Duration::from_millis(1500),
                 step_timeout,
             )
@@ -3402,6 +3542,26 @@ struct ConnectedBrowser {
     ep: CdpEndpoint,
     cdp: CdpClient,
     tabs: Vec<CdpTab>,
+    sessions: Vec<String>, // opened here, closed with the browser
+}
+
+/// Session on a tab, closed by `close_all_browsers`.
+async fn open_session(
+    browser: &mut ConnectedBrowser,
+    target_id: &str,
+    timeout: Duration,
+    emulate_focus: bool,
+) -> Result<String> {
+    let sid = attach_tab(&mut browser.cdp, target_id, timeout, emulate_focus).await?;
+    browser.sessions.push(sid.clone());
+    Ok(sid)
+}
+
+/// The connection is shared and stays open: a session left on it would pile up on the tab.
+async fn detach_tab(cdp: &mut CdpClient, sid: &str) {
+    let _ = cdp
+        .send_cmd(None, "Target.detachFromTarget", json!({ "sessionId": sid }), Duration::from_secs(2))
+        .await;
 }
 
 async fn connect_all_endpoints(
@@ -3417,6 +3577,7 @@ async fn connect_all_endpoints(
                     ep: ep.clone(),
                     cdp: c,
                     tabs,
+                    sessions: Vec::new(),
                 }),
                 Err(e) => {
                     c.close().await;
@@ -3436,7 +3597,10 @@ async fn connect_all_endpoints(
 }
 
 async fn close_all_browsers(mut browsers: Vec<ConnectedBrowser>) {
-    for b in browsers.drain(..) {
+    for mut b in browsers.drain(..) {
+        for sid in &b.sessions {
+            detach_tab(&mut b.cdp, sid).await;
+        }
         b.cdp.close().await;
     }
 }
@@ -3487,7 +3651,7 @@ async fn probe_web_tabs(
                 };
                 probed_count += 1;
                 let tid = browsers[b_idx].tabs[t_idx].target_id.clone();
-                if let Ok(sid) = attach_tab(&mut browsers[b_idx].cdp, &tid, probe_timeout, false).await
+                if let Ok(sid) = open_session(&mut browsers[b_idx], &tid, probe_timeout, false).await
                 {
                     if let Ok(val) = browsers[b_idx]
                         .cdp
@@ -3533,6 +3697,82 @@ fn ext_client_id_from_target(target_id: &str) -> Option<String> {
     let rest = target_id.strip_prefix("ext:")?;
     let (cid, _) = rest.split_once(':')?;
     if cid.is_empty() { None } else { Some(cid.to_string()) }
+}
+
+/// Without a named tab, the browsers of the extension AND of CDP are searched: an extension in one
+/// (Chrome) must never hide the tabs of another (Brave) and make a doubtful target look certain.
+fn needs_hybrid_scan(action: &str, cdp_port: Option<u16>, named_tab: Option<&str>) -> bool {
+    cdp_port.is_none()
+        && named_tab.is_none()
+        && matches!(action, "detect_surface" | "list" | "spawn" | "configure" | "send" | "status" | "read")
+}
+
+/// Extension clients that really gave their tabs.
+fn listed_clients(scanned: &[Value]) -> HashSet<String> {
+    scanned.iter().filter_map(|s| s["clientId"].as_str().map(String::from)).collect()
+}
+
+/// Tabs to probe, one browser after the other so that none is left out by another with many tabs.
+fn probe_order(tab_client: &[String]) -> Vec<usize> {
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    let mut order: Vec<(usize, usize)> = tab_client
+        .iter()
+        .enumerate()
+        .map(|(i, cid)| {
+            let rank = seen.entry(cid.as_str()).or_insert(0);
+            *rank += 1;
+            (*rank, i)
+        })
+        .collect();
+    order.sort_unstable();
+    order.into_iter().map(|(_, i)| i).take(24).collect()
+}
+
+async fn probe_extension_tabs(
+    flat_tabs: &mut [CdpTab],
+    tab_client: &[String],
+    ctx: &WebSessionContext,
+    needles: &[String],
+    step_timeout: Duration,
+) {
+    for i in probe_order(tab_client) {
+        let tab = &mut flat_tabs[i];
+        let Ok(info) = send_ui_ext_command(
+            Some(&tab_client[i]),
+            json!({ "type": "EXT_PROBE_TAB", "targetId": tab.target_id, "needles": needles }),
+            step_timeout.min(Duration::from_millis(1800)),
+        )
+        .await
+        else {
+            continue;
+        };
+        if let Some(lbl) = info["accountLabel"].as_str().filter(|s| !s.is_empty()) {
+            tab.account_label = lbl.to_string();
+        }
+        tab.streaming = info["streaming"].as_bool();
+        tab.visible = info["visible"].as_bool();
+        tab.has_focus = info["hasFocus"].as_bool();
+        tab.mentions_project = info["mentionsProject"].as_bool().unwrap_or(false);
+        if let Some(mc) = info["mcpConnector"].as_str() {
+            tab.mcp_connector = mc.trim().to_string();
+            if classify_mcp_connector_for_project(&tab.mcp_connector, &ctx.project_slug, &ctx.project_name)
+                == ConnectorProjectMatch::CurrentProject
+            {
+                tab.mentions_project = true;
+            }
+        }
+    }
+}
+
+/// `close` of a child whose tab is already gone: only its record is left to remove.
+fn forget_closed_child(tid: &str) -> Result<String> {
+    registry().lock().unwrap().remove(tid);
+    Ok(serde_json::to_string_pretty(&json!({
+        "ok": true,
+        "action": "close",
+        "targetId": tid,
+        "alreadyClosed": true,
+    }))?)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3661,15 +3901,12 @@ async fn try_execute_web_agent_sessions_via_extension(
     }
 
     let open_ids: HashSet<String> = flat_tabs.iter().map(|t| t.target_id.clone()).collect();
-    // Only prune extension-owned spawned entries when scanning all extension clients.
-    if want_cid.is_none() && browser_filter.is_none() {
-        let mut keep_ids = open_ids.clone();
-        for c in registry().lock().unwrap().list() {
-            if !c.target_id.starts_with("ext:") {
-                keep_ids.insert(c.target_id);
-            }
-        }
-        registry().lock().unwrap().prune_closed(&keep_ids);
+    // `close` must still know a child that was closed by hand.
+    if action != "close" {
+        registry()
+            .lock()
+            .unwrap()
+            .prune_closed(&open_ids, &listed_clients(&scanned), &HashSet::new());
     }
     let spawned_ids = registry().lock().unwrap().id_set();
 
@@ -3685,37 +3922,7 @@ async fn try_execute_web_agent_sessions_via_extension(
         needles.push(ctx.project_name.clone());
     }
     if need_dom_probe {
-        for (i, tab) in flat_tabs.iter_mut().take(16).enumerate() {
-            if let Ok(info) = send_ui_ext_command(
-                Some(&tab_client[i]),
-                json!({ "type": "EXT_PROBE_TAB", "targetId": tab.target_id, "needles": needles }),
-                step_timeout.min(Duration::from_millis(1800)),
-            )
-            .await
-            {
-                if let Some(lbl) = info.get("accountLabel").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                    tab.account_label = lbl.to_string();
-                }
-                tab.streaming = info.get("streaming").and_then(|v| v.as_bool());
-                tab.visible = info.get("visible").and_then(|v| v.as_bool());
-                tab.has_focus = info.get("hasFocus").and_then(|v| v.as_bool());
-                tab.mentions_project = info
-                    .get("mentionsProject")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                if let Some(mc) = info.get("mcpConnector").and_then(|v| v.as_str()) {
-                    tab.mcp_connector = mc.trim().to_string();
-                    if classify_mcp_connector_for_project(
-                        &tab.mcp_connector,
-                        &ctx.project_slug,
-                        &ctx.project_name,
-                    ) == ConnectorProjectMatch::CurrentProject
-                    {
-                        tab.mentions_project = true;
-                    }
-                }
-            }
-        }
+        probe_extension_tabs(&mut flat_tabs, &tab_client, ctx, &needles, step_timeout).await;
     }
     for tab in flat_tabs.iter_mut() {
         let is_child = spawned_ids.contains(&tab.target_id);
@@ -3838,9 +4045,9 @@ async fn try_execute_web_agent_sessions_via_extension(
                 }))?)
             }
             "spawn" => {
-                let depth = args.get("parent_depth").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
-                registry().lock().unwrap().can_spawn(depth)?;
                 let explicit_parent = parent_target_id.or(target_id);
+                let depth = spawn_depth(args, explicit_parent);
+                let slot = SpawnSlot::reserve(depth)?;
                 let parent_idx = resolve_spawn_parent_index(
                     &flat_tabs,
                     &spawned_ids,
@@ -3899,10 +4106,8 @@ async fn try_execute_web_agent_sessions_via_extension(
                 } else {
                     None
                 };
-                let guard_prof = parent_tab_opt
-                    .as_ref()
-                    .map(|t| format!("{}:{}", t.browser, t.browser_context_id))
-                    .unwrap_or_else(|| browser_name.clone());
+                let acct_prefix = spawn_account_prefix(args, parent_tab_opt.as_ref());
+                let guard_prof = account_guard_profile(&browser_name, &build_new_chat_url(surface, &acct_prefix, None));
                 let active_on_surface = flat_tabs
                     .iter()
                     .filter(|t| {
@@ -3921,14 +4126,6 @@ async fn try_execute_web_agent_sessions_via_extension(
                     active_on_surface,
                     true,
                 )?;
-                let acct_prefix = args
-                    .get("account_prefix")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| s.starts_with("/u/"))
-                    .map(String::from)
-                    .or_else(|| parent_tab_opt.as_ref().map(|t| extract_google_account_prefix(&t.url)))
-                    .unwrap_or_default();
                 let mut parent_connector = parent_tab_opt
                     .as_ref()
                     .map(|t| t.mcp_connector.trim().to_string())
@@ -3991,7 +4188,7 @@ async fn try_execute_web_agent_sessions_via_extension(
                 }
                 let parent_tid_str = parent_tab_opt.as_ref().map(|t| t.target_id.clone()).unwrap_or_default();
                 let parent_ctx_str = parent_tab_opt.as_ref().map(|t| t.browser_context_id.clone()).unwrap_or_default();
-                registry().lock().unwrap().register(SpawnedChild {
+                slot.register(SpawnedChild {
                     target_id: new_tid.clone(),
                     browser_context_id: child_ctx.clone(),
                     surface,
@@ -4129,7 +4326,8 @@ async fn try_execute_web_agent_sessions_via_extension(
                             )
                         })
                     } else {
-                        let send_timeout = rem_ext().min(Duration::from_secs(14)).max(Duration::from_secs(4));
+                        // A background tab is slow to type: a short limit would end before the send does.
+                        let send_timeout = Duration::from_secs(14);
                         let ext_connectors: Vec<String> = if prompt_has_leading_gemini_mcp_mention(&effective_prompt) {
                             Vec::new()
                         } else {
@@ -4147,7 +4345,17 @@ async fn try_execute_web_agent_sessions_via_extension(
                             send_timeout,
                         )
                         .await
-                        .unwrap_or_else(|e| json!({ "ok": false, "submitVerified": false, "pending": true, "error": e.to_string() }));
+                        .unwrap_or_else(|e| {
+                            let unknown = crate::aistudio::is_unknown_outcome(&e);
+                            json!({
+                                "ok": false,
+                                "submitVerified": false,
+                                "pending": !unknown,
+                                "submitUnknown": unknown,
+                                "error": e.to_string(),
+                                "note": if unknown { "The prompt may have been sent: call action='status' on this tab before sending anything again." } else { "Nothing was sent." },
+                            })
+                        });
                         if res.get("submitVerified").and_then(|v| v.as_bool()) == Some(true) {
                             crate::aistudio::record_global_account_action(surface.as_str(), &guard_prof);
                         }
@@ -4242,11 +4450,13 @@ async fn try_execute_web_agent_sessions_via_extension(
                     .get("observedEffort")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let effort_ok = !require_max_effort
-                    || (model_arg.is_none() && effort_explicit.is_none() && !auto_cfg.is_empty())
-                    || observed_effort.is_empty()
-                    || is_junk_ui_token(observed_effort)
-                    || is_high_effort_label(observed_effort);
+                let effort_applied = effort_explicit.is_none() || cfg_res["effortApplied"] != false;
+                let effort_ok = effort_applied
+                    && (!require_max_effort
+                        || (model_arg.is_none() && effort_explicit.is_none() && !auto_cfg.is_empty())
+                        || observed_effort.is_empty()
+                        || is_junk_ui_token(observed_effort)
+                        || is_high_effort_label(observed_effort));
                 let auto_res = cfg_res
                     .get("autoContinue")
                     .cloned()
@@ -4255,7 +4465,7 @@ async fn try_execute_web_agent_sessions_via_extension(
                 registry().lock().unwrap().update_config(
                     &tab.target_id,
                     model_arg,
-                    effort_explicit.map(|_| effort_arg),
+                    effort_explicit.filter(|_| effort_applied).map(|_| effort_arg),
                     if auto_cfg.is_empty() { None } else { Some(auto_cfg) },
                 );
                 Ok(serde_json::to_string_pretty(&json!({
@@ -4302,7 +4512,7 @@ async fn try_execute_web_agent_sessions_via_extension(
                 verify_write_target_allowed(tab, tracked_child.as_ref(), force, "send")?;
                 let surf = tab.surface.unwrap_or(WebSurfaceKind::GeminiWeb);
                 let surf_str = surf.as_str();
-                let guard_prof = format!("{}:{}", tab.browser, tab.browser_context_id);
+                let guard_prof = account_guard_profile(&tab.browser, &tab.url);
                 crate::aistudio::check_account_guard_for_spawn_or_send(surf_str, &guard_prof, 0, false)?;
                 let cid = &tab_client[idx];
                 let auto_res = if model_arg.is_some() || effort_explicit.is_some() || !auto_cfg.is_empty() {
@@ -4319,8 +4529,26 @@ async fn try_execute_web_agent_sessions_via_extension(
                         }),
                         step_timeout,
                     )
-                    .await
-                    .unwrap_or(Value::Null);
+                    .await;
+                    let cfg_res = match cfg_res {
+                        Ok(v) => v,
+                        Err(e) if model_arg.is_some() || effort_explicit.is_some() => {
+                            bail!("Settings not confirmed on target '{}', nothing was sent: {e}", tab.target_id)
+                        }
+                        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                    };
+                    let observed = cfg_res["observedEffort"].as_str().unwrap_or("");
+                    if effort_explicit.is_some()
+                        && require_max_effort
+                        && !observed.is_empty()
+                        && !is_junk_ui_token(observed)
+                        && !is_high_effort_label(observed)
+                    {
+                        bail!(
+                            "Effort guard refused send on target '{}': observed effort '{observed}' is below high/max. Pass effort='medium'/'low' or require_max_effort=false.",
+                            tab.target_id
+                        );
+                    }
                     if let Some(m) = model_arg {
                         let model_ok = surf == WebSurfaceKind::DeepSeek
                             || cfg_res.get("modelApplied").and_then(|v| v.as_bool()) == Some(true);
@@ -4352,7 +4580,7 @@ async fn try_execute_web_agent_sessions_via_extension(
                         "prompt": prompt,
                         "connectorCandidates": send_connectors,
                     }),
-                    budget.min(Duration::from_secs(14)).max(Duration::from_secs(4)),
+                    Duration::from_secs(14),
                 )
                 .await?;
                 if sent.get("submitVerified").and_then(|v| v.as_bool()) != Some(true) {
@@ -4419,7 +4647,7 @@ async fn try_execute_web_agent_sessions_via_extension(
                     let reason = risk.get("reason").and_then(|v| v.as_str()).unwrap_or("Account risk detected");
                     let until_ms = risk.get("lockedUntilMs").and_then(|v| v.as_u64()).unwrap_or(0);
                     let snippet = risk.get("snippet").and_then(|v| v.as_str()).unwrap_or("");
-                    let guard_prof = format!("{}:{}", tab.browser, tab.browser_context_id);
+                    let guard_prof = account_guard_profile(&tab.browser, &tab.url);
                     let _ = crate::aistudio::report_global_account_risk(
                         surf.as_str(),
                         &guard_prof,
@@ -4433,7 +4661,7 @@ async fn try_execute_web_agent_sessions_via_extension(
                 let status_str = info
                     .get("status")
                     .and_then(|v| v.as_str())
-                    .unwrap_or(if streaming { "streaming" } else { "done" })
+                    .unwrap_or(if streaming { "streaming" } else { "unknown" })
                     .to_string();
                 let reply_str = info
                     .get("lastReply")
@@ -4486,6 +4714,9 @@ async fn try_execute_web_agent_sessions_via_extension(
                     bail!(
                         "Refused to close untracked tab '{tid}' without force=true (only child tabs spawned by web_agent_sessions are closed by default)."
                     );
+                }
+                if tracked && !flat_tabs.iter().any(|t| t.target_id == tid) {
+                    return forget_closed_child(tid);
                 }
                 let idx = select_best_tab_index(&flat_tabs, Some(tid), None, None, None, None, None)?;
                 let cid = &tab_client[idx];
@@ -4608,37 +4839,7 @@ async fn collect_extension_tabs_snapshot(
         needles.push(ctx.project_name.clone());
     }
     if need_dom_probe {
-        for (i, tab) in flat_tabs.iter_mut().take(16).enumerate() {
-            if let Ok(info) = send_ui_ext_command(
-                Some(&tab_client[i]),
-                json!({ "type": "EXT_PROBE_TAB", "targetId": tab.target_id, "needles": needles }),
-                step_timeout.min(Duration::from_millis(1800)),
-            )
-            .await
-            {
-                if let Some(lbl) = info.get("accountLabel").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                    tab.account_label = lbl.to_string();
-                }
-                tab.streaming = info.get("streaming").and_then(|v| v.as_bool());
-                tab.visible = info.get("visible").and_then(|v| v.as_bool());
-                tab.has_focus = info.get("hasFocus").and_then(|v| v.as_bool());
-                tab.mentions_project = info
-                    .get("mentionsProject")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                if let Some(mc) = info.get("mcpConnector").and_then(|v| v.as_str()) {
-                    tab.mcp_connector = mc.trim().to_string();
-                    if classify_mcp_connector_for_project(
-                        &tab.mcp_connector,
-                        &ctx.project_slug,
-                        &ctx.project_name,
-                    ) == ConnectorProjectMatch::CurrentProject
-                    {
-                        tab.mentions_project = true;
-                    }
-                }
-            }
-        }
+        probe_extension_tabs(&mut flat_tabs, &tab_client, ctx, &needles, step_timeout).await;
     }
     Some((flat_tabs, tab_client, scanned))
 }
@@ -4694,7 +4895,14 @@ pub async fn execute_web_agent_sessions(
     let surface_arg = args
         .get("surface")
         .and_then(|v| v.as_str())
-        .and_then(WebSurfaceKind::parse);
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            WebSurfaceKind::parse(s).ok_or_else(|| {
+                anyhow!("Unknown surface '{s}' (expected: gemini_web, claude_web, ai_studio, chatgpt, deepseek, qwen).")
+            })
+        })
+        .transpose()?;
     let model_arg = args
         .get("model")
         .and_then(|v| v.as_str())
@@ -4718,19 +4926,11 @@ pub async fn execute_web_agent_sessions(
     let auto_cfg = parse_auto_continue_config(args, action == "spawn", has_prompt_arg)?;
     let step_timeout = budget.min(Duration::from_secs(8)).max(Duration::from_secs(2));
 
-    let explicit_ext_tid = target_id.is_some_and(|t| t.starts_with("ext:"))
-        || parent_target_id.is_some_and(|t| t.starts_with("ext:"));
-    let explicit_cdp_tid = target_id.is_some_and(|t| !t.starts_with("ext:"))
-        || parent_target_id.is_some_and(|t| !t.starts_with("ext:"));
     let mut resolved_cdp_parent_tid: Option<String> = None;
+    let mut resolved_cdp_target: Option<String> = None;
 
-    // Fast-path extension-only execution when targeting an explicit `ext:` tab or single-tab actions.
-    // For discovery (`detect_surface`/`list`) and unpinned `spawn`, we combine live Extension AND CDP
-    // browsers so an extension in one browser (e.g. Chrome) never hides an active CDP browser (e.g. Brave).
-    let needs_hybrid_scan = cdp_port.is_none()
-        && !explicit_ext_tid
-        && !explicit_cdp_tid
-        && matches!(action.as_str(), "detect_surface" | "list" | "spawn");
+    // Fast-path extension-only execution when targeting an explicit `ext:` tab.
+    let needs_hybrid_scan = needs_hybrid_scan(&action, cdp_port, target_id.or(parent_target_id));
 
     if !needs_hybrid_scan {
         if let Some(ext_res) = try_execute_web_agent_sessions_via_extension(
@@ -4868,19 +5068,14 @@ pub async fn execute_web_agent_sessions(
         .iter()
         .flat_map(|b| b.tabs.iter().map(|t| t.target_id.clone()))
         .collect();
-    if let Some((ref etabs, _, _)) = ext_snapshot {
-        for t in etabs {
-            all_open_ids.insert(t.target_id.clone());
-        }
-    } else {
-        for c in registry().lock().unwrap().list() {
-            if c.target_id.starts_with("ext:") {
-                all_open_ids.insert(c.target_id);
-            }
-        }
+    let mut ext_listed: HashSet<String> = HashSet::new();
+    if let Some((ref etabs, _, ref scanned)) = ext_snapshot {
+        all_open_ids.extend(etabs.iter().map(|t| t.target_id.clone()));
+        ext_listed = listed_clients(scanned);
     }
-    if browser_filter.is_none() && cdp_port.is_none() && tracked_cdp_port.is_none() {
-        registry().lock().unwrap().prune_closed(&all_open_ids);
+    let cdp_listed: HashSet<u16> = browsers.iter().map(|b| b.ep.port).collect();
+    if action != "close" {
+        registry().lock().unwrap().prune_closed(&all_open_ids, &ext_listed, &cdp_listed);
     }
     let spawned_ids = registry().lock().unwrap().id_set();
 
@@ -5008,7 +5203,7 @@ pub async fn execute_web_agent_sessions(
                                 .iter()
                                 .position(|b| b.ep.port == tab.cdp_port && b.tabs.iter().any(|bt| bt.target_id == tab.target_id))
                             {
-                                if let Ok(sid) = attach_tab(&mut browsers[b_idx].cdp, &tab.target_id, step_timeout, false).await {
+                                if let Ok(sid) = open_session(&mut browsers[b_idx], &tab.target_id, step_timeout, false).await {
                                     if let Ok(info) = browsers[b_idx]
                                         .cdp
                                         .eval_json(&sid, &js_inspect_tab_script(surf, 280), step_timeout)
@@ -5138,7 +5333,54 @@ pub async fn execute_web_agent_sessions(
                 Ok(None) => {}
             }
         }
+
+        if matches!(action.as_str(), "configure" | "send" | "status" | "read") {
+            let picked = select_tab_index_with_policy(
+                &merged_tabs,
+                None,
+                browser_filter,
+                browser_context_id,
+                url_contains,
+                title,
+                surface_arg,
+                None,
+                true,
+            );
+            let chosen = match picked {
+                Ok(idx) => merged_tabs[idx].target_id.clone(),
+                Err(e) => {
+                    close_all_browsers(browsers).await;
+                    return Err(e);
+                }
+            };
+            if chosen.starts_with("ext:") {
+                close_all_browsers(browsers).await;
+                return try_execute_web_agent_sessions_via_extension(
+                    args,
+                    ctx,
+                    &action,
+                    cdp_port,
+                    Some(&chosen),
+                    None,
+                    browser_filter,
+                    browser_context_id,
+                    url_contains,
+                    title,
+                    surface_arg,
+                    model_arg,
+                    effort_explicit,
+                    &effort_arg,
+                    require_max_effort,
+                    &auto_cfg,
+                    budget,
+                )
+                .await
+                .unwrap_or_else(|| Err(anyhow!("Selected extension tab '{chosen}' is no longer available.")));
+            }
+            resolved_cdp_target = Some(chosen);
+        }
     }
+    let target_id = resolved_cdp_target.as_deref().or(target_id);
 
     // Flatten tabs with index back to owning browser
     let mut flat_tabs: Vec<CdpTab> = Vec::new();
@@ -5225,8 +5467,8 @@ pub async fn execute_web_agent_sessions(
                     rec_browser = tab.browser.clone();
                     if action == "detect_surface" {
                         if let Some(surf) = tab.surface {
-                            if let Ok(sid) = attach_tab(
-                                &mut browsers[b_idx].cdp,
+                            if let Ok(sid) = open_session(
+                                &mut browsers[b_idx],
                                 &tab.target_id,
                                 step_timeout,
                                 false,
@@ -5308,13 +5550,12 @@ pub async fn execute_web_agent_sessions(
             }
 
             "spawn" => {
-                let depth = args.get("parent_depth").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
-                registry().lock().unwrap().can_spawn(depth)?;
-
                 let explicit_parent = resolved_cdp_parent_tid
                     .as_deref()
                     .or(parent_target_id)
                     .or(target_id);
+                let depth = spawn_depth(args, explicit_parent);
+                let slot = SpawnSlot::reserve(depth)?;
                 let parent_idx = resolve_spawn_parent_index(
                     &flat_tabs,
                     &spawned_ids,
@@ -5383,10 +5624,9 @@ pub async fn execute_web_agent_sessions(
                 } else {
                     None
                 };
-                let guard_prof = parent_tab_opt
-                    .as_ref()
-                    .map(|t| format!("{}:{}", t.browser, t.browser_context_id))
-                    .unwrap_or_else(|| browsers[b_idx].ep.browser.clone());
+                let acct_prefix = spawn_account_prefix(args, parent_tab_opt.as_ref());
+                let guard_prof =
+                    account_guard_profile(&browsers[b_idx].ep.browser, &build_new_chat_url(surface, &acct_prefix, None));
                 let active_on_surface = flat_tabs
                     .iter()
                     .filter(|t| {
@@ -5405,18 +5645,6 @@ pub async fn execute_web_agent_sessions(
                     active_on_surface,
                     true,
                 )?;
-                let acct_prefix = args
-                    .get("account_prefix")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| s.starts_with("/u/"))
-                    .map(String::from)
-                    .or_else(|| {
-                        parent_tab_opt
-                            .as_ref()
-                            .map(|t| extract_google_account_prefix(&t.url))
-                    })
-                    .unwrap_or_default();
 
                 let mut parent_connector = parent_tab_opt
                     .as_ref()
@@ -5437,7 +5665,7 @@ pub async fn execute_web_agent_sessions(
                                 p_needles.push(ctx.project_name.clone());
                             }
                             let p_timeout = step_timeout.min(Duration::from_secs(2));
-                            if let Ok(psid) = attach_tab(&mut browsers[b_idx].cdp, &pt.target_id, p_timeout, false).await {
+                            if let Ok(psid) = open_session(&mut browsers[b_idx], &pt.target_id, p_timeout, false).await {
                                 if let Ok(pval) = browsers[b_idx]
                                     .cdp
                                     .eval_json(&psid, &js_caller_probe_script(WebSurfaceKind::GeminiWeb, &p_needles), p_timeout)
@@ -5490,7 +5718,7 @@ pub async fn execute_web_agent_sessions(
                     && !child_ctx.is_empty()
                     && parent_ctx_str == child_ctx;
 
-                registry().lock().unwrap().register(SpawnedChild {
+                slot.register(SpawnedChild {
                     target_id: new_tid.clone(),
                     browser_context_id: child_ctx.clone(),
                     surface,
@@ -5523,7 +5751,7 @@ pub async fn execute_web_agent_sessions(
                 };
 
                 if let Ok(sid) =
-                    attach_tab(&mut browsers[b_idx].cdp, &new_tid, step_timeout, true).await
+                    open_session(&mut browsers[b_idx], &new_tid, step_timeout, true).await
                 {
                     let spawn_t0 = Instant::now();
                     let rem_spawn = || budget.saturating_sub(spawn_t0.elapsed());
@@ -5744,7 +5972,7 @@ pub async fn execute_web_agent_sessions(
                 verify_write_target_allowed(tab, tracked_child.as_ref(), force, "configure")?;
                 let b_idx = tab_owner[idx];
                 let surf = tab.surface.unwrap_or(WebSurfaceKind::GeminiWeb);
-                let sid = attach_tab(&mut browsers[b_idx].cdp, &tab.target_id, step_timeout, true)
+                let sid = open_session(&mut browsers[b_idx], &tab.target_id, step_timeout, true)
                     .await?;
                 let ready_rep = if model_arg.is_some() || effort_explicit.is_some() {
                     wait_for_tab_ready(
@@ -5800,15 +6028,17 @@ pub async fn execute_web_agent_sessions(
                     .eval_json(&sid, &js_inspect_tab_script(surf, 200), step_timeout)
                     .await?;
                 let observed_effort = state.get("effort").and_then(|v| v.as_str()).unwrap_or("");
-                let effort_ok = !require_max_effort
-                    || (model_arg.is_none() && effort_explicit.is_none() && !auto_cfg.is_empty())
-                    || observed_effort.is_empty()
-                    || is_junk_ui_token(observed_effort)
-                    || is_high_effort_label(observed_effort);
+                let effort_applied = effort_explicit.is_none() || res["effortApplied"] != false;
+                let effort_ok = effort_applied
+                    && (!require_max_effort
+                        || (model_arg.is_none() && effort_explicit.is_none() && !auto_cfg.is_empty())
+                        || observed_effort.is_empty()
+                        || is_junk_ui_token(observed_effort)
+                        || is_high_effort_label(observed_effort));
                 registry().lock().unwrap().update_config(
                     &tab.target_id,
                     model_arg,
-                    effort_explicit.map(|_| effort_arg.as_str()),
+                    effort_explicit.filter(|_| effort_applied).map(|_| effort_arg.as_str()),
                     if auto_cfg.is_empty() { None } else { Some(&auto_cfg) },
                 );
                 let out = json!({
@@ -5859,9 +6089,9 @@ pub async fn execute_web_agent_sessions(
                 verify_write_target_allowed(tab, tracked_child.as_ref(), force, "send")?;
                 let b_idx = tab_owner[idx];
                 let surf = tab.surface.unwrap_or(WebSurfaceKind::GeminiWeb);
-                let guard_prof = format!("{}:{}", tab.browser, tab.browser_context_id);
+                let guard_prof = account_guard_profile(&tab.browser, &tab.url);
                 crate::aistudio::check_account_guard_for_spawn_or_send(surf.as_str(), &guard_prof, 0, false)?;
-                let sid = attach_tab(&mut browsers[b_idx].cdp, &tab.target_id, step_timeout, true)
+                let sid = open_session(&mut browsers[b_idx], &tab.target_id, step_timeout, true)
                     .await?;
 
                 let ready_rep = wait_for_tab_ready(
@@ -5882,6 +6112,13 @@ pub async fn execute_web_agent_sessions(
                     );
                 }
 
+                let (effort_arg, require_max_effort) = send_effort(
+                    effort_explicit,
+                    &effort_arg,
+                    require_max_effort,
+                    args["require_max_effort"].as_bool(),
+                    tracked_child.as_ref(),
+                );
                 if model_arg.is_some() || effort_explicit.is_some() || require_max_effort {
                     let (cfg_res, cfg_attempts) = configure_tab_with_retries(
                         &mut browsers[b_idx].cdp,
@@ -5925,23 +6162,22 @@ pub async fn execute_web_agent_sessions(
 
                 let mut auto_res = Value::Null;
                 if !auto_cfg.is_empty() {
-                    if let Ok(r) = browsers[b_idx]
+                    match browsers[b_idx]
                         .cdp
-                        .eval_json(
-                            &sid,
-                            &js_configure_auto_continue_script(&auto_cfg),
-                            step_timeout,
-                        )
+                        .eval_json(&sid, &js_configure_auto_continue_script(&auto_cfg), step_timeout)
                         .await
                     {
-                        auto_res = r;
+                        Ok(r) => {
+                            auto_res = r;
+                            registry().lock().unwrap().update_config(
+                                &tab.target_id,
+                                model_arg,
+                                effort_explicit.map(|_| effort_arg.as_str()),
+                                Some(&auto_cfg).filter(|_| auto_res["ok"] != false),
+                            );
+                        }
+                        Err(e) => auto_res = json!({ "ok": false, "error": e.to_string() }),
                     }
-                    registry().lock().unwrap().update_config(
-                        &tab.target_id,
-                        model_arg,
-                        effort_explicit.map(|_| effort_arg.as_str()),
-                        Some(&auto_cfg),
-                    );
                 }
 
                 let send_connectors: Vec<String> = if surf == WebSurfaceKind::GeminiWeb
@@ -5999,7 +6235,7 @@ pub async fn execute_web_agent_sessions(
                     .and_then(|v| v.as_u64())
                     .map(|n| (n as usize).clamp(200, 64_000))
                     .unwrap_or(if action == "read" { 16_000 } else { 400 });
-                let sid = attach_tab(&mut browsers[b_idx].cdp, &tab.target_id, step_timeout, false)
+                let sid = open_session(&mut browsers[b_idx], &tab.target_id, step_timeout, false)
                     .await?;
                 let mut info = browsers[b_idx]
                     .cdp
@@ -6010,7 +6246,7 @@ pub async fn execute_web_agent_sessions(
                     let reason = risk.get("reason").and_then(|v| v.as_str()).unwrap_or("Account risk detected");
                     let until_ms = risk.get("lockedUntilMs").and_then(|v| v.as_u64()).unwrap_or(0);
                     let snippet = risk.get("snippet").and_then(|v| v.as_str()).unwrap_or("");
-                    let guard_prof = format!("{}:{}", tab.browser, tab.browser_context_id);
+                    let guard_prof = account_guard_profile(&tab.browser, &tab.url);
                     let _ = crate::aistudio::report_global_account_risk(
                         surf.as_str(),
                         &guard_prof,
@@ -6068,6 +6304,9 @@ pub async fn execute_web_agent_sessions(
                         "Refused to close untracked tab '{tid}' without force=true (only child tabs spawned by web_agent_sessions are closed by default)."
                     );
                 }
+                if tracked && !flat_tabs.iter().any(|t| t.target_id == tid) {
+                    return forget_closed_child(tid);
+                }
                 let idx = select_best_tab_index(
                     &flat_tabs,
                     Some(tid),
@@ -6103,6 +6342,11 @@ pub async fn execute_web_agent_sessions(
     close_all_browsers(browsers).await;
     action_res
 }
+
+#[cfg(test)]
+mod page_tests;
+#[cfg(test)]
+mod safety_tests;
 
 #[cfg(test)]
 mod tests {
@@ -6875,7 +7119,7 @@ mod tests {
                                 json!({ "ok": true, "status": "clicked", "method": "click", "textConfirmed": true, "selector": "button[aria-label*=\"Send\" i]" })
                             }
                         } else if expr.contains("stillInComposer") {
-                            json!({ "submitted": true, "stillInComposer": false, "streaming": true })
+                            json!({ "submitted": true, "stillInComposer": false, "streaming": submit_calls > 1 })
                         } else {
                             json!({ "ok": true })
                         };
@@ -7154,6 +7398,7 @@ mod tests {
             let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: mock-accept\r\n\r\n";
             if stream.write_all(resp.as_bytes()).await.is_err() { return; }
 
+            let mut clicked = false;
             let mut last_text = String::new();
             loop {
                 let Some(frame) = read_ws_client_text(&mut stream).await else { break; };
@@ -7175,9 +7420,10 @@ mod tests {
                             let matched_chip = last_text.starts_with("@Rebound Mcp/easy-mcp ");
                             json!({ "ok": true, "mentionChips": if matched_chip { 1 } else { 0 }, "textIntact": true })
                         } else if expr.contains("sawDisabledSend") {
+                            clicked = true;
                             json!({ "ok": true, "status": "clicked", "method": "click", "textConfirmed": true, "mentionChips": 1, "selector": "button.send-button" })
                         } else if expr.contains("stillInComposer") {
-                            json!({ "submitted": true, "stillInComposer": false, "streaming": true })
+                            json!({ "submitted": true, "stillInComposer": false, "streaming": clicked })
                         } else {
                             json!({ "ok": true })
                         };

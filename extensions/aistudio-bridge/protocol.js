@@ -338,12 +338,14 @@
     return stripped.join('\n') + (hadTrailingNewline ? '\n' : '');
   }
 
-  function buildIdempotencyKey(turnId, callIndex, tool, args) {
+  // conversationId: two conversations often share a turn number and text, their calls must not share a key.
+  function buildIdempotencyKey(turnId, callIndex, tool, args, conversationId) {
+    const conv = String(conversationId || '').trim();
     const cleanTurn = String(turnId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
     if (cleanTurn) {
-      return `aistudio-${cleanTurn}-${String(callIndex)}`.slice(0, 128);
+      return `aistudio-${conv ? fnv1aHex(conv) + '-' : ''}${cleanTurn}-${String(callIndex)}`.slice(0, 128);
     }
-    const payload = JSON.stringify({ t: String(turnId || ''), i: callIndex, tool, args: args || {} });
+    const payload = JSON.stringify({ t: String(turnId || ''), i: callIndex, tool, args: args || {}, ...(conv ? { conv } : {}) });
     return `aistudio-${fnv1aHex(payload)}-${String(callIndex)}`;
   }
 
@@ -1356,40 +1358,107 @@
     });
   }
 
+  // Finds the closing tag of the call whose body starts at `from`. A tag written inside a JSON string is content.
+  // Broken quotes hide the real tag: a finished answer then falls back to the first tag, an answer still being
+  // written accepts a tag alone on its line.
+  function findCallEnd(text, from, streaming) {
+    const re = /"|\\|<\/rebound_call>/gi;
+    re.lastIndex = from;
+    let inStr = false;
+    let first = null;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      if (m[0] === '\\') {
+        if (inStr) re.lastIndex = m.index + 2;
+        continue;
+      }
+      if (m[0] === '"') {
+        inStr = !inStr;
+        continue;
+      }
+      if (!inStr && !first) return m;
+      const alone = /\n\s*$/.test(text.slice(from, m.index)) && /^\s*(?:\n|$|<)/.test(text.slice(re.lastIndex));
+      if (streaming ? (!inStr || alone) : tryParseJsonLoose(text.slice(from, m.index)).ok) return m;
+      first = first || m;
+    }
+    return streaming ? null : first;
+  }
+
+  // Splits an answer into its call bodies and the text around them (<rebound_results> blocks and our own system
+  // instructions are dropped, only outside the calls). While streaming, results are kept and a call still being
+  // written is returned as text without its JSON strings.
+  function splitReboundCalls(text, streaming) {
+    const re = /<rebound_call\b[^>]*>|<rebound_results\b[^>]*>|<!-- REBOUND_MCP_START -->/gi;
+    const bodies = [];
+    const around = [''];
+    let pos = 0;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      const start = re.lastIndex;
+      let stop = -1;
+      if (/^<rebound_call/i.test(m[0])) {
+        const end = findCallEnd(text, start, streaming);
+        if (!end && !streaming) break;
+        around[around.length - 1] += text.slice(pos, m.index);
+        if (!end) {
+          around.push(text.slice(start).replace(/"(?:[^"\\]|\\[\s\S])*(?:"|$)/g, '""'));
+          return { bodies, around };
+        }
+        around.push('');
+        bodies.push(text.slice(start, end.index));
+        stop = end.index + end[0].length;
+      } else {
+        const isResults = m[0][1] !== '!';
+        if (isResults && streaming) continue;
+        const close = isResults ? /<\/rebound_results>/gi : /<!-- REBOUND_MCP_END -->/g;
+        close.lastIndex = start;
+        const end = close.exec(text);
+        if (!end) continue;
+        around[around.length - 1] += text.slice(pos, m.index);
+        stop = end.index + end[0].length;
+      }
+      pos = stop;
+      re.lastIndex = stop;
+    }
+    around[around.length - 1] += text.slice(pos);
+    return { bodies, around };
+  }
+
   function detectRunawayLoop(rawText) {
     const text = String(rawText || '');
     if (!text) return { runaway: false, reason: '' };
-    const sanitized = text.replace(/<!-- REBOUND_MCP_START -->[\s\S]*?<!-- REBOUND_MCP_END -->/g, '');
-    if (/(?:<\/rebound_call>\s*){2,}/i.test(sanitized)) {
+    const { around } = splitReboundCalls(text, true);
+    const after = around.slice(1);
+    if (after.some(s => /^\s*<\/rebound_call>/i.test(s)) || around.some(s => /(?:<\/rebound_call>\s*){2,}/i.test(s))) {
       return { runaway: true, reason: 'repeated </rebound_call> closing tags' };
     }
-    const firstCall = sanitized.search(/<rebound_call\b/i);
-    if (firstCall !== -1) {
-      const afterFirstCall = sanitized.slice(firstCall);
-      if (/<rebound_results\b/i.test(afterFirstCall)) {
-        return { runaway: true, reason: 'hallucinated <rebound_results> after tool call' };
-      }
-      const openCount = (afterFirstCall.match(/<rebound_call\b/gi) || []).length;
-      if (openCount > 12) {
-        return { runaway: true, reason: `excessive <rebound_call> blocks (${openCount})` };
-      }
+    if (after.some(s => /<rebound_results\b/i.test(s))) {
+      return { runaway: true, reason: 'hallucinated <rebound_results> after tool call' };
+    }
+    if (after.length > 12) {
+      return { runaway: true, reason: `excessive <rebound_call> blocks (${after.length})` };
     }
     return { runaway: false, reason: '' };
+  }
+
+  // Words after the last call: it may be a quoted example ("never run this: ... it would delete everything").
+  // Closing tags, code fences, [REBOUND_*] tags and a one-word button label are not words of the answer.
+  function hasProseAfterCalls(tail) {
+    const rest = String(tail || '')
+      .replace(/<rebound_results\b[\s\S]*$/i, ' ')
+      .replace(/\[REBOUND_[^\]]*\]|<\/?rebound_\w+[^>]*>/gi, ' ');
+    return /\p{L}{2,}[^\p{L}]+\p{L}{2,}/u.test(rest);
   }
 
   function extractToolCalls(rawText) {
     const text = String(rawText || '');
     if (!text || !text.includes('<rebound_call')) return [];
     // Never parse anything inside <rebound_results> or our own system instructions markers.
-    const sanitized = text
-      .replace(/<rebound_results\b[^>]*>[\s\S]*?<\/rebound_results>/gi, '')
-      .replace(/<!-- REBOUND_MCP_START -->[\s\S]*?<!-- REBOUND_MCP_END -->/g, '');
+    const { bodies, around } = splitReboundCalls(text, false);
 
     const calls = [];
-    const re = /<rebound_call\b[^>]*>([\s\S]*?)<\/rebound_call>/gi;
-    let m;
-    while ((m = re.exec(sanitized)) !== null) {
-      const inner = m[1].trim();
+    for (const body of bodies) {
+      const inner = body.trim();
       if (!inner) continue;
       // Ignore documentation template placeholders
       if (inner.includes('"<tool_name>"') || inner.includes('"<project_name>"')) continue;
@@ -1414,6 +1483,9 @@
         continue;
       }
       pushParsedCallObj(calls, val, inner);
+    }
+    if (hasProseAfterCalls(around[around.length - 1])) {
+      calls.forEach(c => { if (c.isWrite) c.needsApproval = true; });
     }
     return calls;
   }

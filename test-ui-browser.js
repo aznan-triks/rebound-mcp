@@ -243,6 +243,974 @@ function killProc(p) {
   try { p.kill('SIGKILL'); } catch {}
 }
 
+// ---- 8. One check per defect found by the 2026-12-31 interface audit, on a fresh page each time ----
+// Runs inside the page: replaces api() by a recorder with optional fake routes, and drives real controls.
+const OUTILS_PAGE = `window.QA = (() => {
+  const vrai = window.api, routes = [], journal = [], toasts = [];
+  window.api = (c, corps) => {
+    journal.push({ c, corps: corps && JSON.parse(JSON.stringify(corps)) });
+    const r = routes.find(x => x.re.test(c) && (!x.si || x.si(corps, c)));
+    return r ? (async () => r.fn(corps, c, vrai))() : vrai(c, corps);
+  };
+  const toastVrai = window.toast;
+  window.toast = (texte, erreur = false) => { toasts.push({ texte, erreur }); return toastVrai(texte, erreur); };
+  const q = s => typeof s === 'string' ? document.querySelector(s) : s;
+  const outils = {
+    journal, toasts, q,
+    on: (re, fn, si) => routes.unshift({ re, fn, si }),
+    envois: (re, si = () => true) => journal.filter(j => j.corps && re.test(j.c) && si(j.corps)),
+    pause: ms => new Promise(r => setTimeout(r, ms)),
+    att: async (cond, ms = 2500) => {
+      const fin = Date.now() + ms;
+      for (;;) { const v = await cond(); if (v) return v; if (Date.now() > fin) return false; await outils.pause(25); }
+    },
+    // Holds the next real answer of a route until the returned function is called.
+    retenir: (re, si) => {
+      let lache, vu = false;
+      const porte = new Promise(r => { lache = r; });
+      routes.unshift({ re, si: (corps, c) => !vu && (!si || si(corps, c)), fn: async (corps, c, v) => { vu = true; const r = await v(c, corps); await porte; return r; } });
+      return { lacher: async () => { lache(); await outils.pause(60); }, parti: () => outils.att(() => vu) };
+    },
+    figer: () => { for (const re of [/^mcp(\\?|$)/, /^scene(\\?|$)/, /^etat$/]) outils.on(re, () => new Promise(() => {})); },
+    taper: (s, texte) => { const el = q(s); el.focus(); el.value = texte; el.dispatchEvent(new Event('input', { bubbles: true })); return el; },
+    touche: (s, key, plus = {}) => q(s).dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...plus })),
+    vers: async port => {
+      const b = [...document.querySelectorAll('#instances-menu-pop .inst-menu-select')].find(x => x.textContent.includes(':' + port));
+      if (!b) return false;
+      b.click();
+      return outils.att(() => instancePort === port);
+    },
+    confirme: () => !q('#bandeau-confirm').hidden,
+    ok: () => { if (outils.confirme()) q('#btn-confirm-ok').click(); return outils.pause(250); },
+    ide: async (chemin) => {
+      if (!estModeIdeActif()) { q('#toggle-ide-mode').click(); await outils.att(() => estModeIdeActif()); }
+      ouvrirFichierParChemin(chemin);
+      await outils.att(() => fichierAffiche && fichierAffiche.chemin === chemin && (!q('#ide-editor-wrap').hidden || !q('#ide-switch-edit').hidden));
+      if (q('#ide-editor-wrap').hidden) q('#ide-switch-edit').click();   // a changed file opens on its diff
+      return outils.att(() => fichierAffiche && fichierAffiche.chemin === chemin && !q('#ide-editor-wrap').hidden && ideDrafts.get(chemin) && q('#ide-textarea').value === ideDrafts.get(chemin).text);
+    },
+    multi: async () => { basculerVueMulti(true); return outils.att(() => vueMultiActive && multiTileEls.size >= 2); },
+    // Contrast of a node's text on everything painted under it (WCAG ratio).
+    contraste: el => {
+      const lire = c => {
+        const n = (c.match(/-?[\\d.]+(e-?\\d+)?%?/g) || []).map(x => parseFloat(x) / (x.endsWith('%') ? 100 : 1));
+        if (/^color\\(srgb/.test(c)) return [n[0] * 255, n[1] * 255, n[2] * 255, n[3] ?? 1];
+        return [n[0] || 0, n[1] || 0, n[2] || 0, n[3] ?? 1];
+      };
+      const sur = (h, b) => [0, 1, 2].map(i => h[i] * h[3] + b[i] * (1 - h[3]));
+      const couches = [];
+      for (let e = el; e; e = e.parentElement) couches.unshift(lire(getComputedStyle(e).backgroundColor));
+      const fond = couches.reduce((b, c) => sur(c, b), [0, 0, 0]);
+      const lum = c => { const [r, g, b] = c.map(v => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+      const a = lum(sur(lire(getComputedStyle(el).color), fond)), b = lum(fond);
+      return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+    },
+  };
+  return outils;
+})(), true`;
+
+async function controlesDefauts({ cdp, ok, ui, mcpA, mcpB, projA, projB, nouveauServeur }) {
+  const seulement = process.env.REBOUND_QA_ONLY ? new RegExp(process.env.REBOUND_QA_ONLY) : null;
+  const dans = (fn, ...args) => cdp.evalJson(`(${fn})(...${JSON.stringify(args)})`);
+  const page = async (suffixe = `&instance=${mcpA.port}`, port = mcpA.port) => {
+    await cdp.send('Page.navigate', { url: 'about:blank' });
+    await cdp.send('Page.navigate', { url: ui.url + suffixe });
+    await waitFor(() => cdp.evalJson(`typeof instancesConnues !== 'undefined' && instancesConnues.length >= 2 && document.readyState === 'complete' && Object.keys(TEXTES.en || {}).length > 50`).catch(() => false), 10000, 40);
+    await cdp.evalJson(OUTILS_PAGE);
+    if (!port) return;
+    await dans(async p => {
+      if (typeof fermerGuide === 'function') fermerGuide(true);
+      if (vueMultiActive) basculerVueMulti(false);
+      ouvrirOnglet('studio');
+      if (instancePort !== p) await QA.vers(p);
+      return QA.att(() => sceneVue && dernierMcp && dernierMcp.port === p && racine && !sondeEnCours, 6000);
+    }, port);
+  };
+  // `corps` returns true, or what it saw.
+  const cas = async (nom, corps, { suffixe, port } = {}) => {
+    if (seulement && !seulement.test(nom)) return;
+    try {
+      if (corps.length === 0 || suffixe !== undefined || port !== undefined) await page(suffixe, port); else await page();
+      const vu = await corps();
+      ok(`8. ${nom}`, vu === true, JSON.stringify(vu));
+    } catch (e) { ok(`8. ${nom}`, false, e.message); }
+  };
+  const lire = (dossier, nom) => { try { return fs.readFileSync(path.join(dossier, nom), 'utf8'); } catch { return null; } };
+  const ecrire = (dossier, nom, texte) => fs.writeFileSync(path.join(dossier, nom), texte);
+  const poser = () => { for (const [d, n] of [[projA, 'A'], [projB, 'B']]) { ecrire(d, 'commun.txt', `texte de ${n}\n`); ecrire(d, 'autre.txt', `autre de ${n}\n`); } };
+
+  await cas('#1 a confirmation asked on a project never acts on the next one', async () => {
+    poser();
+    const vu = await dans(async b => {
+      const sel = '#ide-delete-file';
+      await QA.ide('commun.txt');
+      QA.q(sel).click();
+      const demande = QA.confirme();
+      await QA.vers(b);
+      await QA.ok();
+      const portee = async () => {
+        reglagesProjet = instancesConnues.find(i => i.port !== b).dossier;
+        await chargerConfig();
+        await QA.att(() => QA.q('#btn-reset-all-projet'));
+        QA.on(/^reglages$/, () => ({ ok: true, message: 'qa' }));
+        QA.q('#btn-reset-all-projet').click();
+        const pose = QA.confirme(), s = QA.q('#select-portee-reglages') || [...document.querySelectorAll('select')].find(x => [...x.options].some(o => o.value === instancesConnues.find(i => i.port === b).dossier));
+        s.value = instancesConnues.find(i => i.port === b).dossier;
+        s.dispatchEvent(new Event('change', { bubbles: true }));
+        await QA.pause(150);
+        await QA.ok();
+        return { pose, faux: QA.envois(/^reglages$/, c => c._resetAll && c._project === instancesConnues.find(i => i.port === b).dossier).length };
+      };
+      return { demande, surB: QA.envois(/^studio-file-op$/, c => c.port === b).length, reglages: await portee() };
+    }, mcpB.port);
+    const fichierB = lire(projB, 'commun.txt');
+    return (vu.demande && vu.surB === 0 && fichierB !== null && vu.reglages.pose && vu.reglages.faux === 0) || { ...vu, fichierB };
+  });
+
+  await cas('#2 a stopped project stays on screen as stopped and nothing is written into another one', async () => {
+    const c = await nouveauServeur();
+    ecrire(c.dossier, 'seul-c.txt', 'texte de C\n');
+    try {
+      await page(`&instance=${c.port}`, c.port);
+      const ouvert = await dans(async () => {
+        const pret = await QA.ide('seul-c.txt');
+        QA.taper('#ide-textarea', 'brouillon de C\n');
+        return pret;
+      });
+      killProc(c.child);
+      await new Promise(r => c.child.once('exit', r));
+      const vu = await dans(async p => {
+        await QA.att(() => document.body.dataset.mcp === 'non' || instancePort !== p, 9000);
+        QA.q('#ide-save-btn').click();
+        await QA.pause(500);
+        return { port: instancePort === p, texte: QA.q('#ide-textarea').value, ecrits: QA.envois(/^studio-write$/, x => x.port !== p).length, erreur: QA.toasts.some(x => x.erreur) };
+      }, c.port);
+      const ailleurs = [lire(projA, 'seul-c.txt'), lire(projB, 'seul-c.txt')];
+      return (ouvert && vu.port && vu.texte === 'brouillon de C\n' && vu.ecrits === 0 && vu.erreur && ailleurs.every(x => x === null)) || { ouvert, ...vu, ailleurs };
+    } finally { killProc(c.child); }
+  });
+
+  await cas('#3 #15 answers asked for the previous project are ignored, events are never doubled', async () => {
+    const choix = await dans(async b => {
+      await QA.att(() => !sondeEnCours);
+      const r = QA.retenir(/^mcp(\?|$)/);
+      sonder();
+      await r.parti();
+      await QA.vers(b);
+      await r.lacher();
+      await QA.pause(200);
+      const garde = instancePort === b;
+      return { garde, memoire: localStorage.getItem('instance_port') === String(b) };
+    }, mcpB.port);
+    await page();
+    const scene = await dans(async b => {
+      const depuis = sceneDepuis;
+      let n = 0;
+      attente.push = function (...x) { n += x.length; return Array.prototype.push.apply(this, x); };
+      QA.on(/^scene(\?|$)/, () => ({ seq: depuis + 1, evenements: [{ seq: depuis + 1, type: 'lu', chemin: 'commun.txt', outil: 'qa', contenu: 'x' }] }), (_, c) => c.includes('depuis=' + depuis + '&'));
+      await Promise.all([sonderScene(), sonderScene()]);
+      const doubles = n;
+      let lache;
+      QA.on(/^scene(\?|$)/, () => new Promise(r => { lache = () => r({ seq: 999, evenements: [{ seq: 999, type: 'lu', chemin: 'secret-de-a.txt', outil: 'qa', contenu: 'x' }] }); }), () => !lache);
+      sonderScene();
+      await QA.att(() => lache);
+      await QA.vers(b);
+      lache();
+      await QA.pause(300);
+      return { doubles, tardif: fichiersTouches.has('secret-de-a.txt') || attente.some(e => e.chemin === 'secret-de-a.txt'), depuis: sceneDepuis === 999 };
+    }, mcpB.port);
+    return (choix.garde && choix.memoire && scene.doubles === 1 && !scene.tardif && !scene.depuis) || { choix, scene };
+  });
+
+  await cas('#4 the text an agent just wrote is never overwritten without a word', async () => {
+    ecrire(projA, 'agent.txt', 'ligne un\n');
+    await page();
+    await dans(async () => { await QA.ide('agent.txt'); QA.q('#ide-textarea').click(); QA.q('#ide-textarea').focus(); suivreDirect = false; return true; });
+    await callMcpTool(mcpA.port, mcpA.token, 'write_file', { path: 'agent.txt', content: 'ligne un\nligne de l agent\n' });
+    await dans(async () => {
+      await QA.att(() => (fichiersTouches.get('agent.txt')?.apres || '').includes('agent'), 6000);
+      await QA.pause(400);
+      QA.q('#ide-textarea').focus();
+      return true;
+    });
+    await cdp.send('Input.insertText', { text: 'frappe ' });
+    await dans(async () => { QA.q('#ide-save-btn').click(); await QA.pause(500); return true; });
+    const propre = lire(projA, 'agent.txt');
+    await page();
+    await dans(async () => { await QA.ide('agent.txt'); QA.taper('#ide-textarea', 'ma version\n'); return true; });
+    await callMcpTool(mcpA.port, mcpA.token, 'write_file', { path: 'agent.txt', content: 'seconde version de l agent\n' });
+    const conflit = await dans(async () => {
+      const barre = await QA.att(() => !QA.q('#ide-conflict-bar').hidden, 6000);
+      QA.q('#ide-save-btn').click();
+      await QA.pause(400);
+      return { barre, texte: QA.q('#ide-textarea').value };
+    });
+    const disque = lire(projA, 'agent.txt');
+    return (propre.includes('ligne de l agent') && propre.includes('frappe') && conflit.barre && conflit.texte === 'ma version\n' && disque === 'seconde version de l agent\n') || { propre, conflit, disque };
+  });
+
+  await cas('#5 #16 a draft stays with its file: confirm after a tab change, rename, typing during a save', async () => {
+    poser();
+    const vu = await dans(async () => {
+      await QA.ide('commun.txt');
+      QA.taper('#ide-textarea', 'frappe sur commun');
+      QA.q('#ide-revert-btn').click();
+      await QA.ide('autre.txt');
+      await QA.ok();
+      const revert = QA.q('#ide-textarea').value;
+      QA.taper('#ide-textarea', 'a renommer');
+      window.prompt = () => 'renomme.txt';
+      QA.q('#ide-rename-file').click();
+      await QA.att(() => fichierAffiche && fichierAffiche.chemin === 'renomme.txt' && !QA.q('#ide-editor-wrap').hidden);
+      await QA.pause(200);
+      const renomme = QA.q('#ide-textarea').value;
+      const r = QA.retenir(/^studio-write$/);
+      QA.q('#ide-save-btn').click();
+      await r.parti();
+      QA.taper('#ide-textarea', 'a renommer et la suite');
+      await r.lacher();
+      await QA.att(() => !QA.q('#ide-save-btn').disabled);
+      return { revert, renomme, suite: ideDrafts.get('renomme.txt')?.text, sale: !!ideDrafts.get('renomme.txt')?.dirty };
+    });
+    return (vu.revert === 'autre de A\n' && vu.renomme === 'a renommer' && vu.suite === 'a renommer et la suite' && vu.sale) || vu;
+  });
+
+  await cas('#6 unsaved typing is never dropped silently: tab close, project change, page leave', async () => {
+    poser();
+    const vu = await dans(async (a, b) => {
+      await QA.ide('commun.txt');
+      QA.taper('#ide-textarea', 'non enregistre');
+      const onglet = [...document.querySelectorAll('.ed-tab')].find(x => x.title.includes('commun.txt'));
+      onglet.querySelector('.ed-tab-close').click();
+      const question = QA.confirme();
+      QA.q('#btn-confirm-cancel').click();
+      const garde = ideDrafts.get('commun.txt')?.text;
+      await QA.vers(b);
+      const chezB = ideDrafts.size;
+      const depart = new Event('beforeunload', { cancelable: true });
+      dispatchEvent(depart);
+      await QA.vers(a);
+      await QA.ide('commun.txt');
+      return { question, garde, chezB, depart: depart.defaultPrevented, retour: QA.q('#ide-textarea').value };
+    }, mcpA.port, mcpB.port);
+    return (vu.question && vu.garde === 'non enregistre' && vu.chezB === 0 && vu.depart && vu.retour === 'non enregistre') || vu;
+  });
+
+  await cas('#7 dragging a tile or selected text is not a project folder dropped from outside', async () => {
+    const vu = await dans(async () => {
+      await QA.multi();
+      const [x, y] = [...document.querySelectorAll('.multi-tile')], dt = new DataTransfer();
+      const ev = (el, type) => { const e = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt }); el.dispatchEvent(e); return e; };
+      const source = x.querySelector('[draggable="true"]') || x;
+      ev(source, 'dragstart'); ev(y, 'dragenter');
+      const voile = !QA.q('#drop-overlay').hidden;
+      ev(y, 'dragover'); ev(y, 'drop'); ev(source, 'dragend');
+      await QA.pause(150);
+      const tuile = { onglet: ongletActuel, dossier: QA.q('#perm-dos').value };
+      ouvrirOnglet('studio');
+      const champ = QA.q('#ide-textarea');
+      dt.setData('text/plain', 'un bout de texte');
+      ev(champ, 'dragstart');
+      const depot = ev(champ, 'drop').defaultPrevented;
+      ev(champ, 'dragend');
+      return { voile, tuile, depot, onglet: ongletActuel, dossier: QA.q('#perm-dos').value };
+    });
+    return (!vu.voile && vu.tuile.onglet === 'studio' && vu.tuile.dossier === '' && !vu.depot && vu.onglet === 'studio' && vu.dossier === '') || vu;
+  });
+
+  await cas('#8 the Multi "undo all" button counts changes, not files', async () => {
+    for (const [p, c] of [['trois.txt', '1'], ['trois.txt', '2'], ['un.txt', '1']]) await callMcpTool(mcpA.port, mcpA.token, 'write_file', { path: p, content: c + '\n' });
+    await page();
+    const vu = await dans(async a => {
+      await QA.multi();
+      await QA.att(() => multiStates.get(a)?.mcp?.changements?.length && !multiTileEls.get(a).bUndoAll.hidden);
+      await QA.pause(300);
+      const m = multiStates.get(a).mcp;
+      return { attendu: Number.isFinite(m.changementsActifs) ? m.changementsActifs : m.changements.filter(c => !c.annule).length, dit: Number(multiTileEls.get(a).bUndoAll.dataset.count) };
+    }, mcpA.port);
+    return (vu.attendu >= 3 && vu.dit === vu.attendu) || vu;
+  });
+
+  await cas('#9 #34 a screenshot is really shown, and its activity line opens it', async () => dans(async () => {
+    const png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='), c => c.charCodeAt(0));
+    const vrai = window.fetch;
+    window.fetch = (u, o) => String(u).includes('scene-capture')
+      ? Promise.resolve(o && o.headers && o.headers['X-Token'] ? new Response(png, { headers: { 'Content-Type': 'image/png' } }) : new Response('', { status: 401 }))
+      : vrai(u, o);
+    QA.figer();
+    await jouerExtEvent({ type: 'ext', server: 'qa', tool: 'shot', ok: true, capture: 'qa.png', sessionId: '' }, true);
+    ongletInspecteur = 'activite'; majDispositionStudio();
+    apercuCapture = null;
+    QA.q('#fil-liste .fil-item.cliquable').click();
+    const img = QA.q('#apercu-capture-img');
+    const vue = await QA.att(() => img.naturalWidth > 0);
+    return (vue && ongletInspecteur === 'apercu' && !QA.q('#apercu-capture-wrap').hidden) || { vue: !!vue, ongletInspecteur };
+  }));
+
+  await cas('#10 the Doctor widget opens the diagnosis and keeps polling', async () => {
+    await page('&embed=1&widget=doctor', 0);
+    return dans(async () => {
+      const ouvert = await QA.att(() => !QA.q('#modal-doctor').hidden, 4000);
+      return (!!ouvert && QA.q('#connexion').hidden) || { ouvert, connexion: !QA.q('#connexion').hidden };
+    });
+  });
+
+  await cas('#11 a hidden icon button is hidden', async () => dans(async () => {
+    if (estModeIdeActif()) { QA.q('#toggle-ide-mode').click(); await QA.pause(100); }
+    const vus = ['#ide-new-file', '#ide-rename-file', '#ide-delete-file', '#ide-revert-btn', '#apercu-ouvrir'].filter(s => QA.q(s).hidden && getComputedStyle(QA.q(s)).display !== 'none');
+    return vus.length === 0 || vus;
+  }));
+  await cas('#15b a file opened before the scene of the project arrives stays on screen', async () => {
+    poser();
+    await callMcpTool(mcpA.port, mcpA.token, 'write_file', { path: 'dernier.txt', content: 'x\n' });
+    await page();
+    return dans(async (a, b) => {
+      ouvrirOnglet('studio');
+      await QA.vers(b);
+      let lache;
+      const porte = new Promise(r => { lache = r; });
+      QA.on(/^scene(\?|$)/, async (_, c, v) => { const r = await v(c); await porte; return r; });
+      await QA.vers(a);
+      await QA.ide('commun.txt');
+      const avant = sceneVue;
+      lache();
+      await QA.att(() => fichiersTouches.has('dernier.txt'), 6000);
+      await QA.pause(300);
+      const vu = { avant, recu: fichiersTouches.has('dernier.txt'), affiche: fichierAffiche?.chemin };
+      return (!vu.avant && vu.recu && vu.affiche === 'commun.txt') || vu;
+    }, mcpA.port, mcpB.port);
+  });
+
+  await cas('#64 typing during a save is kept and stays marked unsaved', async () => {
+    poser();
+    const vu = await dans(async () => {
+      await QA.ide('commun.txt');
+      QA.taper('#ide-textarea', 'debut');
+      const r = QA.retenir(/^studio-write$/);
+      QA.q('#ide-save-btn').click();
+      await r.parti();
+      QA.taper('#ide-textarea', 'debut et suite');
+      await r.lacher();
+      await QA.pause(200);
+      return ideDrafts.get('commun.txt');
+    });
+    return (vu.text === 'debut et suite' && vu.dirty === true) || vu;
+  });
+
+  await cas('#17 a refused or lost access answer is said and the buttons come back', async () => dans(async () => {
+    QA.figer();
+    const demande = id => ({ id, status: 'pending', kind: 'path', target: 'D:/qa/' + id, reason: '' });
+    const essai = async (demandes, fn) => {
+      QA.on(/^access-decide$/, fn);
+      QA.toasts.length = 0;
+      afficherDemandesAcces(demandes);
+      const b = QA.q('#bandeau-acces button');
+      b.click();
+      const dit = await QA.att(() => QA.toasts.some(x => x.erreur && x.texte.includes('qa-refus')), 1500);
+      return !!dit && !b.disabled;
+    };
+    const vu = {
+      refus: await essai([demande('r1')], () => ({ ok: false, message: 'qa-refus' })),
+      perdu: await essai([demande('r2')], () => { throw new Error('qa-refus'); }),
+      lot: await essai([demande('r3'), demande('r4')], () => ({ ok: false, message: 'qa-refus' })),
+    };
+    return (vu.refus && vu.perdu && vu.lot) || vu;
+  }));
+
+  await cas('#18 #19 the engine tested, offered and set up is the one of the project', async () => dans(async a => {
+    const dossier = instancesConnues.find(i => i.port === a).dossier;
+    QA.on(/./, () => ({ ok: true, message: 'qa' }), corps => !!corps);
+    QA.on(/^config/, (_, c) => ({ champs: [{ k: 'bac:moteur', valeur: c.includes('project=') ? 'podman' : 'docker' }] }));
+    configuredSandboxEngine = 'docker';
+    envInfo = { podmanRunning: true, podmanInstalled: true, recommendedEngine: 'podman', engines: [] };
+    await lancerBacAvecSecurite(dossier, null);
+    const bloque = !QA.q('#modal-sans-bac').hidden;
+    chargerConfig = async () => {}; chargerEnv = async () => {};
+    QA.on(/^reglages$/, () => ({ ok: false, erreurs: ['qa-refus'] }));
+    QA.toasts.length = 0; QA.journal.length = 0;
+    reglagesProjet = dossier;
+    await installerWslDepuisUi(document.createElement('button'), dossier);
+    const envoi = QA.envois(/^reglages$/)[0]?.corps;
+    return (!bloque && envoi?._project === dossier && configuredSandboxEngine === 'docker' && QA.toasts.some(x => x.erreur && x.texte.includes('qa-refus'))) || { bloque, envoi, configuredSandboxEngine, toasts: QA.toasts };
+  }, mcpA.port));
+
+  await cas('#20 "inherit" and "copy" ask before wiping the settings of a project', async () => dans(async (a, b) => {
+    const [da, db] = [a, b].map(p => instancesConnues.find(i => i.port === p).dossier);
+    ouvrirOnglet('reglages');
+    reglagesProjet = da;
+    await chargerConfig();
+    QA.on(/^reglages$/, () => ({ ok: true, message: 'qa' }));
+    QA.q('[data-preset="inherit"]').click();
+    const herite = QA.confirme() && QA.envois(/^reglages$/).length === 0;
+    if (QA.confirme()) QA.q('#btn-confirm-cancel').click();
+    const s = QA.q('#select-clone-projet');
+    if (![...s.options].some(o => o.value === db)) s.append(new Option('qa', db));
+    s.value = db;
+    QA.journal.length = 0;
+    QA.q('#btn-clone-projet').disabled = false;
+    QA.q('#btn-clone-projet').click();
+    const copie = QA.confirme() && QA.envois(/^reglages$/).length === 0;
+    await QA.ok();
+    const envoi = QA.envois(/^reglages$/)[0]?.corps;
+    return (herite && copie && envoi?._project === da && envoi?._cloneFrom === db) || { herite, copie, envoi };
+  }, mcpA.port, mcpB.port));
+
+  await cas('#21 #22 #23 #68 #69 #70 #71 Integrate never saves guessed values and says its failures', async () => dans(async (a, b) => {
+    const cat = async rang => { const x = await QA.att(() => document.querySelectorAll('#integrer-blocs .integrer-cat-btn')[rang], 4000); x.click(); await QA.pause(80); };
+    const boutons = re => [...document.querySelectorAll('#integrer-blocs button')].filter(x => re.test(x.textContent.trim()) && !x.disabled);
+    const refaire = async () => { await rendrePanneauIntegrer(); await QA.pause(60); };
+    langue = 'en'; appliquerTextes();
+    const vu = {};
+    const actions = nom => QA.envois(/^action$/, c => c.nom === nom);
+    QA.on(/^action$/, () => ({ ok: true, message: 'qa' }));
+    // 21: failed read
+    let panne = true;
+    QA.on(/^snippets/, () => { throw new Error('qa-panne'); }, () => panne);
+    ouvrirOnglet('integrer'); await refaire(); await cat(3);
+    for (const x of boutons(/^(save|generate|rotate|revoke)/i)) x.click();
+    await QA.pause(80);
+    vu.lectureRatee = actions('sauver-embed-config').length + actions('generer-jeton-lecture').length === 0 && QA.q('#integrer-blocs').textContent.includes('qa-panne');
+    panne = false;
+    // 68: only the field that was changed goes out
+    QA.on(/^snippets/, async (_, c, v) => ({ ...await v(c), embedOrigins: 'https://ligne-de-commande.example' }));
+    await refaire(); await cat(3);
+    for (const d of document.querySelectorAll('#integrer-blocs details')) d.open = true;
+    const port = QA.q('#integrer-blocs .integrer-net-grid input[type="number"]');
+    port.value = '9555';
+    boutons(/^save/i)[0].click();
+    await QA.pause(80);
+    const corps = actions('sauver-embed-config').at(-1)?.corps;
+    vu.reseau = corps?.port === 9555 && !('embedOrigins' in corps);
+    // 70: a removed project leaves the generated code
+    let projets = [{ slug: 'qa-retire', name: 'qa-retire', dossier: 'D:/qa-retire', port: 0 }];
+    QA.on(/^snippets/, async (_, c, v) => { const r = await v(c); return projets ? { ...r, projects: projets } : r; });
+    await refaire(); await cat(2);
+    const choix = [...document.querySelectorAll('#integrer-blocs select')].find(s => [...s.options].some(o => o.value === 'qa-retire'));
+    choix.value = 'qa-retire'; choix.dispatchEvent(new Event('change', { bubbles: true }));
+    await QA.pause(80);
+    const avant = QA.q('#integrer-blocs').textContent.includes('qa-retire');
+    projets = [];
+    await refaire(); await cat(2);
+    vu.retire = avant && !QA.q('#integrer-blocs').textContent.includes('qa-retire');
+    projets = null;
+    // 22: no preference leaves before the real state is known; 23: a failure is said
+    let lache;
+    QA.on(/^aistudio\/status/, async (_, c, v) => { await new Promise(r => { lache = r; }); return v(c); }, () => !lache);
+    await refaire(); await cat(1);
+    for (const x of document.querySelectorAll('#integrer-blocs .ais-sw-chip input, #integrer-blocs .ais-mode-card')) x.click();
+    await QA.pause(700);
+    vu.avantEtat = actions('aistudio-prefs').length === 0;
+    lache?.();
+    await QA.pause(500);
+    QA.on(/^action$/, () => { throw new Error('qa-refus'); });
+    QA.toasts.length = 0;
+    const mode = await QA.att(() => [...document.querySelectorAll('#integrer-blocs .ais-mode-card')].find(x => !x.disabled), 3000);
+    mode?.click();
+    await QA.pause(700);
+    vu.echecDit = QA.toasts.some(x => x.erreur && x.texte.includes('qa-refus'));
+    // 71: the swarm gets the full path
+    for (const d of document.querySelectorAll('#integrer-blocs details')) d.open = true;
+    QA.q('.aistudio-swarm-ta').value = 'une tache';
+    [...QA.q('.aistudio-swarm-ta').parentElement.querySelectorAll('button')][0].click();
+    await QA.pause(80);
+    const essaim = actions('aistudio-swarm-spawn')[0]?.corps.project || '';
+    vu.essaim = /[\\/]/.test(essaim);
+    // 69: the chosen project is gone, the panel shows one that runs
+    const sel = QA.q('#integrer-blocs .integrer-proj-switch select');
+    sel.value = String(b); sel.dispatchEvent(new Event('change', { bubbles: true }));
+    await QA.pause(400);
+    const c = instancesConnues.find(i => i.port === b);
+    dernierMcp = { ...dernierMcp, instances: dernierMcp.instances.filter(i => i.port !== b) };
+    QA.on(/^snippets/, async (_, c, v) => { const r = await v(c); return { ...r, projects: r.projects.filter(p => Number(p.port) !== b) }; });
+    QA.journal.length = 0;
+    await refaire();
+    await QA.pause(300);
+    const demandes = QA.journal.filter(j => /^snippets/.test(j.c)).map(j => j.c);
+    vu.portMort = demandes.length > 0 && !demandes.at(-1).includes(String(b));
+    return Object.values(vu).every(Boolean) || { ...vu, corps, essaim, demandes, mort: !!c };
+  }, mcpA.port, mcpB.port));
+
+  await cas('#24 #49 #50 #57 a failed action never looks like a success', async () => dans(async () => {
+    QA.figer();
+    const vu = {}, erreurs = () => QA.toasts.filter(x => x.erreur).length, succes = () => QA.toasts.filter(x => !x.erreur).length;
+    const essai = async (nom, fn) => { QA.toasts.length = 0; await fn(); await QA.att(() => QA.toasts.length, 800); await QA.pause(60); vu[nom] = erreurs() > 0 && succes() === 0; };
+    notifsActives = true;
+    QA.on(/^notify$/, () => { throw new Error('qa'); });
+    QA.on(/^debug$/, () => { throw new Error('qa'); });
+    await essai('notification', () => QA.q('#btn-test-notif').click());
+    await essai('journal', async () => { QA.q('#debug-clear').click(); await QA.ok(); });
+    const c = QA.q('#debug-toggle'), avant = c.checked;
+    await essai('debug', () => c.click());
+    vu.debugRendu = c.checked === avant;
+    QA.on(/^scene-file/, () => ({ ok: true, texte: null }));
+    fichierAffiche = { chemin: 'gros.txt', existe: true, avant: null, apres: null };
+    QA.q('#ed-copier').disabled = false;
+    await essai('copie', () => QA.q('#ed-copier').click());
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: () => Promise.reject(new Error('qa')) } });
+    const plan = { title: 'qa', totalSteps: 1, doneSteps: 0, steps: [{ id: '1', title: 'pas', status: 'pending' }] };
+    majPlanStudio(plan);
+    rendrePopoverPlan(plan);
+    await essai('plan', () => QA.q('#plan-copy-md').click());
+    QA.on(/^sessions-saved/, () => ({ ok: false, error: 'qa-panne' }));
+    await chargerListeSessionsArchive();
+    vu.seances = document.body.textContent.includes('qa-panne');
+    return Object.values(vu).every(Boolean) || vu;
+  }));
+
+  await cas('#25 #26 #76 project settings: typing in the next field survives, a removed folder is really removed', async () => dans(async a => {
+    ouvrirOnglet('reglages');
+    reglagesProjet = instancesConnues.find(i => i.port === a).dossier;
+    await chargerConfig();
+    [...document.querySelectorAll('#reglages-niveau-switch button')].at(-1).click();
+    await QA.pause(80);
+    for (const d of document.querySelectorAll('#formulaire details')) d.open = true;
+    const champs = [...document.querySelectorAll('#formulaire .ligne input[type="number"], #formulaire .ligne input[type="text"]')].filter(x => x.id && !x.closest('.dossiers-map-wrap') && x.checkVisibility() && !x.disabled);
+    const [x, y] = champs, ids = [x.id, y.id];
+    QA.on(/^reglages$/, () => ({ ok: true, message: 'qa' }));
+    const r = QA.retenir(/^config/);
+    x.focus(); x.value = x.type === 'number' ? '77' : 'qa';
+    x.dispatchEvent(new Event('input', { bubbles: true })); x.dispatchEvent(new Event('change', { bubbles: true }));
+    QA.taper(y, y.type === 'number' ? '88' : 'qa-suite');
+    const tape = y.value;
+    await r.parti();
+    await r.lacher();
+    await QA.pause(300);
+    const apres = document.getElementById(ids[1]);
+    const vu = { valeur: apres.value === tape, focus: document.activeElement?.id === ids[1] };
+    const ligne = Object.assign(document.createElement('div'), { className: 'ligne' });
+    ligne.append(Object.assign(document.createElement('p'), { className: 'erreur-champ' }));
+    ligne.append(construireListeDossiersMap({ k: 'easy:qa', type: 'dossiers', valeur: JSON.stringify({ un: 'D:/un', deux: 'D:/deux' }) }, ligne));
+    document.body.append(ligne);
+    QA.on(/^reglages$/, () => ({ ok: true, message: 'qa' }));
+    QA.journal.length = 0;
+    ligne.querySelector('.btn-ajout-dossier').click();
+    const partielle = ligne.querySelectorAll('.input-alias')[2];
+    partielle.focus(); partielle.value = 'trois';
+    vu.bord = getComputedStyle(partielle.closest('.alias-wrap')).borderTopStyle === 'solid';
+    ligne.querySelector('.btn-suppr-dossier').click();
+    await QA.pause(150);
+    const envoi = QA.envois(/^reglages$/).at(-1)?.corps['easy:qa'];
+    vu.retrait = envoi === JSON.stringify({ deux: 'D:/deux' });
+    return Object.values(vu).every(Boolean) || { ...vu, ids, envoi };
+  }, mcpA.port));
+
+  await cas('#27 #45 a take whose upload fails is saved as a file, and a missed poll does not freeze the progress', async () => dans(async () => {
+    QA.figer();
+    const vrai = window.fetch, fichiers = [];
+    window.fetch = (u, o) => /api\/film/.test(String(u)) && o && o.method === 'POST' ? Promise.resolve(new Response('{"erreur":"disque plein"}', { status: 500 })) : vrai(u, o);
+    HTMLAnchorElement.prototype.click = function () { fichiers.push(this.download); };
+    await envoyerPriseServeur(new Blob(['qa'], { type: 'video/webm' }), 'webm', 1000);
+    let n = 0;
+    clearTimeout(recordingsPollTimer); recordingsPollTimer = null;
+    recordingsList = [{ id: 'qa', status: 'encoding', progress: 10 }];
+    const actif = estRecActif(recordingsList[0]);
+    QA.on(/^films?(\?|$)/, () => { n++; throw new Error('qa'); });
+    await chargerEnregistrements();
+    await QA.att(() => n >= 2, 2000);
+    return (fichiers.length === 1 && /\.webm$/.test(fichiers[0]) && QA.toasts.some(x => x.erreur && x.texte.includes(fichiers[0])) && actif && n >= 2) || { fichiers, toasts: QA.toasts, actif, n };
+  }));
+
+  await cas('#28 an evicted file leaves no dead tab in the editor', async () => dans(async () => {
+    QA.figer();
+    const ecrit = i => ({ type: 'ecrit', chemin: `f${i}.txt`, outil: 'qa', existe: true, avant: 'a\n', apres: 'b\n', seq: i });
+    hydraterScene([...Array(25).keys()].map(ecrit), { archive: true });
+    for (let i = 24; i > 18; i--) fermerOngletEditeur(`f${i}.txt`);
+    hydraterScene([25, 26, 27, 28, 29, 30, 31].map(ecrit), { archive: true });
+    const vu = {};
+    try { majOngletsEditeur(); vu.onglets = ordreOngletsEd.every(ch => fichiersTouches.has(ch)); } catch (e) { vu.onglets = false; }
+    return vu.onglets || vu;
+  }));
+
+  await cas('#32 #52 a closed tab can come back, patterns are shown as text', async () => dans(async () => {
+    QA.figer();
+    const vu = {};
+    hydraterScene([{ type: 'ecrit', chemin: 'f31.txt', outil: 'qa', existe: true, avant: 'a\n', apres: 'b\n' }]);
+    ouvrirFichierParChemin('f31.txt');
+    fermerOngletEditeur('f31.txt');
+    ouvrirFichierParChemin('f31.txt');
+    vu.rouvert = [...document.querySelectorAll('.ed-tab')].some(x => x.title.includes('f31.txt'));
+    hydraterScene([{ type: 'lu', chemin: 'a.rs', outil: 'search_files', motif: 'Vec<String>', contenu: 'x' }]);
+    vu.motif = QA.q('#fil-liste').textContent.includes('Vec<String>');
+    return Object.values(vu).every(Boolean) || vu;
+  }));
+
+  await cas('#29 #54 long files: right line numbers after a second read, "load more" can be tried again', async () => dans(async () => {
+    QA.figer();
+    const lignes = (de, n) => Array.from({ length: n }, (_, i) => `L${de + i}`);
+    ouvrirFichierParChemin('gros.txt');
+    Object.assign(fichiersTouches.get('gros.txt'), { lignesHtml: lignes(2960, 300), winDebut: 2960, winFin: 3259, hasPrev: true, hasMore: true, totalLignes: 5000, debut: 3000, fin: 3010 });
+    creerOuMajEntreeLu({ type: 'lu', chemin: 'gros.txt', outil: 'read_file', lignesHtml: lignes(1, 1200), debut: 3100, fin: 3110, totalLignes: 5000 });
+    const e = fichiersTouches.get('gros.txt');
+    const vu = { debut: e.winDebut === 1 && e.lignesHtml[0] === 'L1' };
+    QA.on(/^scene-file/, () => { throw new Error('qa'); });
+    Object.assign(e, { winDebut: 1, winFin: 1200, hasMore: true });
+    fichierAffiche = e;
+    QA.q('#ed-code').replaceChildren(creerBarreChunk(e, 'next'));
+    QA.toasts.length = 0;
+    const libelle = QA.q('#ed-code .ed-chunk-bar').textContent;
+    QA.q('#ed-code .ed-chunk-bar').click();
+    await QA.pause(200);
+    vu.barre = QA.q('#ed-code .ed-chunk-bar')?.disabled === false && QA.q('#ed-code .ed-chunk-bar').textContent === libelle;
+    vu.dit = QA.toasts.some(x => x.erreur);
+    return Object.values(vu).every(Boolean) || { ...vu, winDebut: e.winDebut };
+  }));
+
+  await cas('#30 #31 leaving an archive gives the live view back whole', async () => dans(async () => {
+    QA.figer();
+    hydraterScene([{ type: 'lu', chemin: 'commun.txt', outil: 'qa', contenu: 'x' }]);
+    const ev = n => ({ type: 'lu', chemin: `recu-${n}.txt`, outil: 'qa', contenu: 'x' });
+    enJeu = true;
+    attente.push(ev(1), ev(2), ev(3));
+    QA.on(/^sessions-saved/, () => ({ ok: true, archive: { id: 'qa', title: 'qa', events: [1, 2, 3].map(i => ({ type: 'ecrit', chemin: `archive-${i}.txt`, outil: 'qa', existe: true, avant: 'a\n', apres: 'b\n' })) } }));
+    await chargerSessionArchive('qa');
+    const fileVide = attente.length === 0;
+    archiveMode.liveBackup.bufferedEvents.push(...Array.from({ length: 60 }, (_, i) => ev(i + 4)));
+    quitterModeArchive();
+    enJeu = false;
+    await QA.pause(100);
+    const fil = QA.q('#fil-liste').textContent;
+    const vu = { fileVide, tampon: ['recu-1.txt', 'recu-3.txt', 'recu-4.txt', 'recu-63.txt'].every(x => fil.includes(x)) };
+    const ligne = [...document.querySelectorAll('#fil-liste .fil-item.cliquable')].find(x => x.textContent.includes('commun.txt'));
+    fichierAffiche = null;
+    ligne?.click();
+    vu.clic = !!(await QA.att(() => fichierAffiche?.chemin === 'commun.txt', 1000));
+    return Object.values(vu).every(Boolean) || vu;
+  }));
+
+  await cas('#53 back from an archive: every waiting event is there, the count of changed files is the live one', async () => dans(async () => {
+    QA.figer();
+    const ecrit = nom => ({ type: 'ecrit', chemin: nom, outil: 'qa', existe: true, avant: 'a\n', apres: 'b\n' });
+    QA.on(/^sessions-saved/, () => ({ ok: true, archive: { id: 'qa', title: 'qa', events: [1, 2, 3].map(i => ecrit(`archive-${i}.txt`)) } }));
+    resetVueStudio();
+    hydraterScene([ecrit('direct.txt')]);
+    const modifies = () => Number(QA.q('#stat-modifies').textContent);
+    const direct0 = modifies();
+    await chargerSessionArchive('qa');
+    const vu = { direct0, archive: modifies() };
+    quitterModeArchive();
+    vu.direct = modifies();
+    await chargerSessionArchive('qa');
+    archiveMode.liveBackup.bufferedEvents.push(...Array.from({ length: 60 }, (_, i) => ecrit(`recu-${i}.txt`)));
+    quitterModeArchive();
+    vu.recus = historiqueScene.filter(e => /^recu-/.test(e.chemin || e.ev?.chemin || '')).length;
+    return (vu.archive === 3 && direct0 !== 3 && vu.direct === direct0 && vu.recus === 60) || vu;
+  }));
+
+  await cas('#33 #72 #81 changing the language translates everything, without mixed or raw texts', async () => {
+    const vu = await dans(async () => {
+      const r = {};
+      langue = 'en'; appliquerTextes();
+      r.tailleEn = formaterTailleOctets(12288).endsWith('KB');
+      langue = 'fr'; appliquerTextes();
+      r.tailleFr = formaterTailleOctets(12288).endsWith('Ko');
+      ouvrirOnglet('integrer');
+      const etapes = () => QA.q('#integrer-blocs').textContent;
+      await QA.att(() => etapes().length > 50, 4000);
+      await QA.pause(200);
+      const fr = etapes();
+      langue = 'en'; appliquerTextes();
+      r.integrer = !!(await QA.att(() => etapes().length > 50 && etapes() !== fr, 1500));
+      langue = 'fr';
+      const brut = QA.q('#film-telecharger-brut');
+      brut.hidden = false;
+      appliquerTextes();
+      r.gabarits = [...document.querySelectorAll('[data-t]')].filter(e => /\{\w+\}/.test(e.textContent)).map(e => e.id || e.dataset.t);
+      r.gabarits = r.gabarits.length === 0 || r.gabarits;
+      const s = [{ id: 's1', client: 'qa', calls: 3, active: 1 }, { id: 's2', client: 'qa', calls: 2, active: 0 }];
+      majConfortBadges({ enMarche: true, sessions: s });
+      r.anglais = !/0 prompt|1 prompt|call\(s\)/.test(document.body.textContent);
+      return r;
+    });
+    await page('&embed=1&widget=projects', 0);
+    vu.widget = await dans(async () => {
+      const lang = langue === 'fr' ? 'en' : 'fr';
+      window.postMessage({ type: 'rebound:set-lang', lang }, '*');
+      return !!(await QA.att(() => QA.q('[data-t="ui.tab.projects"]').textContent === TEXTES[lang]['ui.tab.projects'], 1500));
+    });
+    return Object.values(vu).every(x => x === true) || vu;
+  });
+  await cas('#35 #37 #51 menus stay under their button, Escape closes them, the focus comes back', async () => dans(async () => {
+    QA.figer();
+    const mcp = dernierMcp, sess = n => ['s1', 's2'].map(id => ({ id, client: 'qa', label: id, calls: n, active: 0, idleSec: 5, lastTool: 'grep' }));
+    afficherMcp({ ...mcp, sessions: sess(1) });
+    const zone = QA.q('#sessions-pilules');
+    await QA.att(() => !zone.hidden && zone.querySelector('.sessions-menu-pop'));
+    zone.querySelector('button').click();
+    await QA.pause(80);
+    const ecart = () => { const p = zone.querySelector('.sessions-menu-pop'), b = zone.querySelector('button').getBoundingClientRect(), r = p.getBoundingClientRect(); return p.hidden ? 'ferme' : Math.abs(r.top - (b.bottom + 6)); };
+    const vu = { ouvert: ecart() };
+    afficherMcp({ ...mcp, sessions: sess(2) });
+    await QA.pause(300);
+    vu.redessine = ecart();
+    fermerTousMenus();
+    majPlanStudio({ hasPlan: true, title: 'qa', totalSteps: 1, doneSteps: 0, steps: [{ id: '1', title: 'pas', status: 'in_progress' }] });
+    const pop = QA.q('#live-plan-pop'), pilule = QA.q('#live-plan-pill');
+    pilule.click();
+    await QA.pause(300);
+    const r = pop.getBoundingClientRect();
+    vu.plan = pop.hidden ? 'ferme' : Math.abs(r.top - (pilule.getBoundingClientRect().bottom + 6));
+    fermerTousMenus();
+    const b = QA.q('#btn-palette');
+    b.focus();
+    confirmerAction('qa', () => {}, { always: true });
+    QA.q('#btn-confirm-cancel').click();
+    vu.focus = document.activeElement === b;
+    await QA.multi();
+    const plus = QA.q('.multi-tile .ui-more-btn');
+    plus.click();
+    const ouvert = plus.closest('.ui-more-wrap').classList.contains('ouvert');
+    QA.touche(plus, 'Escape');
+    vu.echap = ouvert && !plus.closest('.ui-more-wrap').classList.contains('ouvert');
+    return (vu.ouvert < 3 && vu.redessine < 3 && vu.plan < 3 && vu.focus && vu.echap) || vu;
+  }));
+
+  await cas('#46 #47 #48 #79 after a project change nothing of the old one stays, late previews are dropped', async () => dans(async () => {
+    QA.figer();
+    const vu = {};
+    const cadre = QA.q('#apercu-frame');
+    cadre.dataset.liveUrl = 'http://127.0.0.1:1/'; QA.q('#ed-copier').disabled = false;
+    QA.q('#stat-cmds').textContent = '4'; QA.q('#stat-modifies').textContent = '3';
+    resetVueStudio();
+    vu.cadre = !cadre.dataset.liveUrl;
+    vu.boutons = ['#ed-copier', '#ed-copier-chemin', '#ed-ouvrir-os', '#ed-prev-hunk', '#ed-next-hunk'].every(s => QA.q(s).disabled);
+    vu.compteurs = QA.q('#stat-cmds').textContent === '0' && QA.q('#stat-modifies').textContent === '0';
+    let lache;
+    QA.on(/^scene-file/, () => new Promise(r => { lache = () => r({ ok: true, texte: 'contenu tardif de a' }); }), (_, c) => c.includes('a.md'));
+    ongletInspecteur = 'apercu'; majDispositionStudio(); apercuMode = 'file';
+    const doc = (chemin, apres) => ({ chemin, existe: true, avant: null, apres, etat: 'r', outil: 'qa' });
+    fichierAffiche = doc('a.md', null);
+    rendreApercuAdaptatif(false);
+    await QA.att(() => lache);
+    fichierAffiche = doc('b.md', 'contenu de b');
+    await rendreApercuAdaptatif(false);
+    lache();
+    await QA.pause(150);
+    const texte = QA.q('#apercu-rich').textContent;
+    vu.apercu = texte.includes('contenu de b') && !texte.includes('tardif');
+    return Object.values(vu).every(Boolean) || { ...vu, texte };
+  }));
+
+  await cas('#55 #58 #62 Multi tiles: folders stay as left, a clicked tab shows, live outline', async () => dans(async a => {
+    await QA.multi();
+    QA.figer();
+    if (multiSseSource) { multiSseSource.close(); multiSseSource = null; }
+    const st = multiStates.get(a), refs = multiTileEls.get(a), vu = {};
+    await QA.pause(300);
+    const entree = (chemin, plus) => ({ chemin, existe: true, avant: null, apres: null, ops: null, etat: 'r', outil: 'qa', raison: '', erreur: '', ...plus });
+    st.tree = ['src/a/x.js', 'src/a/y.js', 'src/z.js']; st.treeLoaded = true;
+    const dossier = nom => [...refs.root.querySelectorAll('details')].find(d => d.querySelector('summary').textContent.includes(nom));
+    rendreArbreTuileMulti(refs, st);
+    const avant = [dossier('a').open, dossier('src').open];
+    dossier('a').querySelector('summary').click(); dossier('src').querySelector('summary').click();
+    await QA.pause(50);
+    rendreArbreTuileMulti(refs, st);
+    vu.dossiers = dossier('a').open === !avant[0] && dossier('src').open === !avant[1];
+    for (const f of ['un.js', 'deux.js']) { st.files.set(f, entree(f, { apres: `contenu ${f}`, lignesHtml: [`contenu ${f}`] })); if (!st.tabOrder.includes(f)) st.tabOrder.push(f); }
+    st.selectedFile = 'un.js';
+    majTuileMulti(st, true);
+    multiLiveFollow = false; st.dirtyCode = false;
+    [...refs.root.querySelectorAll('.multi-tab')].find(x => x.textContent.includes('deux.js')).click();
+    await QA.pause(100);
+    vu.onglet = refs.root.textContent.includes('contenu deux.js');
+    st.mcp = { ...(st.mcp || dernierMcp), enCours: [{ outil: 'execute_command', cible: 'qa', depuisMs: 10 }] };
+    majTuileMulti(st, true);
+    vu.direct = refs.root.dataset.liveMode === 'cmd' && /inset/.test(getComputedStyle(refs.root).boxShadow);
+    return Object.values(vu).every(Boolean) || { ...vu, avant, mode: refs.root.dataset.liveMode };
+  }, mcpA.port));
+
+  await cas('#56 #67 terminal: a cancelled replay keeps the whole output, a second command waits for the first', async () => {
+    const rejeu = await dans(async () => {
+      QA.figer();
+      tlReplayActif = true;
+      const sortie = Array.from({ length: 12 }, (_, i) => `ligne ${i + 1}`).join('\n');
+      const p = rejouerCmdAnimee({ commande: 'qa-rejeu', ok: true, sortie }, tlReplayGen);
+      const lignes = () => [...document.querySelectorAll('#terminal .term-bloc')].find(x => x.textContent.includes('qa-rejeu'))?.querySelectorAll('.term-sortie > div').length || 0;
+      await QA.att(() => lignes() >= 2, 5000);
+      const vues = lignes();
+      tlReplayActif = false;
+      await p;
+      return { vues, apres: lignes() };
+    });
+    await page();
+    const envois = await dans(async () => {
+      await QA.ide('commun.txt');
+      const r = QA.retenir(/^studio-exec$/);
+      QA.on(/^studio-exec$/, async () => { await QA.pause(300); return { ok: true, done: true, exitCode: 0, output: 'fini' }; });
+      for (const c of ['echo un', 'echo deux']) { QA.q('#ide-term-input').value = c; QA.q('#ide-term-run').click(); }
+      await QA.pause(150);
+      const n = QA.envois(/^studio-exec$/).length, reste = QA.q('#ide-term-input').value;
+      await r.lacher();
+      return { n, reste };
+    });
+    return (rejeu.vues < 12 && rejeu.apres === 12 && envois.n === 1 && envois.reste === 'echo deux') || { rejeu, envois };
+  });
+
+  await cas('#59 #60 session cards at the keyboard: Enter on the pencil does not filter, a redraw keeps the focus', async () => dans(async () => {
+    QA.figer();
+    const liste = s => ['s1', 's2'].map(id => ({ id, client: 'qa', label: id, calls: 2, active: 0, idleSec: s, lastTool: 'grep' }));
+    majBandeauSessionsStudio(liste(10));
+    const carte = () => QA.q('#studio-sessions-strip [data-sid="s2"]');
+    const crayon = carte().querySelector('.sess-card-rename');
+    const e = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    crayon.dispatchEvent(e);
+    const vu = { crayon: !e.defaultPrevented && sessionFiltre === '' };
+    majBandeauSessionsStudio(liste(10));
+    carte().focus();
+    const avant = document.activeElement === carte();
+    majBandeauSessionsStudio(liste(30));
+    majBandeauSessionsStudio(liste(30).map(s => ({ ...s, calls: 3 })));
+    vu.focus = avant && document.activeElement === carte();
+    return Object.values(vu).every(Boolean) || vu;
+  }));
+
+  await cas('#61 #63 #65 #66 small ones: a new pin stays, a folded card stays folded, accents, stale tooltip', async () => {
+    ecrire(projA, 'r\u00e9sum\u00e9.md', 'accents\n');
+    await page();
+    return dans(async () => {
+      const vu = {};
+      QA.on(/^favoris$/, () => ({ ok: true }));
+      favorisDossiers = Array.from({ length: 8 }, (_, i) => `D:/fav${i}`);
+      basculerFavori('D:/neuf');
+      await QA.pause(50);
+      vu.favori = QA.envois(/^favoris$/)[0]?.corps.favoris?.[0] === 'D:/neuf';
+      ouvrirOnglet('reglages');
+      const maj = { updateAvailable: true, latestVersion: '99.9.9', currentVersion: '1.0.0', releases: [], notes: '' };
+      dernierUpdate = maj;
+      majAffichageUpdate(maj);
+      const carte = QA.q('#carte-mises-a-jour');
+      await QA.pause(80);
+      const ouverte = carte.open;
+      carte.querySelector('summary').click();
+      await QA.pause(200);
+      majAffichageUpdate(maj);
+      vu.carte = ouverte && !carte.open;
+      QA.q('#btn-palette').click();
+      if (!trouver('r\u00e9sum\u00e9.md')) ajouterFichier('r\u00e9sum\u00e9.md', false);
+      QA.taper('#palette-input', '@resume');
+      vu.accents = !!(await QA.att(() => QA.q('#palette-list').textContent.includes('r\u00e9sum\u00e9.md'), 1000));
+      QA.q('#palette-fermer').click();
+      const el = QA.q('#mcp-resume');
+      const survol = () => { for (const t of ['pointerover', 'mouseover', 'pointerenter', 'mouseenter']) el.dispatchEvent(new PointerEvent(t, { bubbles: true, pointerType: 'mouse' })); };
+      QA.figer();
+      el.title = 'vieille erreur'; survol();
+      const pose = el.dataset.tooltip === 'vieille erreur';
+      el.title = ''; survol();
+      vu.infobulle = pose && !el.dataset.tooltip;
+      return Object.values(vu).every(Boolean) || { ...vu, pose };
+    });
+  });
+
+  await cas('#82 a preference the server could not keep is said', async () => dans(async () => {
+    const vu = {}, avant = langue;
+    QA.on(/^(prefs|favoris|theme|langue)$/, () => ({ ok: false, message: 'qa-disque-plein' }));
+    const dit = async geste => { QA.toasts.length = 0; geste(); return !!(await QA.att(() => QA.toasts.some(x => x.erreur && x.texte.includes('qa-disque-plein')), 1500)); };
+    vu.prefs = await dit(() => sauverPrefs({ density: 'compact' }));
+    vu.favori = await dit(() => basculerFavori('D:/qa-pref'));
+    ouvrirOnglet('reglages');
+    vu.theme = await dit(() => QA.q('#theme').dispatchEvent(new Event('change')));
+    vu.langue = await dit(() => document.querySelector(`[data-lang-choice]:not([data-lang-choice="${avant}"])`).click());
+    langue = avant; localStorage.setItem('langue', avant); appliquerTextes();
+    return Object.values(vu).every(Boolean) || vu;
+  }));
+
+  await cas('#36 #38 #39 #73 #77 small windows and full screen: nothing cut, nothing hidden behind', async () => {
+    const taille = (width, height) => cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+    const vu = {};
+    try {
+      await taille(400, 600);
+      await page('&embed=1&widget=editor', 0);
+      vu.widget = await dans(async () => { await QA.att(() => document.body.className.includes('geo-')); return getComputedStyle(QA.q('.studio-topbar')).display === 'none'; });
+      await taille(300, 700);
+      await page();
+      vu.etroit = await dans(async () => {
+        QA.q('#modal-changelog').hidden = false;
+        const croix = QA.q('#changelog-fermer').getBoundingClientRect().right <= innerWidth;
+        QA.q('#modal-changelog').hidden = true;
+        const boite = document.createElement('div');
+        boite.style.cssText = 'width:205px;position:absolute;left:0;top:0';
+        boite.innerHTML = '<div class="ais-browsers-body"><div class="ais-browser-row"><span>Google Chrome</span><div class="ais-browser-acts"><label class="ais-auto-pill"><input type="checkbox">Auto</label><button class="mini-btn">Disconnect</button></div></div></div>';
+        document.body.append(boite);
+        const bord = boite.querySelector('button').getBoundingClientRect().right;
+        boite.remove();
+        return (croix && bord <= 205) || { croix, bord };
+      });
+      await taille(1280, 860);
+      await page();
+      vu.plein = await dans(async () => {
+        QA.touche(document.body, 'F11');
+        await QA.att(() => document.body.classList.contains('plein'), 1000);
+        await QA.pause(350);
+        const r = QA.q('#zone-studio').getBoundingClientRect();
+        const ok = document.body.classList.contains('plein') && r.top <= 1 && r.height >= innerHeight - 2;
+        document.body.classList.remove('plein');
+        QA.q('#modal-doctor').hidden = false;
+        toast('qa');
+        await QA.pause(350);
+        const b = QA.q('#toast').getBoundingClientRect();
+        const dessus = QA.q('#toast').contains(document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2));
+        QA.q('#modal-doctor').hidden = true;
+        return (ok && dessus) || { ok, dessus, haut: r.top };
+      });
+    } finally { await cdp.send('Emulation.clearDeviceMetricsOverride'); }
+    return Object.values(vu).every(x => x === true) || vu;
+  });
+
+  await cas('#12 #13 #74 #75 #78 state texts and badges are readable in every theme', async () => dans(async () => {
+    QA.figer();
+    const c = (cls, tag = 'span') => `<${tag} class="${cls}">texte</${tag}>`;
+    const cas3 = {
+      ...Object.fromEntries(['reglages-scope-badge', 'badge-surcharge', 'groupe-ov-pill', 'tab-badge-proj', 'live-statut inactif-alerte', 'puce-etoile epingle', 'sess-card-idle warn', 'multi-tile-status idle-warn',
+        'map-crossing-pill', 'tree-zone-host', 'tree-zone-shared', 'sess-zone-tag', 'fr-err', 'fr-step fait', 'fr-keyword-wrap', 'ed-mode-badge badge-lu', 'apercu-statut loading', 'ais-launch-badge', 'term-chrono',
+        'term-running-pill', 'term-badge run', 'agent-bulle-verdict diff', 'agent-bulle-verdict ko', 'ed-tab-dirty', 'badge-fav-pin', 'cl-pill current', 'proj-rules-badge'].map(x => [x, c(x)])),
+      'fr-warn-box strong': `<div class="fr-warn-box">${c('', 'strong')}</div>`,
+      'touche-r': `<div class="arbre"><div class="f touche-r">${c('f-badge')}</div></div>`,
+      'ouvre-live': '<div class="arbre"><details class="ouvre-live"><summary>texte</summary></details></div>',
+      ...Object.fromEntries(['sess-tag:--sess-c', 'agent-bulle-sess:--agent-c', 'f-agent:--agent-c', 'ed-tab-sess:--sess-c'].flatMap(x => { const [cls, v] = x.split(':'); return SESSION_COULEURS.map(k => [`${cls} ${k}`, `<span class="${cls}" style="${v}:${k}">texte</span>`]); })),
+    };
+    const cas45 = { 'radar strong': '<div class="apercu-radar"><strong>texte</strong></div>', 'radar doux': '<div class="apercu-radar"><span class="doux">texte</span></div>', 'radar puce': `<div class="apercu-radar">${c('apercu-radar-chip', 'button')}</div>` };
+    const boite = Object.assign(document.createElement('div'), { className: 'carte' });
+    boite.style.cssText = 'position:absolute;top:0;left:0;width:600px;animation:none';
+    document.body.append(boite);
+    const style = document.createElement('style');
+    style.textContent = '*,*::before,*::after{animation:none!important;transition:none!important}';
+    document.head.append(style);
+    const depart = document.documentElement.dataset.theme, faibles = [];
+    const themes = ['neon-planetaire', 'reactif-tech', 'unity-editor', 'serendale', 'dashdark-x', 'bankdash'];
+    for (const theme of themes) {
+      appliquerTheme(theme);
+      for (const [lot, seuil] of [[cas3, 3], [cas45, 4.5]]) for (const [nom, html] of Object.entries(lot)) {
+        boite.innerHTML = html;
+        const el = boite.querySelector('strong, summary, .f-badge, .doux, button') || boite.firstElementChild;
+        const v = QA.contraste(el);
+        if (v < seuil) faibles.push(`${theme} ${nom} ${v.toFixed(2)}`);
+      }
+      boite.innerHTML = '<div class="aistudio-ctx-track"><span class="aistudio-ctx-fill warn"></span></div><div class="multi-tile-code"><div class="l find-match">x</div></div>';
+      for (const s of ['.aistudio-ctx-fill', '.find-match']) if (getComputedStyle(boite.querySelector(s)).backgroundColor === 'rgba(0, 0, 0, 0)') faibles.push(`${theme} ${s} sans fond`);
+    }
+    boite.remove(); style.remove();
+    appliquerTheme(depart);
+    return faibles.length === 0 || faibles;
+  }));
+
+  // Last on purpose: on a broken build this one freezes the page.
+  await cas('#40 a Multi tile does not retry a failed read in a loop', async () => dans(async a => {
+    await QA.multi();
+    QA.figer();
+    if (multiSseSource) { multiSseSource.close(); multiSseSource = null; }
+    const st = multiStates.get(a), refs = multiTileEls.get(a);
+    await QA.pause(300);
+    let n = 0;
+    QA.on(/^scene-file/, async () => { if (++n > 20) await new Promise(() => {}); throw new Error('qa'); });
+    st.files.set('gros.txt', { chemin: 'gros.txt', existe: true, avant: null, apres: null, ops: null, etat: 'r', outil: 'qa', raison: '', erreur: '', lignesHtml: Array(100).fill('x'), winDebut: 1, winFin: 100, debut: 900, fin: 905, totalLignes: 2000 });
+    st.selectedFile = 'gros.txt';
+    rendreCodeTuileMulti(refs, st);
+    await QA.pause(500);
+    return n === 1 || { n };
+  }, mcpA.port));
+//SUITE
+//SUITE
+}
+
 (async () => {
   const results = [];
   const ok = (name, cond, info = '') => {
@@ -282,6 +1250,9 @@ function killProc(p) {
   const isolatedBin = path.join(binDir, path.basename(SRC_BIN));
   fs.copyFileSync(SRC_BIN, isolatedBin);
   if (process.platform !== 'win32') fs.chmodSync(isolatedBin, 0o755);
+  // Dev loop only: REBOUND_QA_INTERFACE=<dir> serves another interface/ folder without a rebuild
+  // (an older one must turn the new checks red, the edited one must turn them green).
+  if (process.env.REBOUND_QA_INTERFACE) fs.cpSync(process.env.REBOUND_QA_INTERFACE, path.join(binDir, 'interface'), { recursive: true });
 
   fs.writeFileSync(path.join(projA, 'index.html'), '<!doctype html><h1>Alpha</h1>\n');
   fs.writeFileSync(path.join(projA, 'main.js'), 'const speed = 16;\nconsole.log(speed);\n');
@@ -332,6 +1303,18 @@ function killProc(p) {
         failedHttp.push(`${r.status} ${r.url.replace(/[?&]t=[0-9a-f]+/gi, '')}`);
       }
     });
+
+    let nbServeurs = 0;
+    const nouveauServeur = async () => {
+      const dossier = path.join(tmpRoot, `proj-extra-${++nbServeurs}`);
+      fs.mkdirSync(dossier, { recursive: true });
+      const s = await startMcpServer(isolatedBin, tmpRoot, dossier, homeDir, `qa-token-extra-${nbServeurs}`);
+      procs.push(s.child);
+      return { ...s, dossier };
+    };
+    const verifierDefauts = () => controlesDefauts({ cdp, ok, ui, mcpA, mcpB, projA, projB, nouveauServeur });
+    // Dev loop only: REBOUND_QA_ONLY=<regex> runs the matching checks of section 8 alone.
+    if (process.env.REBOUND_QA_ONLY) { await verifierDefauts(); return; }
 
     // 1. Direct boot on standalone embedded binary (default tab)
     await cdp.send('Page.navigate', { url: ui.url });
@@ -1597,10 +2580,15 @@ function killProc(p) {
       const updTechDefaultUnchecked = document.querySelector('#upd-notes-tech')?.checked === false;
       const modalTechDefaultUnchecked = document.querySelector('#changelog-tech')?.checked === false;
 
-      const tOpen0 = performance.now();
-      if (typeof window.ouvrirModalChangelog === 'function') window.ouvrirModalChangelog();
-      await new Promise(r => requestAnimationFrame(() => r()));
-      const openMs = Math.round((performance.now() - tOpen0) * 100) / 100;
+      // Best of three: one slow frame of a busy machine is not a slow window.
+      let openMs = Infinity;
+      for (let essai = 0; essai < 3 && openMs >= 100; essai++) {
+        if (essai) window.fermerModalChangelog();
+        const tOpen0 = performance.now();
+        if (typeof window.ouvrirModalChangelog === 'function') window.ouvrirModalChangelog();
+        await new Promise(r => requestAnimationFrame(() => r()));
+        openMs = Math.min(openMs, Math.round((performance.now() - tOpen0) * 100) / 100);
+      }
 
       const modal = document.querySelector('#modal-changelog');
       const body = document.querySelector('#changelog-body');
@@ -1680,8 +2668,8 @@ function killProc(p) {
         changelogRes.hasLoadMore &&
         changelogRes.cardsAfterMore > changelogRes.initialCards &&
         !changelogRes.hasDecisionIdInVisible &&
-        changelogRes.openMs < (process.env.CI ? 300 : 100) && // slow shared runners
-        changelogRes.filterMs < (process.env.CI ? 300 : 100) &&
+        changelogRes.openMs < 100 &&
+        changelogRes.filterMs < 100 &&
         changelogRes.filteredCards === 1 &&
         changelogRes.techVisibleAfterToggle &&
         changelogRes.closed,
@@ -2921,6 +3909,8 @@ function killProc(p) {
       await cdp.evalJson(`(() => { deplierAlertes(false); evaluerAlertesBlocage(dernierMcp); return true; })()`);
     }
 
+    await verifierDefauts();
+
     // 7. Zero uncaught exceptions, console errors, or failed HTTP requests
     ok(
       '7. Zero uncaught JS exceptions, console errors, or failed local HTTP requests across entire session',
@@ -2937,8 +3927,7 @@ function killProc(p) {
     for (const p of procs) killProc(p);
     await sleep(250);
     try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
+    console.log(results.join('\n'));
+    process.exit(results.some(r => r.startsWith('FAIL')) ? 1 : 0);
   }
-
-  console.log(results.join('\n'));
-  process.exit(results.some(r => r.startsWith('FAIL')) ? 1 : 0);
 })();

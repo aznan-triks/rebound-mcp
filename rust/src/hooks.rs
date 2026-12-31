@@ -14,8 +14,8 @@ use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command as TokioCommand;
 
-use crate::config::{display_path, easy_mcp_home, expand_env_vars, user_home, RulesConfig};
-use crate::security::{is_path_blocked_by_rules, is_secret_rel_path};
+use crate::config::{display_path, easy_mcp_home, expand_env_vars, user_home, write_atomic, RulesConfig};
+use crate::security::{is_path_blocked_by_rules, is_secret_rel_path, normalize_lexical, realpath_or_ancestor, sha256_hex};
 
 static LAST_TRANSCRIPT_PRUNE_SECS: AtomicU64 = AtomicU64::new(0);
 static SESSION_CLIENTS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
@@ -279,6 +279,181 @@ fn map_event_key(key: &str) -> Option<HookEvent> {
     }
 }
 
+/// Project files whose hooks this computer runs on its own.
+const PROJECT_HOOK_FILES: [&str; 6] = [
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".gemini/settings.json",
+    ".gemini/antigravity/hooks.json",
+    ".cursor/hooks.json",
+    ".agents/hooks.json",
+];
+
+/// Files of the project a hook command names (`scripts/guard.py`, `$CLAUDE_PROJECT_DIR/guard.sh`), whether they exist or not.
+fn script_paths(command: &str, project_root: &Path) -> Vec<PathBuf> {
+    let root = display_path(project_root);
+    let mut cmd = command.to_string();
+    for var in ["${CLAUDE_PROJECT_DIR}", "$CLAUDE_PROJECT_DIR", "%CLAUDE_PROJECT_DIR%"] {
+        cmd = cmd.replace(var, &root);
+    }
+    // Quoted parts first: they may hold spaces.
+    let quoted = cmd.split(['"', '\'']);
+    let words = cmd.split(|c: char| c.is_whitespace() || "\"'`;|&<>()=,".contains(c));
+    let mut out = Vec::new();
+    for w in quoted.chain(words).map(str::trim).filter(|w| !w.is_empty() && !w.starts_with('-') && w.len() < 1024) {
+        let path = realpath_or_ancestor(&normalize_lexical(&project_root.join(w)));
+        if path.starts_with(project_root) && path != project_root && !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// With the shell off (or sandboxed), an agent must not choose what this computer runs: hook files, the folders
+/// that hold them and the project scripts they call are the user's to change.
+pub fn assert_not_project_hook(project_root: &Path, abs: &Path, shown: &str, rules: &RulesConfig) -> Result<()> {
+    let refuse = || {
+        bail!(
+            "Blocked: only the user can change {shown} while the shell is off or sandboxed, because this computer runs the commands it holds (project hooks)"
+        )
+    };
+    let real = realpath_or_ancestor(abs);
+    let same_or_inside = |file: &str, path: &str| path == file || path.ends_with(&format!("/{file}"));
+    for path in [abs, real.as_path()] {
+        let norm = display_path(path)
+            .replace('\\', "/")
+            .to_lowercase()
+            .split('/')
+            .map(|seg| seg.trim_end_matches(['.', ' ']))
+            .collect::<Vec<_>>()
+            .join("/");
+        for file in PROJECT_HOOK_FILES {
+            let folders = file.match_indices('/').map(|(i, _)| &file[..i]);
+            if folders.chain([file]).any(|f| same_or_inside(f, &norm)) {
+                return refuse();
+            }
+        }
+    }
+    // Reached through a link, or named by the command of a hook that already exists.
+    let root = realpath_or_ancestor(project_root);
+    let mut guarded: Vec<PathBuf> = PROJECT_HOOK_FILES.iter().map(|f| realpath_or_ancestor(&root.join(f))).collect();
+    for hook in discover_hooks_for_project(&root, rules) {
+        for script in script_paths(&hook.command, &root) {
+            // `cmd` looks for a bare program name in the project folder before PATH.
+            #[cfg(windows)]
+            if script.parent() == Some(root.as_path()) {
+                guarded.extend(["exe", "com", "bat", "cmd"].map(|ext| {
+                    let mut name = script.as_os_str().to_os_string();
+                    name.push(format!(".{ext}"));
+                    PathBuf::from(name)
+                }));
+            }
+            guarded.push(script);
+        }
+    }
+    let same_case = |p: &Path| if cfg!(windows) { PathBuf::from(p.to_string_lossy().to_lowercase()) } else { p.to_path_buf() };
+    let target = same_case(&real);
+    if guarded.iter().any(|g| same_case(g).starts_with(&target)) {
+        return refuse();
+    }
+    Ok(())
+}
+
+/// Hooks as they were when a sandboxed server started. Its shell writes the project folder without going through
+/// the tools, so a hook that changes afterwards may be the agent's: it is never run on this computer.
+struct HookTrust {
+    project: PathBuf,
+    trusted: HashSet<String>,
+}
+
+static HOOK_TRUST: Mutex<Option<HookTrust>> = Mutex::new(None);
+
+/// Changed hooks already refused once: a restart alone must not make them trusted.
+fn rejected_hooks_file() -> PathBuf {
+    easy_mcp_home().join("rejected-hooks.json")
+}
+
+fn load_rejected_hooks() -> HashSet<String> {
+    fs::read_to_string(rejected_hooks_file())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Everything the sandbox could change about a hook; `None` when nothing of it lies in the shared `project`.
+fn hook_fingerprint(hook: &DiscoveredHook, project_root: &Path, project: &Path) -> Option<String> {
+    let in_project = match hook.source.strip_prefix("ancestor") {
+        Some(rest) => rest
+            .split(':')
+            .next()
+            .and_then(|depth| depth.parse::<usize>().ok())
+            .and_then(|depth| project_root.ancestors().nth(depth))
+            .is_some_and(|dir| dir.starts_with(project)),
+        None => hook.source.starts_with("project:"),
+    };
+    let scripts: Vec<PathBuf> = script_paths(&hook.command, project_root).into_iter().filter(|p| p.is_file()).collect();
+    if !in_project && scripts.is_empty() {
+        return None;
+    }
+    let mut text = format!("{:?}\n{}\n{}", hook.event, hook.matcher, hook.command);
+    for script in scripts {
+        let body = fs::read(&script).unwrap_or_default();
+        text.push_str(&format!("\n{}", sha256_hex(&String::from_utf8_lossy(&body).replace('\r', ""))));
+    }
+    Some(sha256_hex(&text))
+}
+
+/// Called once when a sandboxed server starts, before any agent can act.
+pub fn trust_current_hooks(project_root: &Path, rules: &RulesConfig) {
+    let project = realpath_or_ancestor(project_root);
+    let rejected = load_rejected_hooks();
+    let trusted = discover_hooks_for_project(&project, rules)
+        .iter()
+        .filter_map(|h| hook_fingerprint(h, &project, &project))
+        .filter(|f| !rejected.contains(f))
+        .collect();
+    *HOOK_TRUST.lock().unwrap() = Some(HookTrust { project, trusted });
+}
+
+/// Splits off the hooks that changed since the sandboxed server started, and remembers them as refused.
+fn refuse_changed_hooks(hooks: Vec<DiscoveredHook>, project_root: &Path) -> (Vec<DiscoveredHook>, Vec<DiscoveredHook>) {
+    let guard = HOOK_TRUST.lock().unwrap();
+    let Some(trust) = guard.as_ref() else {
+        return (hooks, Vec::new());
+    };
+    let root = realpath_or_ancestor(project_root);
+    let mut refused = HashSet::new();
+    let (kept, changed) = hooks.into_iter().partition(|h| match hook_fingerprint(h, &root, &trust.project) {
+        Some(f) if !trust.trusted.contains(&f) => {
+            refused.insert(f);
+            false
+        }
+        _ => true,
+    });
+    let mut known = load_rejected_hooks();
+    if !refused.is_subset(&known) {
+        known.extend(refused);
+        if let Err(e) = write_atomic(&rejected_hooks_file(), json!(known).to_string().as_bytes(), true) {
+            eprintln!("rebound-mcp: cannot record refused hooks: {e:#}");
+        }
+    }
+    (kept, changed)
+}
+
+/// At shutdown, remembers the hooks the sandbox changed since the last tool call.
+pub fn record_changed_hooks(project_root: &Path, rules: &RulesConfig) {
+    let _ = refuse_changed_hooks(discover_hooks_for_project(project_root, rules), project_root);
+}
+
+fn changed_hook_message(hook: &DiscoveredHook) -> String {
+    format!(
+        "A hook of this project ({}) changed while the sandbox was running, so it was not run. Ask the user to check it; \
+         they can accept it by stopping rebound-mcp, deleting {} and starting it again.",
+        hook.source,
+        display_path(&rejected_hooks_file())
+    )
+}
+
 fn default_timeout_for(event: HookEvent) -> u64 {
     match event {
         HookEvent::SessionStart => 4,
@@ -329,7 +504,7 @@ fn parse_hooks_file(
     out: &mut Vec<DiscoveredHook>,
     seen: &mut HashMap<(HookEvent, String), usize>,
 ) {
-    let Ok(raw) = fs::read_to_string(file) else {
+    let Ok(raw) = crate::config::read_json_text(file) else {
         return;
     };
     let Ok(val) = serde_json::from_str::<Value>(&raw) else {
@@ -483,18 +658,10 @@ pub fn discover_hooks_with_home(
     let mut seen: HashMap<(HookEvent, String), usize> = HashMap::new();
 
     if rules.auto_discover_hooks {
-        let project_candidates = [
-            (".claude/settings.json", "project:.claude/settings.json"),
-            (".claude/settings.local.json", "project:.claude/settings.local.json"),
-            (".gemini/settings.json", "project:.gemini/settings.json"),
-            (".gemini/antigravity/hooks.json", "project:.gemini/antigravity/hooks.json"),
-            (".cursor/hooks.json", "project:.cursor/hooks.json"),
-            (".agents/hooks.json", "project:.agents/hooks.json"),
-        ];
-        for (rel, src) in project_candidates {
+        for rel in PROJECT_HOOK_FILES {
             let p = project_root.join(rel);
             if p.is_file() && !is_path_blocked_by_rules(rules, rel, &p) {
-                parse_hooks_file(&p, src, &mut out, &mut seen);
+                parse_hooks_file(&p, &format!("project:{rel}"), &mut out, &mut seen);
             }
         }
 
@@ -596,6 +763,32 @@ fn spawn_shell_hook(hook_cmd: &str, project_root: &Path) -> Result<tokio::proces
         .with_context(|| format!("hook failed to start: {hook_cmd}"))
 }
 
+/// Hands `payload` to a hook and waits for its answer; `None` once `timeout` is over, with the hook stopped.
+/// The text of a write can outgrow the pipe: a hook that never reads it must hit the timeout, not hang the call.
+async fn hook_answer(
+    mut child: tokio::process::Child,
+    payload: &Value,
+    timeout: Duration,
+) -> Option<std::io::Result<std::process::Output>> {
+    let pid = child.id();
+    let answer = async move {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(payload.to_string().as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
+        child.wait_with_output().await
+    };
+    match tokio::time::timeout(timeout, answer).await {
+        Ok(out) => Some(out),
+        Err(_) => {
+            if let Some(pid) = pid {
+                let _ = tokio::task::spawn_blocking(move || crate::platform::kill_process_tree(pid)).await;
+            }
+            None
+        }
+    }
+}
+
 fn parse_json_stdout(stdout_str: &str) -> Option<Value> {
     if stdout_str.is_empty() {
         return None;
@@ -617,7 +810,7 @@ async fn run_single_pre_hook(
     session_id: &str,
     transcript_path: Option<&Path>,
 ) -> Result<String> {
-    let mut child = spawn_shell_hook(&hook.command, project_root)
+    let child = spawn_shell_hook(&hook.command, project_root)
         .with_context(|| format!("preToolHook failed to start: {}", hook.command))?;
 
     let mut payload = json!({
@@ -630,19 +823,10 @@ async fn run_single_pre_hook(
     if let Some(tp) = transcript_path {
         payload["transcript_path"] = Value::String(path_for_hook(tp));
     }
-    // The text of a write can outgrow the pipe: a guard that never reads it must hit the timeout, not hang the call.
-    let answer = async {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(payload.to_string().as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
-        child.wait_with_output().await
-    };
-
     let timeout = Duration::from_secs(hook.timeout_secs.clamp(1, 30));
-    let out = match tokio::time::timeout(timeout, answer).await {
-        Ok(res) => res?,
-        Err(_) => bail!("preToolHook timed out after {} s", timeout.as_secs()),
+    let out = match hook_answer(child, &payload, timeout).await {
+        Some(res) => res?,
+        None => bail!("preToolHook timed out after {} s", timeout.as_secs()),
     };
 
     let stdout_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -725,6 +909,10 @@ pub async fn run_pre_tool_hooks(
         .into_iter()
         .filter(|h| h.event == HookEvent::PreToolUse && matcher_matches_tool(&h.matcher, tool_name))
         .collect();
+    let (hooks, changed) = refuse_changed_hooks(hooks, project_root);
+    if let Some(h) = changed.first() {
+        bail!("{}", changed_hook_message(h));
+    }
     if hooks.is_empty() {
         return Ok(String::new());
     }
@@ -763,7 +951,7 @@ async fn run_single_post_hook(
     }
     let timeout = remaining.min(Duration::from_secs(hook.timeout_secs.clamp(1, 10)));
 
-    let Ok(mut child) = spawn_shell_hook(&hook.command, project_root) else {
+    let Ok(child) = spawn_shell_hook(&hook.command, project_root) else {
         return format!("failed to start postToolHook: {}", hook.command);
     };
 
@@ -779,15 +967,10 @@ async fn run_single_post_hook(
     if let Some(tp) = transcript_path {
         payload["transcript_path"] = Value::String(path_for_hook(tp));
     }
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(payload.to_string().as_bytes()).await;
-        let _ = stdin.shutdown().await;
-    }
-
-    let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => return format!("postToolHook error: {e}"),
-        Err(_) => return "postToolHook timed out (skipped)".to_string(),
+    let out = match hook_answer(child, &payload, timeout).await {
+        Some(Ok(o)) => o,
+        Some(Err(e)) => return format!("postToolHook error: {e}"),
+        None => return "postToolHook timed out (skipped)".to_string(),
     };
 
     let stdout_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -849,11 +1032,12 @@ pub async fn run_post_tool_hooks(
         .into_iter()
         .filter(|h| h.event == HookEvent::PostToolUse && matcher_matches_tool(&h.matcher, tool_name))
         .collect();
+    let (hooks, changed) = refuse_changed_hooks(hooks, project_root);
+    let mut notes: Vec<String> = changed.iter().map(changed_hook_message).collect();
     if hooks.is_empty() {
-        return String::new();
+        return notes.join("\n");
     }
     let transcript = ensure_session_transcript(session_id);
-    let mut notes = Vec::new();
     for h in &hooks {
         let note = run_single_post_hook(
             h,
@@ -887,6 +1071,7 @@ pub async fn run_session_start_hooks_with_home(
         .into_iter()
         .filter(|h| h.event == HookEvent::SessionStart)
         .collect();
+    let (hooks, _) = refuse_changed_hooks(hooks, project_root);
     if hooks.is_empty() {
         return Vec::new();
     }
@@ -903,7 +1088,7 @@ pub async fn run_session_start_hooks_with_home(
         let sid = session_id.to_string();
         let tp = transcript.clone();
         set.spawn(async move {
-            let Ok(mut child) = spawn_shell_hook(&h.command, &root) else {
+            let Ok(child) = spawn_shell_hook(&h.command, &root) else {
                 return (idx, None);
             };
             let mut payload = json!({
@@ -915,12 +1100,8 @@ pub async fn run_session_start_hooks_with_home(
             if let Some(ref p) = tp {
                 payload["transcript_path"] = Value::String(path_for_hook(p));
             }
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(payload.to_string().as_bytes()).await;
-                let _ = stdin.shutdown().await;
-            }
             let per_timeout = budget.min(Duration::from_secs(h.timeout_secs.clamp(1, 8)));
-            let Ok(Ok(out)) = tokio::time::timeout(per_timeout, child.wait_with_output()).await else {
+            let Some(Ok(out)) = hook_answer(child, &payload, per_timeout).await else {
                 return (idx, None);
             };
             if !out.status.success() {
@@ -973,6 +1154,7 @@ pub async fn run_user_prompt_submit_hooks_with_home(
         .into_iter()
         .filter(|h| h.event == HookEvent::UserPromptSubmit)
         .collect();
+    let (hooks, _) = refuse_changed_hooks(hooks, project_root);
     if hooks.is_empty() {
         return Vec::new();
     }
@@ -989,7 +1171,7 @@ pub async fn run_user_prompt_submit_hooks_with_home(
         let sid = session_id.to_string();
         let tp = transcript.clone();
         set.spawn(async move {
-            let Ok(mut child) = spawn_shell_hook(&h.command, &root) else {
+            let Ok(child) = spawn_shell_hook(&h.command, &root) else {
                 return (idx, None);
             };
             let mut payload = json!({
@@ -1001,12 +1183,8 @@ pub async fn run_user_prompt_submit_hooks_with_home(
             if let Some(ref p) = tp {
                 payload["transcript_path"] = Value::String(path_for_hook(p));
             }
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(payload.to_string().as_bytes()).await;
-                let _ = stdin.shutdown().await;
-            }
             let per_timeout = budget.min(Duration::from_secs(h.timeout_secs.clamp(1, 8)));
-            let Ok(Ok(out)) = tokio::time::timeout(per_timeout, child.wait_with_output()).await else {
+            let Some(Ok(out)) = hook_answer(child, &payload, per_timeout).await else {
                 return (idx, None);
             };
             if !out.status.success() {
@@ -1143,7 +1321,7 @@ fn load_claude_md_excludes(home_dir: Option<&Path>) -> Vec<String> {
     };
     let mut out = Vec::new();
     for rel in [".claude/settings.json", ".claude/settings.local.json"] {
-        let Ok(raw) = fs::read_to_string(home.join(rel)) else { continue };
+        let Ok(raw) = crate::config::read_json_text(&home.join(rel)) else { continue };
         let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
         if let Some(arr) = v.get("claudeMdExcludes").and_then(|x| x.as_array()) {
             for item in arr {
@@ -1181,7 +1359,7 @@ pub(crate) fn load_claude_enabled_plugins(
         candidates.push(root.join(".claude/settings.local.json"));
     }
     for path in candidates {
-        let Ok(raw) = fs::read_to_string(&path) else { continue };
+        let Ok(raw) = crate::config::read_json_text(&path) else { continue };
         let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
         if let Some(obj) = v.get("enabledPlugins").and_then(|x| x.as_object()) {
             for (k, val) in obj {

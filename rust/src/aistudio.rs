@@ -417,7 +417,8 @@ pub fn build_tampermonkey_userscript(ui_port: u16, ext_token: &str) -> String {
     }} catch {{ /* ignore menu registration errors */ }}
   }}
 
-  // Install the unified bridge transport used by content.js and autocontinue.js (zero eval, full RPC).
+  {BRIDGE_REPLY_ENRICH_JS}
+    // Install the unified bridge transport used by content.js and autocontinue.js (zero eval, full RPC).
   window.__reboundCdpSend = function (msg) {{
     const kind = String((msg && msg.type) || '');
     if (kind === 'SLEEP_MS') {{
@@ -432,14 +433,15 @@ pub fn build_tampermonkey_userscript(ui_port: u16, ext_token: &str) -> String {
       browser: detectUserscriptBrowserName(),
     }});
     const timeoutMs = kind === 'EXECUTE_CALLS' ? 210000 : 30000;
-    return gmPostJson('/api/ext/rpc', enriched, timeoutMs);
-  }};
+    return gmPostJson('/api/ext/rpc', enriched, timeoutMs).then(resp => enrichBridgeReply(kind, resp));
+    }};
 
   function sendUserscriptHeartbeat() {{
     const payload = {{
       clientId: getClientId(),
       browser: detectUserscriptBrowserName(),
       version: USERSCRIPT_VERSION,
+      acceptsCommands: false,
       tabs: [{{
         tabId: 1,
         title: String(document.title || location.hostname || 'Tab').slice(0, 140),
@@ -640,26 +642,77 @@ enum CdpTargetKind {
     QwenWeb,
 }
 
+/// Host of an `https` address on the default port, lowercased; `None` for anything else.
+pub(crate) fn https_host(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    if parsed.scheme() != "https" || parsed.port().is_some() {
+        return None;
+    }
+    parsed.host_str().map(str::to_string)
+}
+
+/// Compares the exact host: a tab classified here receives the bridge and may drive a project.
 fn classify_cdp_target_url(url: &str) -> Option<CdpTargetKind> {
-    let low = url.to_ascii_lowercase();
-    if low.contains(AISTUDIO_HOST) {
-        Some(CdpTargetKind::AiStudio)
-    } else if low.contains(GEMINI_WEB_HOST) {
-        Some(CdpTargetKind::GeminiWeb)
-    } else if low.contains(CLAUDE_WEB_HOST) {
-        Some(CdpTargetKind::ClaudeWeb)
-    } else if low.contains(DEEPSEEK_WEB_HOST) {
-        Some(CdpTargetKind::DeepSeekWeb)
-    } else if low.contains(QWEN_WEB_HOST) {
-        Some(CdpTargetKind::QwenWeb)
-    } else {
-        None
+    match https_host(url)?.as_str() {
+        AISTUDIO_HOST => Some(CdpTargetKind::AiStudio),
+        GEMINI_WEB_HOST => Some(CdpTargetKind::GeminiWeb),
+        CLAUDE_WEB_HOST => Some(CdpTargetKind::ClaudeWeb),
+        DEEPSEEK_WEB_HOST => Some(CdpTargetKind::DeepSeekWeb),
+        QWEN_WEB_HOST => Some(CdpTargetKind::QwenWeb),
+        _ => None,
     }
 }
 
-fn build_cdp_rpc_shim() -> &'static str {
-    r#"(function() {
-  if (!window.__reboundOnCdpTick) {
+/// True once a tab shows another site (a blank or still empty address is only a page being opened).
+fn has_left_supported_site(url: &str) -> bool {
+    let u = url.trim();
+    !u.is_empty() && !u.starts_with("about:") && classify_cdp_target_url(u).is_none()
+}
+
+/// `Runtime.evaluate` handing a bridge reply to the document that asked, and to no other:
+/// a page loaded since then has another `uniqueContextId`.
+fn cdp_reply_cmd(eval_id: u64, sid: &str, context: &str, req_id: &str, payload: &Value) -> String {
+    let id_js = serde_json::to_string(req_id).unwrap_or_else(|_| "\"\"".to_string());
+    let resp_js = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
+    let expr = format!("window.__reboundCdpReply && window.__reboundCdpReply({id_js}, {resp_js});");
+    let mut params = json!({ "expression": expr, "silent": true });
+    if !context.is_empty() {
+        params["uniqueContextId"] = json!(context);
+    }
+    json!({ "id": eval_id, "sessionId": sid, "method": "Runtime.evaluate", "params": params }).to_string()
+}
+
+/// Completes a bridge reply with what only the page can build (instructions, tool schema).
+const BRIDGE_REPLY_ENRICH_JS: &str = r#"function enrichBridgeReply(kind, resp) {
+  if (resp && resp.state && !resp.state.systemPrompt && resp.state.toolsByProject && window.ReboundProtocol) {
+    const enabled = (resp.state.projects || []).filter(function(p) { return p.enabled && p.connected; });
+    if (enabled.length) {
+      const instOpts = {
+        projects: enabled,
+        toolsByProject: resp.state.toolsByProject,
+        instructionsByProject: resp.state.instructionsByProject || {},
+      };
+      resp.state.instructionConfig = typeof window.ReboundProtocol.buildInstructionConfig === 'function'
+        ? window.ReboundProtocol.buildInstructionConfig(instOpts)
+        : null;
+      resp.state.systemPrompt = window.ReboundProtocol.buildSystemInstructions(instOpts);
+    }
+  }
+  if (kind === 'GET_GEMINI_SCHEMA' && resp && resp.ok && !resp.schemaJson && Array.isArray(resp.tools) && window.ReboundProtocol) {
+    const decls = window.ReboundProtocol.toGeminiFunctionDeclarations(resp.tools, {
+      projectNames: resp.projectNames || [],
+      includeMetaTools: true,
+    });
+    resp.schemaJson = JSON.stringify(decls, null, 2);
+    resp.count = decls.length;
+  }
+  return resp;
+}"#;
+
+fn build_cdp_rpc_shim() -> String {
+    format!(
+        "(function() {{\n{BRIDGE_REPLY_ENRICH_JS}\n{}",
+        r#"  if (!window.__reboundOnCdpTick) {
     const tickHandlers = new Set();
     window.__reboundOnCdpTick = function(fn) {
       if (typeof fn !== 'function') return function() {};
@@ -678,6 +731,7 @@ fn build_cdp_rpc_shim() -> &'static str {
   if (window.__reboundCdpShimInstalled) return;
   window.__reboundCdpShimInstalled = true;
   let seq = 1;
+  const docTag = Math.random().toString(36).slice(2, 10);
   const pending = new Map();
   window.__reboundCdpFlushPending = function(reason) {
     const entries = [...pending.entries()];
@@ -698,7 +752,7 @@ fn build_cdp_rpc_shim() -> &'static str {
   };
   window.__reboundCdpSend = function(msg) {
     return new Promise(function(resolve) {
-      const id = 'cdp_' + (seq++);
+      const id = 'cdp_' + docTag + '_' + (seq++);
       const msgType = msg && msg.type ? String(msg.type) : '';
       const timeoutMs = msgType === 'EXECUTE_CALLS'
         ? 210000
@@ -706,28 +760,7 @@ fn build_cdp_rpc_shim() -> &'static str {
           ? Math.max(15000, (Number(msg && msg.ms) || 0) + 10000)
           : 30000);
       const finish = function(resp) {
-        if (resp && resp.state && !resp.state.systemPrompt && resp.state.toolsByProject && window.ReboundProtocol) {
-          const enabled = (resp.state.projects || []).filter(function(p) { return p.enabled && p.connected; });
-          if (enabled.length) {
-            const instOpts = {
-              projects: enabled,
-              toolsByProject: resp.state.toolsByProject,
-              instructionsByProject: resp.state.instructionsByProject || {},
-            };
-            resp.state.instructionConfig = typeof window.ReboundProtocol.buildInstructionConfig === 'function'
-              ? window.ReboundProtocol.buildInstructionConfig(instOpts)
-              : null;
-            resp.state.systemPrompt = window.ReboundProtocol.buildSystemInstructions(instOpts);
-          }
-        }
-        if (msg && msg.type === 'GET_GEMINI_SCHEMA' && resp && resp.ok && !resp.schemaJson && Array.isArray(resp.tools) && window.ReboundProtocol) {
-          const decls = window.ReboundProtocol.toGeminiFunctionDeclarations(resp.tools, {
-            projectNames: resp.projectNames || [],
-            includeMetaTools: true,
-          });
-          resp.schemaJson = JSON.stringify(decls, null, 2);
-          resp.count = decls.length;
-        }
+        enrichBridgeReply(msgType, resp);
         resolve(resp);
       };
       const timer = setTimeout(function() {
@@ -747,6 +780,7 @@ fn build_cdp_rpc_shim() -> &'static str {
   };
 })();
 "#
+    )
 }
 
 fn build_cdp_gemini_script() -> String {
@@ -1181,6 +1215,13 @@ fn extract_google_account_prefix(url: &str) -> String {
     String::new()
 }
 
+fn first_google_account_prefix<'a>(urls: impl Iterator<Item = &'a String>) -> String {
+    urls.filter(|u| https_host(u).is_some_and(|h| h.ends_with(".google.com")))
+        .map(|u| extract_google_account_prefix(u))
+        .next()
+        .unwrap_or_default()
+}
+
 fn sanitize_model_query_id(raw: &str) -> Option<String> {
     let clean: String = raw
         .trim()
@@ -1259,6 +1300,47 @@ struct ConnectedProject {
     last_error: String,
 }
 
+/// Folder name of a project, the name users know it by.
+fn folder_name(folder: &str) -> String {
+    Path::new(folder)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("project")
+        .to_string()
+}
+
+/// Name shown for each running project, in the same order: two folders with the same name get
+/// their parent folder (or their port) added, so a name sent back by a page means one project only.
+fn display_names(records: &[AdminRecord]) -> Vec<String> {
+    let parent = |r: &AdminRecord| {
+        Path::new(&r.project)
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    records
+        .iter()
+        .map(|r| {
+            let name = folder_name(&r.project);
+            let twins: Vec<&AdminRecord> = records
+                .iter()
+                .filter(|o| o.port != r.port && folder_name(&o.project).eq_ignore_ascii_case(&name))
+                .collect();
+            let own = parent(r);
+            if twins.is_empty() {
+                name
+            } else if !own.is_empty() && twins.iter().all(|o| !parent(o).eq_ignore_ascii_case(&own)) {
+                format!("{name} ({own})")
+            } else {
+                format!("{name} (port {})", r.port)
+            }
+        })
+        .collect()
+}
+
 /// Runtime wrapper over `AiStudioPrefs` (A1: single source of truth — zero duplicated setting fields).
 struct BridgeSettings(AiStudioPrefs);
 
@@ -1312,7 +1394,7 @@ struct LocalMcpBridge {
     settings: BridgeSettings,
     prefs_rev: u64,
     rpc_seq: Arc<AtomicU64>,
-    last_synced_title: String,
+    tab_titles: HashMap<String, (String, String)>, // tab -> (chat title, project asked)
     tab_synced_titles: HashMap<(String, String), String>,
     tab_sessions: HashMap<(String, String), String>,
     tab_settings_overrides: HashMap<String, serde_json::Map<String, Value>>,
@@ -1356,7 +1438,94 @@ async fn mcp_post_with_client(
     Ok((next_sid, parsed))
 }
 
+/// Opening a session is quick; a server that does not answer must not hold up the other tabs.
+const CONNECT_PROJECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 async fn connect_project_http(
+    client: reqwest::Client,
+    rpc_seq: Arc<AtomicU64>,
+    url: String,
+) -> Result<(String, Vec<Value>, String)> {
+    tokio::time::timeout(CONNECT_PROJECT_TIMEOUT, open_project_session(client, rpc_seq, url))
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow!("The project server did not answer within {} s.", CONNECT_PROJECT_TIMEOUT.as_secs()))
+        })
+}
+
+/// Worktree a Swarm worker session must stay in (session id -> worktree name).
+fn worker_worktrees() -> &'static Mutex<HashMap<String, String>> {
+    static MAP: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn enter_worktree(
+    client: &reqwest::Client,
+    rpc_seq: &Arc<AtomicU64>,
+    url: &str,
+    sid: &str,
+    name: &str,
+) -> Result<()> {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": rpc_seq.fetch_add(1, Ordering::Relaxed),
+        "method": "tools/call",
+        "params": { "name": "manage_worktree", "arguments": { "action": "enter", "name": name } }
+    });
+    let (_, reply) = mcp_post_with_client(client, url, body, sid).await?;
+    if let Some(err) = reply.get("error") {
+        bail!("{}", err["message"].as_str().unwrap_or("manage_worktree failed"));
+    }
+    if reply["result"]["isError"].as_bool().unwrap_or(false) {
+        bail!("{}", sanitize_mcp_error(&extract_mcp_text(&reply["result"])));
+    }
+    worker_worktrees()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(sid.to_string(), name.to_string());
+    Ok(())
+}
+
+/// Opens the MCP session of one Swarm worker, isolated in its own worktree when asked: only this
+/// session is isolated, every other session of the project keeps writing in the project folder.
+async fn open_swarm_worker_session(
+    client: &reqwest::Client,
+    rpc_seq: &Arc<AtomicU64>,
+    url: &str,
+    isolate: bool,
+) -> Result<(String, Option<String>)> {
+    let (sid, _, _) = connect_project_http(client.clone(), rpc_seq.clone(), url.to_string()).await?;
+    if sid.is_empty() {
+        bail!("The project server gave no session.");
+    }
+    if !isolate {
+        return Ok((sid, None));
+    }
+    let slug = crate::worktree::session_slug(&sid);
+    enter_worktree(client, rpc_seq, url, &sid, &slug).await?;
+    Ok((sid, Some(slug)))
+}
+
+/// New session replacing `old_sid`; a worker goes back to its worktree before anything is written.
+async fn reconnect_project_http(
+    client: reqwest::Client,
+    rpc_seq: Arc<AtomicU64>,
+    url: String,
+    old_sid: &str,
+) -> Result<(String, Vec<Value>, String)> {
+    let fresh = connect_project_http(client.clone(), rpc_seq.clone(), url.clone()).await?;
+    let worktree = worker_worktrees()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(old_sid)
+        .cloned();
+    if let Some(name) = worktree {
+        enter_worktree(&client, &rpc_seq, &url, &fresh.0, &name).await?;
+    }
+    Ok(fresh)
+}
+
+async fn open_project_session(
     client: reqwest::Client,
     rpc_seq: Arc<AtomicU64>,
     url: String,
@@ -1447,7 +1616,7 @@ impl LocalMcpBridge {
             settings: BridgeSettings::default(),
             prefs_rev: AISTUDIO_PREFS_REV.load(Ordering::Relaxed),
             rpc_seq: Arc::new(AtomicU64::new(1)),
-            last_synced_title: String::new(),
+            tab_titles: HashMap::new(),
             tab_synced_titles: HashMap::new(),
             tab_sessions: HashMap::new(),
             tab_settings_overrides: HashMap::new(),
@@ -1464,8 +1633,46 @@ impl LocalMcpBridge {
             return;
         }
         self.tab_sessions.retain(|(tab, _), _| tab != cdp_sid);
+        self.tab_titles.remove(cdp_sid);
         self.tab_synced_titles.retain(|(tab, _), _| tab != cdp_sid);
         self.tab_settings_overrides.remove(cdp_sid);
+    }
+
+    /// Sends the chat title of a tab to the sessions that do not have it yet, in the background.
+    /// Without a session yet nothing is marked as sent: the first tool call sends it.
+    fn sync_chat_title(&mut self, cdp_sid: &str) {
+        let Some((title, req_proj)) = self.tab_titles.get(cdp_sid).cloned() else {
+            return;
+        };
+        let matching: Vec<(String, String)> = self
+            .projects
+            .values()
+            .filter(|p| {
+                p.enabled
+                    && p.connected
+                    && (req_proj.is_empty() || p.name.to_ascii_lowercase() == req_proj)
+                    && p.tools.iter().any(|t| t["name"] == "set_session_title")
+            })
+            .map(|p| (p.id.clone(), p.url.clone()))
+            .collect();
+        for (pid, url) in matching {
+            let (sid, _) = self.effective_session_id(cdp_sid, &pid);
+            let key = (cdp_sid.to_string(), pid);
+            if sid.is_empty() || self.tab_synced_titles.get(&key) == Some(&title) {
+                continue;
+            }
+            self.tab_synced_titles.insert(key, title.clone());
+            let client = self.client.clone();
+            let payload = json!({
+                "jsonrpc": "2.0",
+                "id": self.rpc_seq.fetch_add(1, Ordering::Relaxed),
+                "method": "tools/call",
+                "params": { "name": "set_session_title", "arguments": { "title": title } }
+            });
+            tokio::spawn(async move {
+                let _ = mcp_post_with_client(&client, &url, payload, &sid).await;
+            });
+        }
     }
 
     fn effective_settings_for_tab(&self, cdp_sid: &str) -> BridgeSettings {
@@ -1587,7 +1794,12 @@ impl LocalMcpBridge {
     }
 
     async fn refresh_projects(&mut self, force_reconnect: bool) {
-        let live = Self::list_live_admin_records();
+        self.refresh_projects_from(Self::list_live_admin_records(), force_reconnect).await;
+    }
+
+    async fn refresh_projects_from(&mut self, live: Vec<AdminRecord>, force_reconnect: bool) {
+        let names: HashMap<u16, String> =
+            live.iter().map(|r| r.port).zip(display_names(&live)).collect();
 
         // Fetch /api/dashboard for all live instances concurrently.
         let mut dash_set: tokio::task::JoinSet<(AdminRecord, Option<String>)> = tokio::task::JoinSet::new();
@@ -1618,16 +1830,20 @@ impl LocalMcpBridge {
         let mut to_connect: Vec<(String, String)> = Vec::new();
 
         while let Some(joined) = dash_set.join_next().await {
-            let Ok((rec, Some(local_url))) = joined else {
+            let Ok((rec, answered)) = joined else {
                 continue;
             };
-            let name = Path::new(&rec.project)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("project")
-                .to_string();
+            let name = names.get(&rec.port).cloned().unwrap_or_else(|| folder_name(&rec.project));
             let id = format!("local_{}", rec.port);
+            // A running server that does not answer stays listed: dropping it would make the only
+            // other project the implicit target of the next call.
+            if answered.is_none() && listening_pid(rec.port) != Some(rec.pid) {
+                continue;
+            }
+            let frozen = answered.is_none();
+            let local_url = answered
+                .or_else(|| self.projects.get(&id).map(|p| p.url.clone()))
+                .unwrap_or_default();
             live_ids.insert(id.clone());
             let enabled = !self.disabled_ids.contains(&id);
 
@@ -1659,6 +1875,11 @@ impl LocalMcpBridge {
             entry.icon_data_url = icon_data_url;
             entry.has_custom_icon = has_custom_icon;
             entry.enabled = enabled;
+            if frozen {
+                entry.connected = false;
+                entry.last_error = "The project server is running but does not answer.".to_string();
+                continue;
+            }
 
             if enabled && needs_connect {
                 to_connect.push((id, local_url));
@@ -1785,7 +2006,7 @@ impl LocalMcpBridge {
                 if !should_retry_mcp_error(tool_name, &err_txt) {
                     Err(first_err)
                 } else if sess_mode != TabSessionMode::Shared {
-                    match connect_project_http(self.client.clone(), self.rpc_seq.clone(), url.clone()).await {
+                    match reconnect_project_http(self.client.clone(), self.rpc_seq.clone(), url.clone(), &sid).await {
                         Ok((sid2, _, _)) => {
                             self.update_session_id(cdp_sid, proj_id, sess_mode, sid2.clone());
                             self.mcp_post(&url, payload, &sid2).await
@@ -1849,8 +2070,22 @@ impl LocalMcpBridge {
                 names.join(", ")
             ));
         }
-        if let Some(p) = enabled.iter().find(|p| p.name.to_lowercase() == req) {
-            return Ok((p.id.clone(), p.name.clone()));
+        for by_folder in [false, true] {
+            let exact: Vec<&&ConnectedProject> = enabled
+                .iter()
+                .filter(|p| if by_folder { folder_name(&p.folder).to_lowercase() == req } else { p.name.to_lowercase() == req })
+                .collect();
+            match exact.as_slice() {
+                [] => {}
+                [p] => return Ok((p.id.clone(), p.name.clone())),
+                many => {
+                    let choices: Vec<String> = many.iter().map(|p| format!("{} [{}]", p.name, p.folder)).collect();
+                    return Err(format!(
+                        "Several active projects are named \"{requested_name}\": {}. Use the full name shown in the list.",
+                        choices.join(", ")
+                    ));
+                }
+            }
         }
         if allow_partial {
             let partials: Vec<&ConnectedProject> = enabled
@@ -1871,6 +2106,21 @@ impl LocalMcpBridge {
         }
         let names: Vec<&str> = enabled.iter().map(|p| p.name.as_str()).collect();
         Err(format!("Unknown project \"{requested_name}\". Active projects: {}", names.join(", ")))
+    }
+
+    /// Project named by a page message, or the only active one; never an arbitrary pick.
+    fn project_for_msg(&self, msg: &Value, allow_partial: bool) -> Result<ConnectedProject, String> {
+        let pid = match msg["projectId"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => id.to_string(),
+            None => {
+                self.resolve_project_id_for_tool(msg["project"].as_str().unwrap_or(""), allow_partial)?
+                    .0
+            }
+        };
+        self.projects
+            .get(&pid)
+            .cloned()
+            .ok_or_else(|| format!("Project {pid} is no longer running."))
     }
 
     fn build_state_json_for_tab(&self, cdp_sid: &str) -> Value {
@@ -1911,6 +2161,90 @@ impl LocalMcpBridge {
             "settings": eff_settings.to_json(),
             "systemPrompt": "",
         })
+    }
+
+    /// Reads a `SPAWN_SWARM` message; the launch itself runs without the bridge lock.
+    async fn swarm_request(
+        &mut self,
+        cdp_sid: &str,
+        msg: &Value,
+    ) -> Result<(mpsc::UnboundedSender<CdpControlCmd>, SwarmRequest), String> {
+        self.refresh_projects_if_stale(Duration::from_secs(5)).await;
+        let Some(tx) = self.ctrl_tx.clone() else {
+            return Err("Multi-tab Swarm requires Direct CDP mode.".to_string());
+        };
+        let req_proj = msg["project"].as_str().unwrap_or("").trim();
+        let (pid, proj_name) = self.resolve_project_id_for_tool(req_proj, false)?;
+        let proj_folder = self.projects.get(&pid).map(|p| p.folder.clone()).unwrap_or_default();
+        let goal = msg["goal"].as_str().unwrap_or("").trim().to_string();
+        let use_worktrees = msg["useWorktrees"].as_bool().unwrap_or(true);
+        let open_compare = msg["openCompare"].as_bool().unwrap_or(false);
+        let auto_submit = msg
+            .get("autoSubmit")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(self.settings.auto_submit_seed);
+        let profile = msg
+            .get("profile")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                if self.settings.default_profile.is_empty() {
+                    None
+                } else {
+                    Some(self.settings.default_profile.clone())
+                }
+            });
+        let raw_tasks = msg["tasks"].as_array().cloned().unwrap_or_default();
+        let mut tasks: Vec<(String, String)> = Vec::new();
+        for (idx, item) in raw_tasks.iter().take(10).enumerate() {
+            if let Some(s) = item.as_str() {
+                if !s.trim().is_empty() {
+                    tasks.push((format!("Worker-{}", idx + 1), s.trim().to_string()));
+                }
+            } else if let Some(obj) = item.as_object() {
+                let t = obj.get("task").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if !t.is_empty() {
+                    let role = obj
+                        .get("role")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("Worker-{}", idx + 1));
+                    tasks.push((role, t.to_string()));
+                }
+            }
+        }
+        let account_prefix = msg
+            .get("sourceUrl")
+            .and_then(|v| v.as_str())
+            .map(extract_google_account_prefix)
+            .unwrap_or_default();
+        let model_opt = msg
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if tasks.is_empty() {
+            return Err("Provide at least one worker task for Swarm.".to_string());
+        }
+        let req = SwarmRequest {
+            proj_name,
+            proj_folder,
+            goal,
+            tasks,
+            use_worktrees,
+            open_compare,
+            auto_submit,
+            profile,
+            account_prefix,
+            model: model_opt,
+            opener: cdp_sid.to_string(),
+        };
+        Ok((tx, req))
     }
 
     #[cfg(test)]
@@ -1989,89 +2323,17 @@ impl LocalMcpBridge {
                 let title = msg["title"].as_str().unwrap_or("").trim().chars().take(80).collect::<String>();
                 let req_proj = msg["project"].as_str().unwrap_or("").trim().to_ascii_lowercase();
                 if !title.is_empty() {
-                    let mut targets: Vec<(String, String, String, TabSessionMode)> = Vec::new();
-                    let matching: Vec<(String, String)> = self
-                        .projects
-                        .values()
-                        .filter(|p| {
-                            p.enabled
-                                && p.connected
-                                && (req_proj.is_empty() || p.name.to_ascii_lowercase() == req_proj)
-                                && p.tools.iter().any(|t| t["name"] == "set_session_title")
-                        })
-                        .map(|p| (p.id.clone(), p.url.clone()))
-                        .collect();
-                    for (pid, url) in matching {
-                        let key = (cdp_sid.to_string(), pid.clone());
-                        let already = if !cdp_sid.is_empty() {
-                            self.tab_synced_titles.get(&key).map(|s| s == &title).unwrap_or(false)
-                        } else {
-                            self.last_synced_title == title
-                        };
-                        if already {
-                            continue;
-                        }
-                        if !cdp_sid.is_empty() {
-                            self.tab_synced_titles.insert(key, title.clone());
-                        } else {
-                            self.last_synced_title = title.clone();
-                        }
-                        let (sid, sess_mode) = self.effective_session_id(cdp_sid, &pid);
-                        if !sid.is_empty() {
-                            targets.push((pid, url, sid, sess_mode));
-                        }
-                    }
-                    // Fire-and-forget in background so title sync never stalls tool execution.
-                    if !targets.is_empty() {
-                        let client = self.client.clone();
-                        let seq = self.rpc_seq.clone();
-                        tokio::spawn(async move {
-                            let mut set = tokio::task::JoinSet::new();
-                            for (_pid, url, sid, _mode) in targets {
-                                let c = client.clone();
-                                let id = seq.fetch_add(1, Ordering::Relaxed);
-                                let t = title.clone();
-                                set.spawn(async move {
-                                    let payload = json!({
-                                        "jsonrpc": "2.0",
-                                        "id": id,
-                                        "method": "tools/call",
-                                        "params": {
-                                            "name": "set_session_title",
-                                            "arguments": { "title": t },
-                                        }
-                                    });
-                                    let _ = mcp_post_with_client(&c, &url, payload, &sid).await;
-                                });
-                            }
-                            while set.join_next().await.is_some() {}
-                        });
-                    }
+                    self.tab_titles.insert(cdp_sid.to_string(), (title, req_proj));
+                    self.sync_chat_title(cdp_sid);
                 }
                 json!({ "ok": true })
             }
             "UNDO_LAST" => {
-                let target = msg
-                    .get("projectId")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_string)
-                    .or_else(|| {
-                        msg.get("project")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.trim().is_empty())
-                            .and_then(|name| self.resolve_project_id_for_tool(name, false).ok().map(|(pid, _)| pid))
-                    })
-                    .or_else(|| {
-                        self.projects
-                            .values()
-                            .find(|p| p.enabled && p.connected)
-                            .map(|p| p.id.clone())
-                    });
-                let Some(pid) = target else {
-                    return json!({ "ok": false, "error": "No active project to undo." });
+                self.refresh_projects_if_stale(Duration::from_secs(5)).await;
+                let (pid, pname) = match self.project_for_msg(msg, false) {
+                    Ok(p) => (p.id, p.name),
+                    Err(e) => return json!({ "ok": false, "error": e }),
                 };
-                let pname = self.projects.get(&pid).map(|p| p.name.clone()).unwrap_or_default();
                 let (ok, ms, text, error) = self.call_tool_for_tab(cdp_sid, &pid, "undo_change", json!({})).await;
                 json!({ "ok": ok, "project": pname, "ms": ms, "text": text, "error": error })
             }
@@ -2182,24 +2444,14 @@ impl LocalMcpBridge {
             }
             "LIST_PROJECT_FILES" => {
                 self.refresh_projects_if_stale(Duration::from_secs(5)).await;
-                let req_proj = msg.get("project").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
                 let limit = msg
                     .get("limit")
                     .and_then(|v| v.as_u64())
                     .map(|n| (n as usize).clamp(20, 600))
                     .unwrap_or(400);
-                let target_folder = if !req_proj.is_empty() {
-                    self.resolve_project_id_for_tool(&req_proj, true)
-                        .ok()
-                        .and_then(|(pid, _)| self.projects.get(&pid).map(|p| (p.name.clone(), PathBuf::from(&p.folder))))
-                } else {
-                    self.projects
-                        .values()
-                        .find(|p| p.enabled && p.connected && !p.folder.is_empty())
-                        .map(|p| (p.name.clone(), PathBuf::from(&p.folder)))
-                };
-                let Some((proj_name, folder)) = target_folder else {
-                    return json!({ "ok": false, "files": [], "error": "No connected project found." });
+                let (proj_name, folder) = match self.project_for_msg(msg, true) {
+                    Ok(p) => (p.name, PathBuf::from(p.folder)),
+                    Err(e) => return json!({ "ok": false, "files": [], "error": e }),
                 };
                 let res = tokio::task::spawn_blocking(move || {
                     let mut files = Vec::new();
@@ -2234,19 +2486,9 @@ impl LocalMcpBridge {
             }
             "GET_HANDOFF_SNAPSHOT" => {
                 self.refresh_projects_if_stale(Duration::from_secs(5)).await;
-                let req_proj = msg.get("project").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-                let target = if !req_proj.is_empty() {
-                    self.resolve_project_id_for_tool(&req_proj, true)
-                        .ok()
-                        .and_then(|(pid, _)| self.projects.get(&pid).cloned())
-                } else {
-                    self.projects
-                        .values()
-                        .find(|p| p.enabled && p.connected && !p.folder.is_empty())
-                        .cloned()
-                };
-                let Some(proj) = target else {
-                    return json!({ "ok": false, "error": "No connected project found for handoff." });
+                let proj = match self.project_for_msg(msg, true) {
+                    Ok(p) => p,
+                    Err(e) => return json!({ "ok": false, "error": e }),
                 };
                 let (sid, _mode) = self.effective_session_id(cdp_sid, &proj.id);
                 let client = self.client.clone();
@@ -2268,21 +2510,9 @@ impl LocalMcpBridge {
                 };
                 let git_fut = tokio::task::spawn_blocking(move || {
                     let run_git = |args: &[&str]| -> String {
-                        let mut cmd = StdCommand::new("git");
-                        cmd.args(args)
-                            .current_dir(&folder)
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::piped())
-                            .stderr(Stdio::null());
-                        #[cfg(target_os = "windows")]
-                        {
-                            use std::os::windows::process::CommandExt;
-                            cmd.creation_flags(0x0800_0000);
-                        }
-                        cmd.output()
-                            .ok()
-                            .filter(|o| o.status.success())
-                            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                        // Same checks as the git tools: a project's settings cannot start a program here.
+                        crate::security::run_host_git(&folder, args, false)
+                            .map(|o| o.trim().to_string())
                             .unwrap_or_default()
                     };
                     (run_git(&["status", "--short", "--branch"]), run_git(&["diff", "--stat"]))
@@ -2300,19 +2530,9 @@ impl LocalMcpBridge {
             }
             "BUILD_ONESHOT_PACK" => {
                 self.refresh_projects_if_stale(Duration::from_secs(5)).await;
-                let req_proj = msg.get("project").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-                let target = if !req_proj.is_empty() {
-                    self.resolve_project_id_for_tool(&req_proj, true)
-                        .ok()
-                        .and_then(|(pid, _)| self.projects.get(&pid).cloned())
-                } else {
-                    self.projects
-                        .values()
-                        .find(|p| p.enabled && p.connected && !p.folder.is_empty())
-                        .cloned()
-                };
-                let Some(proj) = target else {
-                    return json!({ "ok": false, "error": "No connected project found for 1-Shot pack." });
+                let proj = match self.project_for_msg(msg, true) {
+                    Ok(p) => p,
+                    Err(e) => return json!({ "ok": false, "error": e }),
                 };
                 let (sid, _mode) = self.effective_session_id(cdp_sid, &proj.id);
                 let mut unique_paths: Vec<String> = Vec::new();
@@ -2355,24 +2575,13 @@ impl LocalMcpBridge {
                 };
                 let git_fut = tokio::task::spawn_blocking(move || {
                     let run_git = |args: &[&str]| -> String {
-                        let mut cmd = StdCommand::new("git");
-                        cmd.args(args)
-                            .current_dir(&folder)
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::piped())
-                            .stderr(Stdio::null());
-                        #[cfg(target_os = "windows")]
-                        {
-                            use std::os::windows::process::CommandExt;
-                            cmd.creation_flags(0x0800_0000);
-                        }
-                        cmd.output()
-                            .ok()
-                            .filter(|o| o.status.success())
-                            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                        // Same checks as the git tools: a project's settings cannot start a program here.
+                        crate::security::run_host_git(&folder, args, false)
+                            .map(|o| o.trim().to_string())
                             .unwrap_or_default()
                     };
-                    let diff_txt = run_git(&["diff"])
+                    let rules = crate::config::current_rules_for_project(&folder);
+                    let diff_txt = readable_git_diff(&run_git(&["diff"]), &folder, &rules)
                         .lines()
                         .take(80)
                         .collect::<Vec<_>>()
@@ -2468,9 +2677,10 @@ impl LocalMcpBridge {
                     .get("url")
                     .and_then(|v| v.as_str())
                     .filter(|s| {
-                        s.contains(AISTUDIO_HOST)
-                            || s.contains(DEEPSEEK_WEB_HOST)
-                            || s.contains(QWEN_WEB_HOST)
+                        matches!(
+                            classify_cdp_target_url(s),
+                            Some(CdpTargetKind::AiStudio | CdpTargetKind::DeepSeekWeb | CdpTargetKind::QwenWeb)
+                        )
                     })
                     .map(str::to_string)
                     .unwrap_or_else(|| build_aistudio_surface_url("chat", &account_prefix, model_opt));
@@ -2497,9 +2707,11 @@ impl LocalMcpBridge {
                     branch: None,
                     task: None,
                     worker_session: None,
+                    opener: cdp_sid.to_string(),
                     reply: Some(rtx),
-                })));
-                match tokio::time::timeout(Duration::from_secs(6), rrx).await {
+                    ..Default::default()
+                    })));
+                match tokio::time::timeout(OPEN_TAB_TIMEOUT, rrx).await {
                     Ok(Ok(Ok(v))) => v,
                     Ok(Ok(Err(e))) => json!({ "ok": false, "error": e.to_string() }),
                     _ => json!({ "ok": false, "error": "Timed out opening new AI Studio tab." }),
@@ -2541,9 +2753,11 @@ impl LocalMcpBridge {
                     branch: None,
                     task: Some("Compare & review".to_string()),
                     worker_session: None,
+                    opener: cdp_sid.to_string(),
                     reply: Some(rtx),
-                })));
-                match tokio::time::timeout(Duration::from_secs(6), rrx).await {
+                    ..Default::default()
+                    })));
+                match tokio::time::timeout(OPEN_TAB_TIMEOUT, rrx).await {
                     Ok(Ok(Ok(v))) => v,
                     Ok(Ok(Err(e))) => json!({ "ok": false, "error": e.to_string() }),
                     _ => json!({ "ok": false, "error": "Timed out opening Compare tab." }),
@@ -2587,9 +2801,11 @@ impl LocalMcpBridge {
                     branch: None,
                     task: None,
                     worker_session: None,
+                    opener: cdp_sid.to_string(),
                     reply: Some(rtx),
-                })));
-                match tokio::time::timeout(Duration::from_secs(6), rrx).await {
+                    ..Default::default()
+                    })));
+                match tokio::time::timeout(OPEN_TAB_TIMEOUT, rrx).await {
                     Ok(Ok(Ok(v))) => v,
                     Ok(Ok(Err(e))) => json!({ "ok": false, "error": e.to_string() }),
                     _ => json!({ "ok": false, "error": "Timed out opening AI Studio surface tab." }),
@@ -2652,9 +2868,11 @@ impl LocalMcpBridge {
                     branch: None,
                     task: Some(format!("Generate {kind} via {model}")),
                     worker_session: None,
+                    opener: cdp_sid.to_string(),
                     reply: Some(rtx),
-                })));
-                match tokio::time::timeout(Duration::from_secs(6), rrx).await {
+                    ..Default::default()
+                    })));
+                match tokio::time::timeout(OPEN_TAB_TIMEOUT, rrx).await {
                     Ok(Ok(Ok(mut v))) => {
                         if let Some(obj) = v.as_object_mut() {
                             obj.insert("model".to_string(), json!(model));
@@ -2830,89 +3048,13 @@ impl LocalMcpBridge {
                 }
             }
             "SPAWN_SWARM" => {
-                self.refresh_projects_if_stale(Duration::from_secs(5)).await;
-                let Some(ref tx) = self.ctrl_tx else {
-                    return json!({ "ok": false, "error": "Multi-tab Swarm requires Direct CDP mode." });
-                };
-                let req_proj = msg["project"].as_str().unwrap_or("").trim();
-                let (proj_name, proj_folder) = match self.resolve_project_id_for_tool(req_proj, false) {
-                    Ok((pid, pname)) => {
-                        let folder = self.projects.get(&pid).map(|p| p.folder.clone()).unwrap_or_default();
-                        (pname, folder)
-                    }
-                    Err(e) => return json!({ "ok": false, "error": e }),
-                };
-                let goal = msg["goal"].as_str().unwrap_or("").trim().to_string();
-                let use_worktrees = msg["useWorktrees"].as_bool().unwrap_or(true);
-                let open_compare = msg["openCompare"].as_bool().unwrap_or(false);
-                let auto_submit = msg
-                    .get("autoSubmit")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(self.settings.auto_submit_seed);
-                let profile = msg
-                    .get("profile")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| {
-                        if self.settings.default_profile.is_empty() {
-                            None
-                        } else {
-                            Some(self.settings.default_profile.clone())
-                        }
-                    });
-                let raw_tasks = msg["tasks"].as_array().cloned().unwrap_or_default();
-                let mut tasks: Vec<(String, String)> = Vec::new();
-                for (idx, item) in raw_tasks.iter().take(10).enumerate() {
-                    if let Some(s) = item.as_str() {
-                        if !s.trim().is_empty() {
-                            tasks.push((format!("Worker-{}", idx + 1), s.trim().to_string()));
-                        }
-                    } else if let Some(obj) = item.as_object() {
-                        let t = obj.get("task").and_then(|v| v.as_str()).unwrap_or("").trim();
-                        if !t.is_empty() {
-                            let role = obj
-                                .get("role")
-                                .and_then(|v| v.as_str())
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string)
-                                .unwrap_or_else(|| format!("Worker-{}", idx + 1));
-                            tasks.push((role, t.to_string()));
-                        }
-                    }
+                match self.swarm_request(cdp_sid, msg).await {
+                    Ok((tx, req)) => req.run(&tx).await,
+                    Err(e) => json!({ "ok": false, "error": e }),
                 }
-                let account_prefix = msg
-                    .get("sourceUrl")
-                    .and_then(|v| v.as_str())
-                    .map(extract_google_account_prefix)
-                    .unwrap_or_default();
-                let model_opt = msg
-                    .get("model")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                if tasks.is_empty() {
-                    return json!({ "ok": false, "error": "Provide at least one worker task for Swarm." });
-                }
-                spawn_swarm_via_ctrl(
-                    tx,
-                    &proj_name,
-                    &proj_folder,
-                    &goal,
-                    tasks,
-                    use_worktrees,
-                    open_compare,
-                    auto_submit,
-                    profile,
-                    &account_prefix,
-                    model_opt.as_deref(),
-                )
-                .await
             }
             "STOP_SWARM" => {
+                note_swarm_stop();
                 if let Some(ref tx) = self.ctrl_tx {
                     let _ = tx.send(CdpControlCmd::CloseSwarmTabs);
                 }
@@ -2941,29 +3083,41 @@ impl LocalMcpBridge {
     }
 }
 
-fn resolve_live_admin_record_for_msg(msg: &Value) -> Option<AdminRecord> {
-    let req_port = msg.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
-    let req_proj = msg
-        .get("project")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let records = LocalMcpBridge::list_live_admin_records();
-    if req_port > 0 {
-        records.into_iter().find(|r| r.port == req_port)
-    } else if !req_proj.is_empty() {
-        records.into_iter().find(|r| {
-            Path::new(&r.project)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case(&req_proj))
-        })
-    } else if records.len() == 1 {
-        records.into_iter().next()
-    } else {
-        None
+/// Handles a page message; a Swarm launch lasts long and must not hold the bridge lock, or its
+/// own stop button would wait for the end.
+async fn handle_page_msg(bridge: Arc<tokio::sync::Mutex<LocalMcpBridge>>, cdp_sid: &str, msg: &Value) -> Value {
+    if msg["type"] == "SPAWN_SWARM" {
+        let request = bridge.lock().await.swarm_request(cdp_sid, msg).await;
+        return match request {
+            Ok((tx, req)) => req.run(&tx).await,
+            Err(e) => json!({ "ok": false, "error": e }),
+        };
     }
+    bridge.lock().await.handle_ui_msg_for_tab(cdp_sid, msg).await
+}
+
+fn resolve_live_admin_record_for_msg(msg: &Value) -> Option<AdminRecord> {
+    pick_admin_record(LocalMcpBridge::list_live_admin_records(), msg)
+}
+
+/// Server meant by a message (port, else name, else the only one); `None` when several fit.
+fn pick_admin_record(records: Vec<AdminRecord>, msg: &Value) -> Option<AdminRecord> {
+    let port = msg["port"].as_u64().unwrap_or(0);
+    let name = msg["project"].as_str().unwrap_or("").trim().to_lowercase();
+    let shown = display_names(&records);
+    let only = |fits: &dyn Fn(usize, &AdminRecord) -> bool| {
+        let hits: Vec<usize> = (0..records.len()).filter(|&i| fits(i, &records[i])).collect();
+        (hits.len() == 1).then(|| hits[0])
+    };
+    let hit = if port > 0 {
+        only(&|_, r| u64::from(r.port) == port)
+    } else if name.is_empty() {
+        only(&|_, _| true)
+    } else {
+        only(&|i, _| shown[i].to_lowercase() == name)
+            .or_else(|| only(&|_, r| folder_name(&r.project).to_lowercase() == name))
+    }?;
+    records.into_iter().nth(hit)
 }
 
 async fn handle_claim_pending_attachments_unlocked(
@@ -3088,13 +3242,8 @@ async fn handle_ground_truth_unlocked(client: reqwest::Client) -> Value {
     let records = LocalMcpBridge::list_live_admin_records();
     let projects_meta: Vec<Value> = records
         .iter()
-        .map(|rec| {
-            let name = Path::new(&rec.project)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("project")
-                .to_string();
+        .zip(display_names(&records))
+        .map(|(rec, name)| {
             let (icon_url, has_custom_icon) =
                 crate::icon::project_icon_data_url_with_flag(Path::new(&rec.project));
             json!({
@@ -3161,7 +3310,7 @@ async fn run_single_mcp_call_unlocked(
             if !should_retry_mcp_error(&tool, &err_txt) {
                 Err(first_err)
             } else {
-                match connect_project_http(client.clone(), seq.clone(), url.clone()).await {
+                match reconnect_project_http(client.clone(), seq.clone(), url.clone(), &sid).await {
                     Ok((sid2, _, _)) => {
                         updated_sid = Some(sid2.clone());
                         mcp_post_with_client(&client, &url, payload, &sid2).await
@@ -3265,6 +3414,15 @@ async fn execute_calls_concurrent(
         .unwrap_or("0")
         .to_string();
 
+    // Two conversations can produce the same first call: each has its own keys. The page sends the
+    // conversation (stable across reloads); without it the tab session stands for it.
+    let conversation = msg["conversationId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&cdp_sid);
+    let conversation = crate::security::sha256_hex(conversation)[..12].to_string();
+
     let user_approved = msg
         .get("userApproved")
         .and_then(|v| v.as_bool())
@@ -3331,9 +3489,14 @@ async fn execute_calls_concurrent(
                 ));
                 continue;
             }
-            if let Err(gate_err) =
+            // Set by the page on a write call followed by text: it may only be quoted.
+            let quoted = !user_approved && call["needsApproval"] == true;
+            let gate = if quoted {
+                Err(format!("Not run: text follows the <rebound_call>, so '{tool}' may be a quoted example and requires explicit user approval. To run it, end the reply right after </rebound_call>."))
+            } else {
                 check_backend_mode_gate(&effective_mode, &tool, user_approved, effective_web_tools_active)
-            {
+            };
+            if let Err(gate_err) = gate {
                 slots[idx] = Some((
                     json!({
                         "ok": false,
@@ -3405,7 +3568,7 @@ async fn execute_calls_concurrent(
             let mut args = call.get("arguments").cloned().unwrap_or_else(|| json!({}));
             if let Some(obj) = args.as_object_mut() {
                 if crate::tools::is_idempotent_tool(&tool) && !obj.contains_key("idempotency_key") {
-                    let key = format!("aistudio-{turn_id}-{idx}");
+                    let key = format!("aistudio-{conversation}-{turn_id}-{idx}");
                     obj.insert("idempotency_key".to_string(), Value::String(key));
                 }
             }
@@ -3485,6 +3648,7 @@ async fn execute_calls_concurrent(
         for (pid, sess_mode, ns) in session_updates {
             b.update_session_id(&cdp_sid, &pid, sess_mode, ns);
         }
+        b.sync_chat_title(&cdp_sid);
     }
 
     let mut results = Vec::with_capacity(calls.len());
@@ -3518,198 +3682,265 @@ fn build_cdp_injected_script() -> String {
 mod context_media;
 pub use context_media::*;
 
-/// Finds the live local MCP instance matching `proj_folder` (or `proj_name`), enables
-/// non-persistent `worktreeIsolation` when requested, and opens an isolated MCP session per worker
-/// so each Swarm tab operates in its own server-managed `<repo>/.rebound-worktrees/<slug>` worktree.
+static SWARM_STOPS: AtomicU64 = AtomicU64::new(0);
+
+/// Tells the launches under way to open no other worker.
+fn note_swarm_stop() {
+    SWARM_STOPS.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Server of the project a Swarm was asked for: its exact folder, or its name when no folder is given.
+fn pick_swarm_record(live: Vec<AdminRecord>, proj_name: &str, proj_folder: &str) -> Result<AdminRecord> {
+    let norm = |s: &str| s.trim().replace('\\', "/").trim_end_matches('/').to_lowercase();
+    let folder = norm(proj_folder);
+    if folder.is_empty() {
+        return pick_admin_record(live, &json!({ "project": proj_name }))
+            .ok_or_else(|| anyhow!("No single running project is named \"{proj_name}\"."));
+    }
+    live.into_iter()
+        .find(|r| norm(&r.project) == folder)
+        .ok_or_else(|| anyhow!("The project server of {proj_folder} is not running."))
+}
+
+/// Server a Swarm works on, and whether each worker gets its own worktree there.
+struct SwarmEndpoint {
+    client: reqwest::Client,
+    rpc_seq: Arc<AtomicU64>,
+    project_id: String,
+    url: String,
+    isolate: bool,
+}
+
 async fn prepare_swarm_project_endpoint(
-    client: &reqwest::Client,
+    client: reqwest::Client,
     proj_name: &str,
     proj_folder: &str,
     use_worktrees: bool,
-) -> Option<(String, String, bool)> {
-    let live = LocalMcpBridge::list_live_admin_records();
-    let norm_folder = proj_folder.trim().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
-    let norm_name = proj_name.trim().to_ascii_lowercase();
-    let rec = live.into_iter().find(|r| {
-        let rf = r.project.trim().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
-        let rn = Path::new(&r.project)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        (!norm_folder.is_empty() && rf == norm_folder) || (!norm_name.is_empty() && rn == norm_name)
-    })?;
-
+) -> Result<SwarmEndpoint> {
+    let rec = pick_swarm_record(LocalMcpBridge::list_live_admin_records(), proj_name, proj_folder)?;
     let dash_url = loopback_url(rec.port, "/api/dashboard");
-    let local_url = client
+    let dash = client
         .get(&dash_url)
         .header("X-Easy-Mcp-Admin", &rec.admin)
         .timeout(Duration::from_millis(1500))
         .send()
         .await
-        .ok()?
+        .map_err(|_| anyhow!("The project server does not answer."))?
         .json::<Value>()
-        .await
-        .ok()?
-        .get("localMcpUrl")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())?;
-
-    let mut wt_active = false;
-    if use_worktrees && Path::new(&rec.project).join(".git").is_dir() {
-        let settings_url = loopback_url(rec.port, "/api/settings");
-        if let Ok(resp) = client
-            .post(&settings_url)
-            .header("X-Easy-Mcp-Admin", &rec.admin)
-            .json(&json!({ "worktreeIsolation": true, "persist": false }))
-            .timeout(Duration::from_millis(1500))
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                wt_active = true;
-            }
-        }
+        .await?;
+    let url = dash["localMcpUrl"].as_str().unwrap_or("").trim().to_string();
+    if url.is_empty() {
+        bail!("The project server gave no address.");
     }
-
-    Some((format!("local_{}", rec.port), local_url, wt_active))
+    Ok(SwarmEndpoint {
+        client,
+        rpc_seq: Arc::new(AtomicU64::new(1)),
+        project_id: format!("local_{}", rec.port),
+        url,
+        isolate: use_worktrees && Path::new(&rec.project).join(".git").is_dir(),
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn spawn_swarm_via_ctrl(
-    tx: &mpsc::UnboundedSender<CdpControlCmd>,
-    proj_name: &str,
-    proj_folder: &str,
-    goal: &str,
+#[derive(Default)]
+struct SwarmRequest {
+    proj_name: String,
+    proj_folder: String,
+    goal: String,
     tasks: Vec<(String, String)>,
     use_worktrees: bool,
     open_compare: bool,
     auto_submit: bool,
     profile: Option<String>,
-    account_prefix: &str,
-    model: Option<&str>,
-) -> Value {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-    let rpc_seq = Arc::new(AtomicU64::new(1));
-    let project_ep = prepare_swarm_project_endpoint(&client, proj_name, proj_folder, use_worktrees).await;
+    account_prefix: String,
+    model: Option<String>,
+    opener: String,
+}
 
-    let mut spawned = Vec::new();
-    for (role, task) in tasks {
-        let mut worker_session: Option<(String, String, String)> = None;
-        let mut branch: Option<String> = None;
+impl SwarmRequest {
+    async fn run(self, tx: &mpsc::UnboundedSender<CdpControlCmd>) -> Value {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let wants_isolation = self.use_worktrees && Path::new(&self.proj_folder).join(".git").is_dir();
+        let stops = SWARM_STOPS.load(Ordering::SeqCst);
+        let endpoint = match prepare_swarm_project_endpoint(
+            client,
+            &self.proj_name,
+            &self.proj_folder,
+            self.use_worktrees,
+        )
+        .await
+        {
+            Ok(ep) => Some(ep),
+            // Isolation was asked for: workers would share the project folder without it.
+            Err(e) if wants_isolation => return json!({ "ok": false, "error": format!("Swarm not started: {e}") }),
+            Err(_) => None,
+        };
+        if SWARM_STOPS.load(Ordering::SeqCst) != stops {
+            return json!({ "ok": false, "error": "Swarm stopped before it started." });
+        }
+        self.launch(tx, endpoint).await
+    }
 
-        if let Some((ref pid, ref mcp_url, wt_active)) = project_ep {
-            if let Ok((mcp_sid, _, _)) = connect_project_http(client.clone(), rpc_seq.clone(), mcp_url.clone()).await {
-                if !mcp_sid.is_empty() {
-                    if wt_active {
-                        let slug = crate::worktree::session_slug(&mcp_sid);
-                        branch = Some(format!("rebound/session-{slug}"));
+    async fn launch(self, tx: &mpsc::UnboundedSender<CdpControlCmd>, endpoint: Option<SwarmEndpoint>) -> Value {
+        let SwarmRequest {
+            proj_name,
+            goal,
+            tasks,
+            open_compare,
+            auto_submit,
+            profile,
+            account_prefix,
+            model,
+            opener,
+            ..
+        } = self;
+        let model = model.as_deref();
+        let stops = SWARM_STOPS.load(Ordering::SeqCst);
+        let stopped = || SWARM_STOPS.load(Ordering::SeqCst) != stops;
+        let mut errors: Vec<String> = Vec::new();
+
+        let mut spawned = Vec::new();
+        for (role, task) in tasks {
+            let mut worker_session: Option<(String, String, String)> = None;
+            let mut branch: Option<String> = None;
+
+            if stopped() {
+                errors.push("Swarm stopped: the remaining workers were not opened.".to_string());
+                break;
+            }
+            if let Some(ref ep) = endpoint {
+                match open_swarm_worker_session(&ep.client, &ep.rpc_seq, &ep.url, ep.isolate).await {
+                    Ok((mcp_sid, slug)) => {
+                        branch = slug.map(|s| format!("rebound/{s}"));
+                        worker_session = Some((ep.project_id.clone(), mcp_sid, ep.url.clone()));
                     }
-                    worker_session = Some((pid.clone(), mcp_sid, mcp_url.clone()));
+                    Err(e) => {
+                        errors.push(format!("{role} not opened: {e}"));
+                        continue;
+                    }
                 }
             }
-        }
+            if stopped() {
+                errors.push("Swarm stopped: the remaining workers were not opened.".to_string());
+                break;
+            }
 
-        let branch_line = branch
+            let branch_line = branch
             .as_ref()
             .map(|b| format!("- Isolated git worktree branch: `{b}` (routed automatically by rebound-mcp for this tab's MCP session)\n"))
             .unwrap_or_default();
-        let goal_block = if goal.is_empty() {
-            String::new()
-        } else {
-            format!("\n## Overall objective\n{goal}\n")
-        };
-        let prompt = format!(
-            "# Rebound Swarm Worker — {role}\n\n- Target project: **{proj_name}**\n{branch_line}{goal_block}\n## Your assigned task\n{task}\n\n## Swarm discipline\n1. Stay within your assigned scope.\n2. Verify your changes with tests before finishing.\n3. End with a short summary of changed files and verification results."
-        );
-        let (rtx, rrx) = tokio::sync::oneshot::channel();
-        let _ = tx.send(CdpControlCmd::OpenTab(Box::new(PendingCreateTab {
-            url: build_aistudio_surface_url("chat", account_prefix, model),
-            seed_payload: Some(SeedTabPayload {
-                prompt,
-                auto_submit,
-                profile: profile.clone(),
-                inject_instructions: true,
-                media_task: None,
-            }),
-            role: Some(role.clone()),
-            project: Some(proj_name.to_string()),
-            branch: branch.clone(),
-            task: Some(task.clone()),
-            worker_session,
-            reply: Some(rtx),
-        })));
-        if let Ok(Ok(Ok(val))) = tokio::time::timeout(Duration::from_secs(6), rrx).await {
-            spawned.push(json!({
+            let goal_block = if goal.is_empty() {
+                String::new()
+            } else {
+                format!("\n## Overall objective\n{goal}\n")
+            };
+            let prompt = format!(
+                "# Rebound Swarm Worker — {role}\n\n- Target project: **{proj_name}**\n{branch_line}{goal_block}\n## Your assigned task\n{task}\n\n## Swarm discipline\n1. Stay within your assigned scope.\n2. Verify your changes with tests before finishing.\n3. End with a short summary of changed files and verification results."
+            );
+            let (rtx, rrx) = tokio::sync::oneshot::channel();
+            let _ = tx.send(CdpControlCmd::OpenTab(Box::new(PendingCreateTab {
+                url: build_aistudio_surface_url("chat", &account_prefix, model),
+                seed_payload: Some(SeedTabPayload {
+                    prompt,
+                    auto_submit,
+                    profile: profile.clone(),
+                    inject_instructions: true,
+                    media_task: None,
+                }),
+                role: Some(role.clone()),
+                project: Some(proj_name.to_string()),
+                branch: branch.clone(),
+                task: Some(task.clone()),
+                worker_session,
+                opener: opener.clone(),
+                reply: Some(rtx),
+                ..Default::default()
+            })));
+            let opened = match tokio::time::timeout(OPEN_TAB_TIMEOUT, rrx).await {
+                Ok(Ok(res)) => res,
+                _ => Err(anyhow!("no answer from the browser, check whether its tab is open")),
+            };
+            match opened {
+                Err(e) => errors.push(format!("{role}: {e}")),
+                Ok(val) => spawned.push(json!({
                 "role": role,
                 "project": proj_name,
                 "branch": branch.unwrap_or_default(),
                 "task": task,
                 "targetId": val["targetId"].as_str().unwrap_or(""),
                 "url": val["url"].as_str().unwrap_or(""),
-            }));
+                })),
+            }
         }
-    }
 
-    if open_compare && !spawned.is_empty() {
-        let mut review_lines = vec![
-            "# Rebound Swarm Reviewer / Compare".to_string(),
-            String::new(),
-            if goal.is_empty() {
-                "Compare and review the parallel worker changes below.".to_string()
-            } else {
-                format!("Overall objective: {goal}")
-            },
-            String::new(),
-            "## Active Workers".to_string(),
-        ];
-        for w in &spawned {
-            review_lines.push(format!(
-                "- **{}** ({}{}) — {}",
-                w["role"].as_str().unwrap_or("Worker"),
-                w["project"].as_str().unwrap_or(proj_name),
-                w["branch"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(|b| format!(", branch `{b}`"))
-                    .unwrap_or_default(),
-                w["task"].as_str().unwrap_or("")
-            ));
+        let open_compare = open_compare && !spawned.is_empty() && !stopped();
+        if open_compare {
+            let mut review_lines = vec![
+                "# Rebound Swarm Reviewer / Compare".to_string(),
+                String::new(),
+                if goal.is_empty() {
+                    "Compare and review the parallel worker changes below.".to_string()
+                } else {
+                    format!("Overall objective: {goal}")
+                },
+                String::new(),
+                "## Active Workers".to_string(),
+            ];
+            for w in &spawned {
+                review_lines.push(format!(
+                    "- **{}** ({}{}) — {}",
+                    w["role"].as_str().unwrap_or("Worker"),
+                    w["project"].as_str().unwrap_or(&proj_name),
+                    w["branch"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(|b| format!(", branch `{b}`"))
+                        .unwrap_or_default(),
+                    w["task"].as_str().unwrap_or("")
+                ));
+            }
+            review_lines.push(String::new());
+            review_lines.push(
+                "Use `git_status` and `git_diff` to inspect worker changes and issue a clear merge verdict."
+                    .to_string(),
+            );
+            let (rtx, rrx) = tokio::sync::oneshot::channel();
+            let _ = tx.send(CdpControlCmd::OpenTab(Box::new(PendingCreateTab {
+                url: build_aistudio_surface_url("compare", &account_prefix, model),
+                seed_payload: Some(SeedTabPayload {
+                    prompt: review_lines.join("\n"),
+                    auto_submit: false,
+                    profile: None,
+                    inject_instructions: true,
+                    media_task: None,
+                }),
+                role: Some("Reviewer (Compare)".to_string()),
+                project: Some(proj_name.to_string()),
+                branch: None,
+                task: Some("Review & merge verdict".to_string()),
+                worker_session: None,
+                opener,
+                reply: Some(rtx),
+                ..Default::default()
+            })));
+            let _ = tokio::time::timeout(OPEN_TAB_TIMEOUT, rrx).await;
         }
-        review_lines.push(String::new());
-        review_lines.push("Use `git_status` and `git_diff` to inspect worker changes and issue a clear merge verdict.".to_string());
-        let (rtx, rrx) = tokio::sync::oneshot::channel();
-        let _ = tx.send(CdpControlCmd::OpenTab(Box::new(PendingCreateTab {
-            url: build_aistudio_surface_url("compare", account_prefix, model),
-            seed_payload: Some(SeedTabPayload {
-                prompt: review_lines.join("\n"),
-                auto_submit: false,
-                profile: None,
-                inject_instructions: true,
-                media_task: None,
-            }),
-            role: Some("Reviewer (Compare)".to_string()),
-            project: Some(proj_name.to_string()),
-            branch: None,
-            task: Some("Review & merge verdict".to_string()),
-            worker_session: None,
-            reply: Some(rtx),
-        })));
-        let _ = tokio::time::timeout(Duration::from_secs(6), rrx).await;
-    }
 
-    json!({
+        let mut out = json!({
         "ok": !spawned.is_empty(),
         "count": spawned.len(),
         "workers": spawned,
         "compareOpened": open_compare,
-    })
+        });
+        if !errors.is_empty() {
+            out["error"] = json!(errors.join(" "));
+        }
+        out
+    }
 }
 
 // ---- Public Manager for UI & CLI ----
@@ -3752,7 +3983,16 @@ struct SeedTabPayload {
     media_task: Option<Value>,
 }
 
+/// How long a page or the app waits for a tab to open (the second try in the same profile included).
+const OPEN_TAB_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Default)]
 struct PendingCreateTab {
+    /// CDP session of the page that asked (empty: the app itself). The new tab opens in its profile.
+    opener: String,
+    /// Browser profile the tab must open in; empty when the browser does not tell.
+    profile_ctx: String,
+    clicked_at: Option<Instant>,
     url: String,
     seed_payload: Option<SeedTabPayload>,
     role: Option<String>,
@@ -3864,9 +4104,26 @@ struct ExtensionClientState {
     tabs: Vec<AttachedTabInfo>,
     last_seen: Instant,
     pending_commands: Vec<Value>,
+    accepts_commands: bool, // the Tampermonkey script reports its tabs but runs no command
     stream_id: u64,
     push_tx: Option<mpsc::UnboundedSender<Value>>,
-}
+    }
+
+    /// The command reached the browser but nothing says whether it ran: never send it again by itself.
+    #[derive(Debug)]
+    struct UnknownOutcome(String);
+
+    impl std::fmt::Display for UnknownOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+    }
+
+    impl std::error::Error for UnknownOutcome {}
+
+    pub(crate) fn is_unknown_outcome(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<UnknownOutcome>().is_some()
+    }
 
 impl ExtensionClientState {
     fn has_live_stream(&self) -> bool {
@@ -3875,6 +4132,21 @@ impl ExtensionClientState {
 
     fn is_alive(&self, now: Instant) -> bool {
         self.has_live_stream() || now.duration_since(self.last_seen) < EXT_CLIENT_TTL
+    }
+
+    /// Hands a command over now, or keeps it for the next contact; false when it can do neither.
+    fn deliver(&mut self, cmd: Value) -> bool {
+        if let Some(ref tx) = self.push_tx {
+            if tx.send(cmd.clone()).is_ok() {
+                return true;
+            }
+            self.push_tx = None;
+        }
+        if self.pending_commands.len() >= 32 {
+            return false;
+        }
+        self.pending_commands.push(cmd);
+        true
     }
 }
 
@@ -3886,7 +4158,7 @@ pub struct AiStudioManager {
     ext_pending_replies: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<Result<Value>>>>>,
     ext_seq: Arc<AtomicU64>,
     ext_mcp_bridge: Arc<tokio::sync::Mutex<LocalMcpBridge>>,
-    watcher_stop: Arc<Mutex<Option<Arc<Notify>>>>,
+    watcher_stop: Arc<Mutex<Option<Arc<StopSignal>>>>,
     failed_backoff: Arc<Mutex<HashMap<String, Instant>>>,
     total_calls: Arc<AtomicU64>,
 }
@@ -3945,7 +4217,6 @@ pub(crate) fn select_reconnect_cdp_endpoint(
     found: &[CdpEndpoint],
     current_ep: &CdpEndpoint,
     family_for_task: &str,
-    selected_browser: &str,
     is_owned_by_other: impl Fn(&CdpEndpoint) -> bool,
 ) -> Option<CdpEndpoint> {
     let available: Vec<&CdpEndpoint> = found
@@ -3959,10 +4230,9 @@ pub(crate) fn select_reconnect_cdp_endpoint(
                 || (current_ep.port > 0 && e.port == current_ep.port)
         })
         .or_else(|| {
-            available.iter().find(|e| {
-                normalize_browser_family(&e.browser) == family_for_task
-                    || endpoint_matches_browser(e, selected_browser)
-            })
+            available
+                .iter()
+                .find(|e| normalize_browser_family(&e.browser) == family_for_task)
         })
         .copied()
         .cloned()
@@ -4205,9 +4475,11 @@ impl AiStudioManager {
                 tabs: Vec::new(),
                 last_seen: now,
                 pending_commands: Vec::new(),
+                accepts_commands: true,
                 stream_id,
                 push_tx: None,
-            });
+                });
+                entry.accepts_commands = true;
         entry.browser = br;
         entry.family = fam;
         if !ver.is_empty() {
@@ -4248,14 +4520,14 @@ impl AiStudioManager {
         let raw = target.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
         if let Some(t) = raw {
             let bare = t.strip_prefix("ext:").unwrap_or(t);
-            if map.contains_key(bare) {
-                return Some(bare.to_string());
+            if let Some(c) = map.get(bare) {
+                return c.accepts_commands.then(|| bare.to_string());
             }
             let fam = normalize_browser_family(bare);
             if !fam.is_empty() && fam != "auto" {
                 if let Some((k, _)) = map
                     .iter()
-                    .filter(|(_, c)| c.family == fam)
+                    .filter(|(_, c)| c.family == fam && c.accepts_commands)
                     .max_by_key(|(_, c)| (c.has_live_stream(), c.last_seen))
                 {
                     return Some(k.clone());
@@ -4265,6 +4537,7 @@ impl AiStudioManager {
             return None;
         }
         map.iter()
+            .filter(|(_, c)| c.accepts_commands)
             .max_by_key(|(_, c)| (c.has_live_stream(), c.last_seen))
             .map(|(k, _)| k.clone())
     }
@@ -4273,23 +4546,10 @@ impl AiStudioManager {
         let now = Instant::now();
         let mut map = self.ext_clients.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, c| c.is_alive(now));
-        let Some(k) = Self::pick_extension_client_key(&map, preferred_browser) else {
-            return false;
-        };
-        if let Some(c) = map.get_mut(&k) {
-            if let Some(ref tx) = c.push_tx {
-                if tx.send(cmd.clone()).is_ok() {
-                    return true;
-                }
-                c.push_tx = None;
-            }
-            if c.pending_commands.len() < 32 {
-                c.pending_commands.push(cmd);
-            }
-            return true;
+        Self::pick_extension_client_key(&map, preferred_browser)
+            .and_then(|k| map.get_mut(&k))
+            .is_some_and(|c| c.deliver(cmd))
         }
-        false
-    }
 
     pub async fn send_extension_command(
         &self,
@@ -4309,34 +4569,20 @@ impl AiStudioManager {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(req_id.clone(), tx_reply);
         }
-        let sent_live = {
+        let sent = {
             let now = Instant::now();
             let mut map = self.ext_clients.lock().unwrap_or_else(|e| e.into_inner());
             map.retain(|_, c| c.is_alive(now));
             let picked = Self::pick_extension_client_key(&map, target);
             match picked.and_then(|k| map.get_mut(&k)) {
-                Some(c) => {
-                    if let Some(ref ptx) = c.push_tx {
-                        if ptx.send(cmd.clone()).is_ok() {
-                            Ok(true)
-                        } else {
-                            c.push_tx = None;
-                            if c.pending_commands.len() < 32 {
-                                c.pending_commands.push(cmd);
-                            }
-                            Ok(false)
-                        }
-                    } else {
-                        if c.pending_commands.len() < 32 {
-                            c.pending_commands.push(cmd);
-                        }
-                        Ok(false)
-                    }
-                }
+                Some(c) => c
+                    .deliver(cmd)
+                    .then_some(())
+                    .ok_or_else(|| anyhow!("The browser extension has too many waiting commands: nothing was done.")),
                 None => Err(anyhow!("No connected rebound-mcp browser extension client.")),
             }
         };
-        if let Err(e) = sent_live {
+        if let Err(e) = sent {
             self.ext_pending_replies
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -4346,25 +4592,36 @@ impl AiStudioManager {
         let eff_timeout = timeout.clamp(Duration::from_millis(500), Duration::from_secs(30));
         match tokio::time::timeout(eff_timeout, rx_reply).await {
             Ok(Ok(res)) => res,
-            Ok(Err(_)) => {
+            _ => {
                 self.ext_pending_replies
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&req_id);
-                bail!("Extension command channel closed before reply.")
-            }
-            Err(_) => {
-                self.ext_pending_replies
+                // Still waiting here: withdrawn, so that it cannot run later.
+                let withdrawn = self
+                    .ext_clients
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .remove(&req_id);
-                bail!(
-                    "Timed out after {}ms waiting for browser extension reply.",
+                    .values_mut()
+                    .any(|c| {
+                        let before = c.pending_commands.len();
+                        c.pending_commands.retain(|q| q["id"] != req_id.as_str());
+                        c.pending_commands.len() != before
+                    });
+                if withdrawn {
+                    bail!(
+                        "The browser extension could not be reached within {}ms: nothing was done.",
+                        eff_timeout.as_millis()
+                    );
+                }
+                Err(UnknownOutcome(format!(
+                    "State unknown: the browser extension got the command but did not answer within {}ms. Check the tab before trying again.",
                     eff_timeout.as_millis()
-                )
+                ))
+                .into())
             }
-        }
-    }
+            }
+            }
 
     pub fn resolve_extension_reply(&self, payload: Value) -> Value {
         let req_id = payload
@@ -4454,6 +4711,11 @@ impl AiStudioManager {
             })
             .unwrap_or_default();
 
+        // Scripts installed before this flag existed are known by their id.
+        let accepts_commands = payload["acceptsCommands"]
+            .as_bool()
+            .unwrap_or(!client_id.starts_with("tm_"));
+
         let commands: Vec<Value> = {
             let now = Instant::now();
             let mut map = self.ext_clients.lock().unwrap_or_else(|e| e.into_inner());
@@ -4468,9 +4730,11 @@ impl AiStudioManager {
                     tabs: Vec::new(),
                     last_seen: now,
                     pending_commands: Vec::new(),
+                    accepts_commands,
                     stream_id: 0,
                     push_tx: None,
-                });
+                    });
+                    entry.accepts_commands = accepts_commands;
             entry.browser = browser;
             entry.family = family;
             entry.version = version;
@@ -4480,6 +4744,8 @@ impl AiStudioManager {
         };
 
         let live_recs = LocalMcpBridge::list_live_admin_records();
+        let names: HashMap<u16, String> =
+            live_recs.iter().map(|r| r.port).zip(display_names(&live_recs)).collect();
         let mut dash_set: tokio::task::JoinSet<(AdminRecord, Option<String>)> = tokio::task::JoinSet::new();
         for rec in live_recs {
             let c = client.clone();
@@ -4508,12 +4774,7 @@ impl AiStudioManager {
             let Ok((rec, Some(local_url))) = joined else {
                 continue;
             };
-            let name = Path::new(&rec.project)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("project")
-                .to_string();
+            let name = names.get(&rec.port).cloned().unwrap_or_else(|| folder_name(&rec.project));
             let (icon_url, has_custom_icon) =
                 crate::icon::project_icon_data_url_with_flag(Path::new(&rec.project));
             projects.push(json!({
@@ -4738,6 +4999,8 @@ impl AiStudioManager {
             | "SYNC_BUILD_FILES"
             | "LIST_PROJECT_FILES"
             | "GET_HANDOFF_SNAPSHOT"
+            | "BUILD_CONTEXT_PACK"
+            | "GET_LATEST_STUDIO_MEDIA"
             | "BUILD_ONESHOT_PACK" => {
                 let tab_sid = msg
                     .get("tabSessionId")
@@ -4908,30 +5171,23 @@ impl AiStudioManager {
         None
     }
 
-    fn pick_active_ctrl_tx(&self, preferred_browser: Option<&str>) -> Option<mpsc::UnboundedSender<CdpControlCmd>> {
-        let pref_fam = preferred_browser
+    /// Connected browser that will receive a command: the preferred one, else the first by name.
+    fn pick_active_slot(&self, preferred_browser: Option<&str>) -> Option<BrowserConnSlot> {
+        let pref = preferred_browser
             .map(normalize_browser_family)
             .filter(|f| !f.is_empty() && f != "auto");
         let map = self.connections.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(fam) = pref_fam {
-            for slot in map.values() {
-                if slot.family == fam {
-                    if let Some(tx) = slot.ctrl_tx.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-                        return Some(tx);
-                    }
-                }
-            }
-        }
-        let mut keys: Vec<String> = map.keys().cloned().collect();
-        keys.sort();
-        for k in keys {
-            if let Some(slot) = map.get(&k) {
-                if let Some(tx) = slot.ctrl_tx.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-                    return Some(tx);
-                }
-            }
-        }
-        None
+        let mut ready: Vec<&BrowserConnSlot> = map
+            .values()
+            .filter(|s| s.ctrl_tx.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+            .collect();
+        ready.sort_by_key(|s| (pref.as_ref() != Some(&s.family), s.key.clone()));
+        ready.first().map(|s| (*s).clone())
+    }
+
+    fn pick_active_ctrl_tx(&self, preferred_browser: Option<&str>) -> Option<mpsc::UnboundedSender<CdpControlCmd>> {
+        self.pick_active_slot(preferred_browser)
+            .and_then(|s| s.ctrl_tx.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
     fn active_cdp_ports(&self) -> HashSet<u16> {
@@ -5258,62 +5514,39 @@ impl AiStudioManager {
         })
     }
 
+    /// `/u/N` of the first Google tab of the browser that will open the new one (empty: main account).
+    /// Never read from another browser: its accounts are numbered differently.
     fn active_google_account_prefix(&self, preferred_browser: Option<&str>) -> String {
-        let pref_fam = preferred_browser
-            .map(normalize_browser_family)
-            .filter(|f| !f.is_empty() && f != "auto");
-        let extract_from_status = |st: &AiStudioStatus| -> String {
-            let a = extract_google_account_prefix(&st.tab_url);
-            if !a.is_empty() {
-                return a;
-            }
-            for tab in &st.attached_tab_list {
-                let t = extract_google_account_prefix(&tab.url);
-                if !t.is_empty() {
-                    return t;
-                }
-            }
-            String::new()
-        };
-        let map = self.connections.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref fam) = pref_fam {
-            for slot in map.values() {
-                if slot.family == *fam {
-                    let st = slot.status.lock().unwrap_or_else(|e| e.into_inner());
-                    let hit = extract_from_status(&st);
-                    if !hit.is_empty() {
-                        return hit;
-                    }
-                }
-            }
-        }
-        let mut keys: Vec<String> = map.keys().cloned().collect();
-        keys.sort();
-        for k in keys {
-            if let Some(slot) = map.get(&k) {
-                let st = slot.status.lock().unwrap_or_else(|e| e.into_inner());
-                let hit = extract_from_status(&st);
-                if !hit.is_empty() {
-                    return hit;
-                }
-            }
-        }
-        drop(map);
-        let st = self.status.lock().unwrap_or_else(|e| e.into_inner());
-        extract_from_status(&st)
+        let status = self
+            .pick_active_slot(preferred_browser)
+            .map(|s| s.status)
+            .unwrap_or_else(|| self.status.clone());
+        let st = status.lock().unwrap_or_else(|e| e.into_inner());
+        first_google_account_prefix(std::iter::once(&st.tab_url).chain(st.attached_tab_list.iter().map(|t| &t.url)))
+    }
+
+    /// Same, for the browser whose extension will open the tab.
+    fn extension_google_account_prefix(&self, target: Option<&str>) -> String {
+        let map = self.ext_clients.lock().unwrap_or_else(|e| e.into_inner());
+        Self::pick_extension_client_key(&map, target)
+            .and_then(|k| map.get(&k))
+            .map(|c| first_google_account_prefix(c.tabs.iter().map(|t| &t.url)))
+            .unwrap_or_default()
     }
 
     pub async fn open_surface_tab(&self, surface: &str, seed_prompt: Option<String>) -> Result<Value> {
         let selected = self.status.lock().unwrap_or_else(|e| e.into_inner()).selected_browser.clone();
-        let acct_prefix = self.active_google_account_prefix(Some(&selected));
-        let url = build_aistudio_surface_url(surface, &acct_prefix, None);
         let sel_fam = normalize_browser_family(&selected);
         let has_specific_selection = !sel_fam.is_empty() && sel_fam != "auto";
 
         // 1. If the user selected a specific browser, honor it strictly across extension OR CDP
         //    before ever falling back to another connected browser.
         let try_ext_for = |target: Option<String>| {
-            let url_c = url.clone();
+            let url_c = build_aistudio_surface_url(
+                surface,
+                &self.extension_google_account_prefix(target.as_deref()),
+                None,
+            );
             let seed_c = seed_prompt.clone();
             async move {
                 let t_ref = target.as_deref();
@@ -5324,18 +5557,20 @@ impl AiStudioManager {
                         "active": true,
                         "seedPrompt": seed_c,
                     });
-                    if let Ok(res) = self
-                        .send_extension_command(t_ref, cmd, Duration::from_secs(4))
-                        .await
-                    {
-                        return Some(json!({
-                            "ok": true,
-                            "transport": "extension",
-                            "url": url_c,
-                            "targetId": res.get("targetId").cloned().unwrap_or(Value::Null),
-                        }));
+                    match self.send_extension_command(t_ref, cmd, Duration::from_secs(4)).await {
+                        Ok(res) => {
+                            return Some(Ok(json!({
+                                "ok": true,
+                                "transport": "extension",
+                                "url": url_c,
+                                "targetId": res.get("targetId").cloned().unwrap_or(Value::Null),
+                            })));
+                        }
+                        // Perhaps already open: another try could open it twice.
+                        Err(e) if is_unknown_outcome(&e) => return Some(Err(e)),
+                        Err(_) => {}
                     }
-                }
+                    }
                 if self.enqueue_extension_command(
                     t_ref,
                     json!({
@@ -5345,7 +5580,7 @@ impl AiStudioManager {
                         "seedPrompt": seed_c,
                     }),
                 ) {
-                    return Some(json!({ "ok": true, "transport": "extension", "url": url_c }));
+                    return Some(Ok(json!({ "ok": true, "transport": "extension", "url": url_c })));
                 }
                 None
             }
@@ -5353,8 +5588,8 @@ impl AiStudioManager {
 
         let selected_cdp_tx = if has_specific_selection {
             if self.has_live_extension_for_family(&selected) {
-                if let Some(ok_val) = try_ext_for(Some(selected.clone())).await {
-                    return Ok(ok_val);
+                if let Some(res) = try_ext_for(Some(selected.clone())).await {
+                    return res;
                 }
             }
             self.pick_active_ctrl_tx_strict(&sel_fam)
@@ -5365,8 +5600,8 @@ impl AiStudioManager {
         // 2. When no specific browser was selected (or it has neither extension nor CDP connected),
         //    allow fallback to any live extension client.
         if selected_cdp_tx.is_none() && self.has_live_extension_for_family("auto") {
-            if let Some(ok_val) = try_ext_for(None).await {
-                return Ok(ok_val);
+            if let Some(res) = try_ext_for(None).await {
+                return res;
             }
         }
 
@@ -5386,18 +5621,15 @@ impl AiStudioManager {
             inject_instructions: true,
             media_task: None,
         });
+        let acct_prefix = self.active_google_account_prefix(Some(&selected));
         tx.send(CdpControlCmd::OpenTab(Box::new(PendingCreateTab {
-            url,
+            url: build_aistudio_surface_url(surface, &acct_prefix, None),
             seed_payload,
-            role: None,
-            project: None,
-            branch: None,
-            task: None,
-            worker_session: None,
             reply: Some(rtx),
+            ..Default::default()
         })))
         .map_err(|_| anyhow!("AI Studio bridge channel closed."))?;
-        match tokio::time::timeout(Duration::from_secs(6), rrx).await {
+        match tokio::time::timeout(OPEN_TAB_TIMEOUT, rrx).await {
             Ok(Ok(res)) => res,
             _ => bail!("Timed out opening AI Studio tab."),
         }
@@ -5426,23 +5658,23 @@ impl AiStudioManager {
         } else {
             Some(prefs.default_profile)
         };
-        Ok(spawn_swarm_via_ctrl(
-            &tx,
-            project_name,
-            project_folder,
-            goal,
+        let req = SwarmRequest {
+            proj_name: project_name.to_string(),
+            proj_folder: project_folder.to_string(),
+            goal: goal.to_string(),
             tasks,
             use_worktrees,
             open_compare,
-            prefs.auto_submit_seed,
-            prof,
-            &acct_prefix,
-            None,
-        )
-        .await)
+            auto_submit: prefs.auto_submit_seed,
+            profile: prof,
+            account_prefix: acct_prefix,
+            ..Default::default()
+        };
+        Ok(req.run(&tx).await)
     }
 
     pub fn stop_swarm(&self) -> Value {
+        note_swarm_stop();
         let mut closed = 0usize;
         let map = self.connections.lock().unwrap_or_else(|e| e.into_inner());
         for slot in map.values() {
@@ -5542,17 +5774,17 @@ impl AiStudioManager {
 
     fn stop_auto_link_watcher(&self) {
         if let Some(n) = self.watcher_stop.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            n.notify_waiters();
-        }
-    }
+            n.cancel();
+            }
+            }
 
-    pub fn ensure_auto_link_watcher(&self) {
+            pub fn ensure_auto_link_watcher(&self) {
         let stop = {
             let mut slot = self.watcher_stop.lock().unwrap_or_else(|e| e.into_inner());
             if slot.is_some() {
                 return;
             }
-            let s = Arc::new(Notify::new());
+            let s = Arc::new(StopSignal::default());
             *slot = Some(s.clone());
             s
         };
@@ -5566,7 +5798,7 @@ impl AiStudioManager {
             let mut tick_count: u64 = 0;
             loop {
                 tokio::select! {
-                    _ = stop.notified() => break,
+                    _ = stop.cancelled() => break,
                     _ = tick.tick() => {}
                 }
                 tick_count = tick_count.wrapping_add(1);
@@ -5613,9 +5845,15 @@ impl AiStudioManager {
                     continue;
                 }
                 let skip_ports = mgr.active_cdp_ports();
-                let endpoints = discover_cdp_endpoints_excluding(None, &skip_ports).await;
+                let endpoints = tokio::select! {
+                    _ = stop.cancelled() => break,
+                    found = discover_cdp_endpoints_excluding(None, &skip_ports) => found,
+                };
                 let now = Instant::now();
                 for ep in endpoints {
+                    if stop.is_cancelled() {
+                        break;
+                    }
                     let fam = normalize_browser_family(&ep.browser);
                     let explicitly_auto_linked = prefs.auto_link_browsers.iter().any(|b| b == &fam);
                     if !should_watcher_attach_endpoint(
@@ -6215,7 +6453,6 @@ impl AiStudioManager {
                         &found,
                         &current_ep,
                         &family_for_task,
-                        &selected_browser,
                         owned_by_other,
                     );
                     if let Some(next_ep) = next_opt {
@@ -6342,6 +6579,7 @@ async fn run_cdp_bridge_loop(
         .await?;
 
     let mut initial_targets: Vec<(String, String, String, CdpTargetKind)> = Vec::new();
+    let mut target_contexts: HashMap<String, String> = HashMap::new(); // every known page -> its browser profile
     let wait_targets_until = Instant::now() + Duration::from_secs(8);
     while Instant::now() < wait_targets_until {
         match tokio::time::timeout(Duration::from_secs(4), ws_rx.next_event()).await {
@@ -6354,6 +6592,10 @@ async fn run_cdp_bridge_loop(
                         if let Some(infos) = v["result"]["targetInfos"].as_array() {
                             for t in infos {
                                 if t["type"].as_str() == Some("page") {
+                                    target_contexts.insert(
+                                        t["targetId"].as_str().unwrap_or("").to_string(),
+                                        t["browserContextId"].as_str().unwrap_or("").to_string(),
+                                    );
                                     let url = t["url"].as_str().unwrap_or("").to_string();
                                     if let Some(kind) = classify_cdp_target_url(&url) {
                                         let tid = t["targetId"].as_str().unwrap_or("").to_string();
@@ -6607,7 +6849,13 @@ async fn run_cdp_bridge_loop(
     }
 
     let mut pending_creates: HashMap<u64, PendingCreateTab> = HashMap::new();
+    let mut pending_siblings: Vec<PendingCreateTab> = Vec::new(); // tabs asked by a click in their opener
+    let mut cancelled_creates: HashSet<u64> = HashSet::new(); // asked before a Swarm stop, to close when they open
     let mut pending_eval_replies: HashMap<u64, (String, String, bool)> = HashMap::new(); // eval_id -> (session_id, req_id, is_fallback)
+    // sessionId -> execution context id -> (origin, uniqueId): who is calling the binding
+    let mut session_contexts: HashMap<String, HashMap<i64, (String, String)>> = HashMap::new();
+    let mut left_site_sessions: HashSet<String> = HashSet::new(); // detached by us, not by the browser
+    let mut delivered_seeds: HashMap<String, SeedTabPayload> = HashMap::new(); // targetId -> seed, for a tab coming back from a login page
     struct PendingRawEntry {
         wait_for_event: Option<(String, String)>, // (session_id, event_method)
         result: Option<Value>,
@@ -6644,6 +6892,49 @@ async fn run_cdp_bridge_loop(
     let mut pending_rescan_id: Option<u64> = None;
     let mut pending_rescan_sent_at: Option<Instant> = None;
 
+    // A tab that left the supported sites loses the bridge at once. Its worker session and its
+    // undelivered seed wait for its return (login pages redirect away and back).
+    macro_rules! detach_left_tab {
+        ($tid:expr) => {{
+            let gone: Vec<String> = attached_sessions
+                .iter()
+                .filter(|(_, t)| **t == $tid)
+                .map(|(s, _)| s.clone())
+                .collect();
+            for sid in gone {
+                attached_sessions.remove(&sid);
+                attached_tab_meta.remove(&sid);
+                session_kinds.remove(&sid);
+                session_verified.remove(&sid);
+                session_last_reinject.remove(&sid);
+                session_contexts.remove(&sid);
+                attached_targets.remove(&$tid);
+                if let Some((pid, msid)) = tab_session_overrides
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&sid)
+                {
+                    let murl = swarm_cleanup_sessions
+                        .iter()
+                        .find(|(_, s)| *s == msid)
+                        .map(|(u, _)| u.clone())
+                        .unwrap_or_default();
+                    pending_worker_sessions.insert($tid.clone(), (pid, msid, murl));
+                }
+                if let Some(seed) = delivered_seeds.get(&$tid) {
+                    pending_seed_payloads.insert($tid.clone(), seed.clone());
+                }
+                left_site_sessions.insert(sid.clone());
+                let det = json!({ "id": next_id(), "method": "Target.detachFromTarget", "params": { "sessionId": sid } });
+                let _ = ws_tx.send_text(&det.to_string()).await;
+                let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+                st.attached_tabs = attached_sessions.len();
+                st.verified_tabs = session_verified.values().filter(|&&ok| ok).count();
+                st.attached_tab_list = attached_tab_meta.values().cloned().collect();
+            }
+        }};
+    }
+
     loop {
         tokio::select! {
             _ = stop.cancelled() => {
@@ -6654,6 +6945,13 @@ async fn run_cdp_bridge_loop(
                 bg_tick_count = bg_tick_count.wrapping_add(1);
                 // Prune any timed-out / abandoned shared CDP proxy requests
                 pending_raw_cmds.retain(|_, entry| !entry.reply.is_closed());
+                for i in (0..pending_siblings.len()).rev() {
+                    if pending_siblings[i].clicked_at.is_some_and(|t| t.elapsed() > Duration::from_secs(4)) {
+                        if let Some(tx) = pending_siblings.remove(i).reply {
+                            let _ = tx.send(Err(anyhow!("The browser did not open the tab in the same profile: nothing was sent.")));
+                        }
+                    }
+                }
                 if pending_rescan_id.is_some()
                     && pending_rescan_sent_at
                         .map(|t| t.elapsed() >= Duration::from_secs(12))
@@ -6706,14 +7004,40 @@ async fn run_cdp_bridge_loop(
             }
             Some(ctrl_cmd) = ctrl_rx.recv() => {
                 match ctrl_cmd {
-                    CdpControlCmd::OpenTab(req_tab) => {
+                    CdpControlCmd::OpenTab(mut req_tab) => {
+                        let profile_of = |sid: &str| {
+                            attached_sessions.get(sid).and_then(|t| target_contexts.get(t)).cloned().unwrap_or_default()
+                        };
+                        if req_tab.opener.is_empty() {
+                            // Asked by the app: the profile is known only when all the tabs share one.
+                            let mut by_profile: HashMap<String, String> = HashMap::new();
+                            for sid in attached_sessions.keys() {
+                                by_profile.insert(profile_of(sid), sid.clone());
+                            }
+                            by_profile.remove("");
+                            if by_profile.len() > 1 && req_tab.seed_payload.is_some() {
+                                if let Some(tx) = req_tab.reply.take() {
+                                    let _ = tx.send(Err(anyhow!(
+                                        "Several browser profiles are connected: open it from the rebound-mcp panel of the right tab."
+                                    )));
+                                }
+                                continue;
+                            }
+                            if by_profile.len() == 1 {
+                                req_tab.opener = by_profile.into_values().next().unwrap_or_default();
+                            }
+                        }
+                        req_tab.profile_ctx = profile_of(&req_tab.opener);
                         let cid = next_id();
-                        let url = req_tab.url.clone();
+                        let mut params = json!({ "url": req_tab.url });
+                        if !req_tab.profile_ctx.is_empty() {
+                            params["browserContextId"] = json!(req_tab.profile_ctx);
+                        }
                         pending_creates.insert(cid, *req_tab);
                         let req = json!({
                             "id": cid,
                             "method": "Target.createTarget",
-                            "params": { "url": url }
+                            "params": params
                         });
                         if ws_tx.send_text(&req.to_string()).await.is_err() {
                             if let Some(pc) = pending_creates.remove(&cid) {
@@ -6757,6 +7081,9 @@ async fn run_cdp_bridge_loop(
                         }
                     }
                     CdpControlCmd::CloseSwarmTabs => {
+                        pending_siblings.retain(|pc| pc.role.is_none());
+                        cancelled_creates
+                            .extend(pending_creates.iter().filter(|(_, pc)| pc.role.is_some()).map(|(id, _)| *id));
                         let targets: Vec<String> = swarm_target_ids.drain().collect();
                         for tid in targets {
                             let close_req = json!({
@@ -6769,6 +7096,7 @@ async fn run_cdp_bridge_loop(
                         if let Ok(mut map) = tab_session_overrides.lock() {
                             map.clear();
                         }
+                        pending_worker_sessions.clear();
                         let to_close: Vec<(String, String)> = std::mem::take(&mut swarm_cleanup_sessions);
                         if !to_close.is_empty() {
                             tokio::spawn(async move {
@@ -6876,7 +7204,28 @@ async fn run_cdp_bridge_loop(
                     }
                     Ok(WsEvent::Closed) | Err(_) => break,
                     Ok(WsEvent::Text(raw)) => {
-                        let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue; };
+                        let Ok(mut v) = serde_json::from_str::<Value>(&raw) else { continue; };
+
+                        // A tab opened by our click in its opener: from here on, the same as a created one.
+                        let info = &v["params"]["targetInfo"];
+                        let new_tid = info["targetId"].as_str().unwrap_or("").to_string();
+                        if info["type"] == "page" && !new_tid.is_empty() {
+                            let sibling = pending_siblings.iter().position(|pc| {
+                                let kind = classify_cdp_target_url(&pc.url);
+                                info["browserContextId"] == pc.profile_ctx.as_str()
+                                    && !target_contexts.contains_key(&new_tid)
+                                    && kind.is_some()
+                                    && kind == classify_cdp_target_url(info["url"].as_str().unwrap_or(""))
+                            });
+                            if let Some(i) = sibling {
+                                target_contexts.insert(new_tid.clone(), pending_siblings[i].profile_ctx.clone());
+                                let cid = next_id();
+                                pending_creates.insert(cid, pending_siblings.remove(i));
+                                v = json!({ "id": cid, "result": { "targetId": new_tid } });
+                            } else if pending_siblings.is_empty() {
+                                target_contexts.insert(new_tid, info["browserContextId"].as_str().unwrap_or("").to_string());
+                            }
+                        }
 
                         // Handle async replies for Target.getTargets rescans, Target.createTarget & Target.attachToTarget
                         if let Some(resp_id) = v.get("id").and_then(|x| x.as_u64()) {
@@ -6895,8 +7244,15 @@ async fn run_cdp_bridge_loop(
                                             continue;
                                         }
                                         live_page_tids.insert(tid.clone());
+                                        target_contexts.insert(
+                                            tid.clone(),
+                                            info["browserContextId"].as_str().unwrap_or("").to_string(),
+                                        );
                                         let url = info["url"].as_str().unwrap_or("").to_string();
                                         let Some(kind) = classify_cdp_target_url(&url) else {
+                                            if has_left_supported_site(&url) {
+                                                detach_left_tab!(tid);
+                                            }
                                             continue;
                                         };
                                         let title = info["title"]
@@ -6968,8 +7324,36 @@ async fn run_cdp_bridge_loop(
                                 }
                                 continue;
                             }
-                            if let Some(pc) = pending_creates.remove(&resp_id) {
+                            if let Some(mut pc) = pending_creates.remove(&resp_id) {
                                 let tid = v["result"]["targetId"].as_str().unwrap_or("").to_string();
+                                if cancelled_creates.remove(&resp_id) {
+                                    if !tid.is_empty() {
+                                        let close = json!({ "id": next_id(), "method": "Target.closeTarget", "params": { "targetId": tid } });
+                                        let _ = ws_tx.send_text(&close.to_string()).await;
+                                    }
+                                    if let Some(tx) = pc.reply {
+                                        let _ = tx.send(Err(anyhow!("Swarm stopped.")));
+                                    }
+                                    continue;
+                                }
+                                // Browsers may refuse the profile of an everyday window here; a link opened
+                                // by the page itself stays in it.
+                                if tid.is_empty() && !pc.profile_ctx.is_empty() && attached_sessions.contains_key(&pc.opener) {
+                                    let click = json!({
+                                        "id": next_id(),
+                                        "sessionId": pc.opener,
+                                        "method": "Runtime.evaluate",
+                                        "params": {
+                                            "expression": crate::web_agent_sessions::js_open_sibling_tab_script(&pc.url, true),
+                                            "returnByValue": true,
+                                            "userGesture": true
+                                        }
+                                    });
+                                    pc.clicked_at = Some(Instant::now());
+                                    pending_siblings.push(pc);
+                                    let _ = ws_tx.send_text(&click.to_string()).await;
+                                    continue;
+                                }
                                 if tid.is_empty() {
                                     if let Some(tx) = pc.reply {
                                         let _ = tx.send(Err(anyhow!("Browser did not return targetId for new tab.")));
@@ -7022,7 +7406,9 @@ async fn run_cdp_bridge_loop(
                                         if let Ok(mut map) = tab_session_overrides.lock() {
                                             map.insert(sid.to_string(), (pid, msid.clone()));
                                         }
-                                        swarm_cleanup_sessions.push((murl, msid));
+                                        if !murl.is_empty() && !swarm_cleanup_sessions.iter().any(|(_, s)| *s == msid) {
+                                            swarm_cleanup_sessions.push((murl, msid));
+                                        }
                                     }
                                     attached_tab_meta.insert(
                                         sid.to_string(),
@@ -7046,6 +7432,7 @@ async fn run_cdp_bridge_loop(
                                     let final_script = if let Some(seed) = pending_seed_payloads.remove(&tid) {
                                         let seed_js = serde_json::to_string(&seed.prompt).unwrap_or_else(|_| "\"\"".to_string());
                                         let payload_js = serde_json::to_string(&seed).unwrap_or_else(|_| "null".to_string());
+                                        delivered_seeds.insert(tid.clone(), seed.clone());
                                         format!("window.__reboundPendingSeedPrompt = {seed_js};\nwindow.__reboundPendingSeedPayload = {payload_js};\n{target_script}")
                                     } else {
                                         target_script.clone()
@@ -7195,7 +7582,12 @@ async fn run_cdp_bridge_loop(
                                 } else {
                                     None
                                 };
-                                if let Some(detail) = err_detail {
+                                // The document that asked is gone: nobody is left to answer.
+                                let asker_gone = v
+                                    .pointer("/error/message")
+                                    .and_then(|m| m.as_str())
+                                    .is_some_and(|m| m.to_ascii_lowercase().contains("context"));
+                                if let Some(detail) = err_detail.filter(|_| !asker_gone) {
                                     if !is_fallback && !eval_req_id.is_empty() {
                                         let fb_id = next_id();
                                         pending_eval_replies.insert(fb_id, (eval_sid.clone(), eval_req_id.clone(), true));
@@ -7390,6 +7782,9 @@ async fn run_cdp_bridge_loop(
                                 }
                                 let url = info["url"].as_str().unwrap_or("").to_string();
                                 let tid = info["targetId"].as_str().unwrap_or("").to_string();
+                                if has_left_supported_site(&url) {
+                                    detach_left_tab!(tid);
+                                }
                                 if let Some(kind) = classify_cdp_target_url(&url) {
                                     let default_title = match kind {
                                         CdpTargetKind::AiStudio => "Google AI Studio",
@@ -7453,8 +7848,27 @@ async fn run_cdp_bridge_loop(
                             }
                             continue;
                         }
+                        if method == "Runtime.executionContextsCleared" || method == "Runtime.executionContextDestroyed" {
+                            let ev_sid = v.get("sessionId").and_then(|s| s.as_str()).unwrap_or("");
+                            if method == "Runtime.executionContextsCleared" {
+                                session_contexts.remove(ev_sid);
+                            } else if let Some(map) = session_contexts.get_mut(ev_sid) {
+                                map.remove(&v["params"]["executionContextId"].as_i64().unwrap_or(0));
+                            }
+                            continue;
+                        }
                         if method == "Runtime.executionContextCreated" {
                             let ev_sid = v.get("sessionId").and_then(|s| s.as_str()).unwrap_or("");
+                            if attached_sessions.contains_key(ev_sid) {
+                                let ctx = &v["params"]["context"];
+                                session_contexts.entry(ev_sid.to_string()).or_default().insert(
+                                    ctx["id"].as_i64().unwrap_or(0),
+                                    (
+                                        ctx["origin"].as_str().unwrap_or("").to_string(),
+                                        ctx["uniqueId"].as_str().unwrap_or("").to_string(),
+                                    ),
+                                );
+                            }
                             let is_default = v
                                 .pointer("/params/context/auxData/isDefault")
                                 .and_then(|b| b.as_bool())
@@ -7494,6 +7908,9 @@ async fn run_cdp_bridge_loop(
                             if let Some(tid) = v["params"]["targetId"].as_str().filter(|s| !s.is_empty()) {
                                 attached_targets.remove(tid);
                                 swarm_target_ids.remove(tid);
+                                delivered_seeds.remove(tid);
+                                target_contexts.remove(tid);
+                                pending_worker_sessions.remove(tid);
                                 let dead_sids: Vec<String> = attached_sessions
                                     .iter()
                                     .filter(|(_, t)| t.as_str() == tid)
@@ -7501,6 +7918,7 @@ async fn run_cdp_bridge_loop(
                                     .collect();
                                 if !dead_sids.is_empty() {
                                     for sid in dead_sids {
+                                        session_contexts.remove(&sid);
                                         attached_sessions.remove(&sid);
                                         attached_tab_meta.remove(&sid);
                                         session_kinds.remove(&sid);
@@ -7532,6 +7950,8 @@ async fn run_cdp_bridge_loop(
                                 if let Ok(mut map) = tab_session_overrides.lock() {
                                     map.remove(sid);
                                 }
+                                session_contexts.remove(sid);
+                                let left_site = left_site_sessions.remove(sid);
                                 let sid_owned = sid.to_string();
                                 let b_clean = bridge.clone();
                                 tokio::spawn(async move {
@@ -7550,7 +7970,7 @@ async fn run_cdp_bridge_loop(
                                     st.attached_tab_list = attached_tab_meta.values().cloned().collect();
                                     st.swarm_workers.retain(|w| w.target_id != tid);
                                 }
-                                if !persistent && attached_sessions.is_empty() {
+                                if !persistent && !left_site && attached_sessions.is_empty() {
                                     break;
                                 }
                             }
@@ -7565,7 +7985,23 @@ async fn run_cdp_bridge_loop(
                                 .filter(|s| !s.is_empty())
                                 .unwrap_or(first_session_id.as_str())
                                 .to_string();
-                            let payload_str = v["params"]["payload"].as_str().unwrap_or("");
+                                // The binding exists in every frame of the tab: only a document of a
+                                // supported site may use it.
+                                let caller = v["params"]["executionContextId"]
+                                .as_i64()
+                                .and_then(|id| session_contexts.get(&ev_sid)?.get(&id))
+                                .filter(|(origin, _)| classify_cdp_target_url(origin).is_some());
+                                let Some(reply_ctx) = caller
+                                .filter(|_| attached_sessions.contains_key(&ev_sid))
+                                .map(|(_, unique)| unique.clone())
+                                else {
+                                crate::debug_log::warn(
+                                    "aistudio.binding",
+                                    format!("[{}] refused a bridge call from a page outside the supported sites", ep.browser),
+                                );
+                                continue;
+                                };
+                                let payload_str = v["params"]["payload"].as_str().unwrap_or("");
                             if let Ok(req) = serde_json::from_str::<Value>(payload_str) {
                                 let req_id = req["id"].as_str().unwrap_or("").to_string();
                                 let msg = req["msg"].clone();
@@ -7577,17 +8013,7 @@ async fn run_cdp_bridge_loop(
                                         let eval_id = next_id();
                                         tokio::spawn(async move {
                                             tokio::time::sleep(Duration::from_millis(ms)).await;
-                                            let id_js = serde_json::to_string(&req_id).unwrap_or_else(|_| "\"\"".to_string());
-                                            let expr = format!(
-                                                "window.__reboundCdpReply && window.__reboundCdpReply({id_js}, {{\"ok\":true}});"
-                                            );
-                                            let cmd = json!({
-                                                "id": eval_id,
-                                                "sessionId": ev_sid,
-                                                "method": "Runtime.evaluate",
-                                                "params": { "expression": expr, "silent": true }
-                                            });
-                                            let _ = tx.send(cmd.to_string());
+                                            let _ = tx.send(cdp_reply_cmd(eval_id, &ev_sid, &reply_ctx, &req_id, &json!({ "ok": true })));
                                         });
                                         continue;
                                     }
@@ -7605,17 +8031,7 @@ async fn run_cdp_bridge_loop(
                                             });
                                             let _ = tx.send(ins_cmd.to_string());
                                             tokio::time::sleep(Duration::from_millis(25)).await;
-                                            let id_js = serde_json::to_string(&req_id).unwrap_or_else(|_| "\"\"".to_string());
-                                            let expr = format!(
-                                                "window.__reboundCdpReply && window.__reboundCdpReply({id_js}, {{\"ok\":true}});"
-                                            );
-                                            let cmd = json!({
-                                                "id": eval_id,
-                                                "sessionId": ev_sid,
-                                                "method": "Runtime.evaluate",
-                                                "params": { "expression": expr, "silent": true }
-                                            });
-                                            let _ = tx.send(cmd.to_string());
+                                            let _ = tx.send(cdp_reply_cmd(eval_id, &ev_sid, &reply_ctx, &req_id, &json!({ "ok": true })));
                                         });
                                         continue;
                                     }
@@ -7660,17 +8076,7 @@ async fn run_cdp_bridge_loop(
                                             let _ = tx.send(key_down.to_string());
                                             let _ = tx.send(key_up.to_string());
                                             tokio::time::sleep(Duration::from_millis(30)).await;
-                                            let id_js = serde_json::to_string(&req_id).unwrap_or_else(|_| "\"\"".to_string());
-                                            let expr = format!(
-                                                "window.__reboundCdpReply && window.__reboundCdpReply({id_js}, {{\"ok\":true}});"
-                                            );
-                                            let cmd = json!({
-                                                "id": eval_id,
-                                                "sessionId": ev_sid,
-                                                "method": "Runtime.evaluate",
-                                                "params": { "expression": expr, "silent": true }
-                                            });
-                                            let _ = tx.send(cmd.to_string());
+                                            let _ = tx.send(cdp_reply_cmd(eval_id, &ev_sid, &reply_ctx, &req_id, &json!({ "ok": true })));
                                         });
                                         continue;
                                     }
@@ -7762,17 +8168,7 @@ async fn run_cdp_bridge_loop(
                                                 let _ = tx.send(up2.to_string());
                                             }
                                             tokio::time::sleep(Duration::from_millis(22)).await;
-                                            let id_js = serde_json::to_string(&req_id).unwrap_or_else(|_| "\"\"".to_string());
-                                            let expr = format!(
-                                                "window.__reboundCdpReply && window.__reboundCdpReply({id_js}, {{\"ok\":true}});"
-                                            );
-                                            let cmd = json!({
-                                                "id": eval_id,
-                                                "sessionId": ev_sid,
-                                                "method": "Runtime.evaluate",
-                                                "params": { "expression": expr, "silent": true }
-                                            });
-                                            let _ = tx.send(cmd.to_string());
+                                            let _ = tx.send(cdp_reply_cmd(eval_id, &ev_sid, &reply_ctx, &req_id, &json!({ "ok": true })));
                                         });
                                         continue;
                                     }
@@ -7800,17 +8196,7 @@ async fn run_cdp_bridge_loop(
                                             });
                                             let _ = tx.send(mv.to_string());
                                             tokio::time::sleep(Duration::from_millis(16)).await;
-                                            let id_js = serde_json::to_string(&req_id).unwrap_or_else(|_| "\"\"".to_string());
-                                            let expr = format!(
-                                                "window.__reboundCdpReply && window.__reboundCdpReply({id_js}, {{\"ok\":true}});"
-                                            );
-                                            let cmd = json!({
-                                                "id": eval_id,
-                                                "sessionId": ev_sid,
-                                                "method": "Runtime.evaluate",
-                                                "params": { "expression": expr, "silent": true }
-                                            });
-                                            let _ = tx.send(cmd.to_string());
+                                            let _ = tx.send(cdp_reply_cmd(eval_id, &ev_sid, &reply_ctx, &req_id, &json!({ "ok": true })));
                                         });
                                         continue;
                                     }
@@ -7840,17 +8226,7 @@ async fn run_cdp_bridge_loop(
                                             });
                                             let _ = tx.send(wheel.to_string());
                                             tokio::time::sleep(Duration::from_millis(24)).await;
-                                            let id_js = serde_json::to_string(&req_id).unwrap_or_else(|_| "\"\"".to_string());
-                                            let expr = format!(
-                                                "window.__reboundCdpReply && window.__reboundCdpReply({id_js}, {{\"ok\":true}});"
-                                            );
-                                            let cmd = json!({
-                                                "id": eval_id,
-                                                "sessionId": ev_sid,
-                                                "method": "Runtime.evaluate",
-                                                "params": { "expression": expr, "silent": true }
-                                            });
-                                            let _ = tx.send(cmd.to_string());
+                                            let _ = tx.send(cdp_reply_cmd(eval_id, &ev_sid, &reply_ctx, &req_id, &json!({ "ok": true })));
                                         });
                                         continue;
                                     }
@@ -7912,17 +8288,7 @@ async fn run_cdp_bridge_loop(
                                             let _ = tx.send(key_down.to_string());
                                             let _ = tx.send(key_up.to_string());
                                             tokio::time::sleep(Duration::from_millis(24)).await;
-                                            let id_js = serde_json::to_string(&req_id).unwrap_or_else(|_| "\"\"".to_string());
-                                            let expr = format!(
-                                                "window.__reboundCdpReply && window.__reboundCdpReply({id_js}, {{\"ok\":true}});"
-                                            );
-                                            let cmd = json!({
-                                                "id": eval_id,
-                                                "sessionId": ev_sid,
-                                                "method": "Runtime.evaluate",
-                                                "params": { "expression": expr, "silent": true }
-                                            });
-                                            let _ = tx.send(cmd.to_string());
+                                            let _ = tx.send(cdp_reply_cmd(eval_id, &ev_sid, &reply_ctx, &req_id, &json!({ "ok": true })));
                                         });
                                         continue;
                                     }
@@ -8063,20 +8429,9 @@ async fn run_cdp_bridge_loop(
                                         } else if msg_kind == "EXECUTE_CALLS" {
                                             execute_calls_concurrent(b, ev_sid.clone(), msg).await
                                         } else {
-                                            b.lock().await.handle_ui_msg_for_tab(&ev_sid, &msg).await
-                                        };
-                                        let id_js = serde_json::to_string(&req_id).unwrap_or_else(|_| "\"\"".to_string());
-                                        let resp_js = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
-                                        let expr = format!(
-                                            "window.__reboundCdpReply && window.__reboundCdpReply({id_js}, {resp_js});"
-                                        );
-                                        let cmd = json!({
-                                            "id": eval_id,
-                                            "sessionId": ev_sid,
-                                            "method": "Runtime.evaluate",
-                                            "params": { "expression": expr, "silent": true }
-                                        });
-                                        let _ = tx.send(cmd.to_string());
+                                            handle_page_msg(b, &ev_sid, &msg).await
+                                            };
+                                        let _ = tx.send(cdp_reply_cmd(eval_id, &ev_sid, &reply_ctx, &req_id, &resp));
                                     });
                                 }
                             }
@@ -8307,3 +8662,5 @@ pub async fn run_cdp_cli(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod safety_tests;

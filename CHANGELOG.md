@@ -3,6 +3,85 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.65.0] - 2026-12-31 -- A Full Check-up: Nothing Lost in Silence, Nothing Sent to the Wrong Place
+
+### Security
+
+**Plain** :
+- **With the shell off, an AI can no longer get a command run through the back door**: it cannot create or change your project's hook files, a task you declared only runs by itself with the arguments you declared, a server defined inside the project always asks first, and a project's Git settings can no longer launch a program when the AI looks at the status or the changes.
+- `git_diff` no longer shows protected files, and `git_commit` leaves new secret files out and says so.
+- In "safe" mode, the folders around and inside your user profile (such as `C:\Users` or AppData) now need your click.
+- What you allow in one project no longer applies to the next one.
+- On Windows, a file name that ends with a dot or a space is refused: it could open a secret file under another name.
+
+**Technical** :
+- `rust/src/hooks.rs`, `rust/src/tools.rs`: hook files and the scripts they name are read-only for the agent when the shell is off or sandboxed; in a sandbox, hooks changed during the session are not run on the host.
+- `rust/src/security.rs`: `run_host_git()` checks filters, includes and external programs before any host Git command (Git LFS as written by `git lfs install --local` is accepted); `refuse_trailing_dot()`; a dangling link is judged by its target.
+- `rust/src/tools.rs`: `is_declared_task()`, `request_ext_server()`, `AccessStore::reset_for_new_project()`, `ToolContext::switch_project()`; `manage_worktree` changes are refused in read-only mode.
+
+### Fixed
+
+**Plain** :
+- **A click always acts on the project and the file you see.** Delete, undo, "undo all" and "remove from folder" keep the project shown when you clicked, even if the selection changes before you confirm. A stopped project is shown as stopped, never with the data of another one.
+- **Nothing you type is lost.** Unsaved drafts are kept when you change tab, file or project, when you rename, and while a save is running. If an agent changed the file meanwhile, you are warned and you choose.
+- **"Saved" is only said when it is true.** Access answers, settings, notifications, copies, AI Studio preferences and the session list now report their failures, and the button works again.
+- **Settings are safer**: "Inherit" and "Copy" ask first, the network form saves only what you changed, and a failed read can no longer erase your configuration.
+- **A video whose upload fails is saved to your downloads** instead of being lost.
+- **Multi view**: folders stay as you left them, a clicked tab shows its file, and a file that cannot be read no longer triggers endless requests.
+- **Readable in all six themes**: badges, warnings and errors have enough contrast, and nothing is cut in a 300 px window.
+- Menus stay under their button, Escape closes them, and changing the language translates the whole page.
+- **A file you open while the project is still loading stays on screen** instead of being replaced by the last file an agent touched.
+- **An action on a stopped project no longer reaches another one** that took its place, and "stopped", "restarted" or "removed" is only said once it is true.
+- **Public links repair themselves in peace**: repeated failures wait longer and longer again, waking from sleep is no longer confused with a long repair, and reinstalling keeps the public addresses of your other programs.
+- **Accents in your settings survive an update of the Windows installation**, and damaged settings never replace their last good copy.
+- "Undo all" takes back every change, not only the last eight.
+- The sandbox countdown is now carried out: the sandbox really stops when it reaches zero.
+- Several alerts at the same moment make a single Windows notification.
+- Restoring a backup keeps the read-only access of this computer, and a preference that could not be saved is said.
+- A program planted in a project folder can no longer run in place of an installed one when a declared task, a code server or an MCP server starts.
+- **No more silent loss**: damaged settings, project lists or plans are never overwritten, a write that fails half-way puts everything back, and a work copy that holds unsaved or ignored files is kept.
+- If your settings file cannot be read, the AI can still read files but not write, and the message says which file to repair. A settings file saved by Notepad works.
+- If an agent's own work copy disappears, it gets an error instead of writing into your main folder.
+- Moving the data folder takes your recordings, transcripts and preferences along; a factory reset only removes Rebound's own files.
+- Studio keeps the line endings of your files and refuses to damage text that is not UTF-8.
+- Stopping the sandbox no longer closes Docker Desktop or WSL, and stopping the server stops its background jobs.
+- A search that was cut short says so, and code diagnostics no longer answer "0 problems" before the check is done.
+- A patch that changes the same file twice applies both changes; importing an old session keeps it.
+- Approvals and settings that could not be saved now say so.
+- **A web page can no longer drive your project**: only the real chat sites are accepted, and a tab that leaves the site is cut off at once.
+- **Nothing runs twice and nothing goes to the wrong place**: when Rebound cannot tell which project, tab, browser or account is meant, it refuses and lists the choices. When it does not know whether a message left, it says so and never sends it again.
+- **No more false account alerts**: a question, a draft or an answer that mentions a ban or a captcha no longer locks an account for 24 hours. A real alert now stops every agent of that account.
+- **The AI Studio panel starts again**, your draft is never erased or sent for you, and Stop really stops.
+- **Answers come back whole**, with their line breaks and their end.
+- **A stuck external tool server no longer blocks the others**, and it always works in the folder of the current project.
+
+**Technical** :
+- `interface/app.js`: project actions capture their port when clicked; late `/api/mcp`, scene and preview answers are dropped; editor drafts are keyed by project and file and compared with the content on disk before a save.
+- `interface/modules/integrate.js`: no write before a successful read; only changed network fields are sent; swarms get the full project path.
+- `interface/app.css`, `interface/themes.css`: undefined variables removed, state colours moved to theme tokens (`--alerte-texte`, `--info-texte`, `--danger-texte`…).
+- `interface/textes.json`: size units and leftover hard-coded texts translated; four misleading texts corrected.
+- Tests: `test-ui-browser.js` section 8 (one check per defect; `REBOUND_QA_ONLY` runs some of them, `REBOUND_QA_INTERFACE` runs them on another copy of the interface), `test-scene.js` texts.
+- `interface/app.js`: the first scene answer no longer takes over a file the user already opened; live follow is kept when the server restarts.
+- `rust/src/ui/permanents.rs`, `rust/src/platform.rs`: `runs_here()` matches a project by port and folder everywhere, `stop_permanent()` waits for the process to end, crashed ones are reaped on Linux and macOS; one lock for the project list.
+- `rust/src/ui/funnel_health.rs`, `rust/src/tunnel.rs`: the repair delays are kept between rounds, every `tailscale` command has a time limit, the configured port is honoured, the lock of a slower owner is never taken.
+- `rust/src/config.rs` `keep_backup()`; `rust/src/ui.rs` `activeChangeIds`, `set_ui_prefs_batch()`; `rust/src/native_ui.rs` `one_notification()`; `rust/src/supervisor.rs`: one idle watcher at a time, also started by the window; `rust/src/aistudio.rs` goes through `run_host_git()`; `NoDefaultCurrentDirectoryInExePath` for `npx`-like programs in `jobs.rs`, `lsp.rs` and `mcp_hub.rs`.
+- `installer/`, `install.sh`, `reglages/donnees.ps1`: UTF-8 everywhere under Windows PowerShell 5.1, damaged settings stop the installer, only Rebound's own public routes are removed.
+- Tests: `rust/tests/ui_server.rs`, `rust/src/ui/tests.rs`, `reglages/test-donnees.ps1`.
+- `rust/src/config.rs`: `read_json_text()` drops the byte order mark; `settings_problem()` blocks writing tools; rules are read field by field; one shared list of data files for migration and reset.
+- `rust/src/history.rs`: `roll_back()` restores from the snapshot; links are copied as links.
+- `rust/src/worktree.rs`: no fallback to the base folder; ignored files count as work to keep.
+- `rust/src/jobs.rs`, `rust/src/server.rs`: `kill_all()` on every exit path; UTF-8 characters cut between two reads are rejoined; a finished job keeps its result.
+- `rust/src/lsp.rs`: old diagnostics are dropped on change and late reports about an older version ignored.
+- `rust/src/hooks.rs`: a hook past its time limit is killed. Host Git calls answer within 30 s and stop after 5 minutes.
+- `rust/src/sandbox.rs`: `stop` only removes the sandbox containers; `--keep-docker` no longer has an effect.
+- `rust/src/project_tools.rs`: the download cache is kept per repository and version.
+- Tests: `rust/tests/server_defects.rs`, `rust/tests/server_defects_minor.rs`.
+- `rust/src/aistudio.rs`, `rust/src/aistudio/`: exact host check for targets, frames and calls; explicit project required; frame-safe CDP reads; idempotency key includes the conversation; expired extension commands withdrawn; swarm isolation limited to workers; blocked files left out of packs; `needsApproval` enforced.
+- `rust/src/aistudio/account_guard.rs`: locks merged between processes under a file lock, keyed by site and account.
+- `rust/src/web_agent_sessions.rs`, `rust/src/browser_upload.rs`: slots reserved before a tab opens, extension and CDP tabs compared together, "State unknown" outcomes, whole-word effort check, sessions detached.
+- `rust/src/mcp_hub.rs`: one process per server and folder, no resend of `tools/call`, calls capped at 60 s, paged `tools/list`, launcher children stopped, arguments quoted safely on Windows.
+- `extensions/aistudio-bridge/`: conversation and Stop checked after every wait, tool calls of old turns never replayed, account and flood notices read outside the chat text.
+
 ## [3.64.1] - 2026-12-31 -- Alerts Keep to One Line, and a Failed Update Repairs Itself
 
 ### Fixed

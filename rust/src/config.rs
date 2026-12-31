@@ -214,6 +214,42 @@ fn copy_dir_recursive_missing(src: &Path, dst: &Path, avoid_root: Option<&Path>)
     copied
 }
 
+/// Everything rebound keeps in its data folder: moved with it, deleted by a factory reset.
+const DATA_FILES: [&str; 12] = [
+    "config.json",
+    "permanent-instances.json",
+    "interface.json",
+    "recent-projects.json",
+    "token",
+    "ext-token",
+    "sandbox.json",
+    "update-check.json",
+    "update-prefs.json",
+    "account-guard.json",
+    "aistudio.json",
+    "rejected-hooks.json",
+];
+const DATA_DIRS: [&str; 3] = ["historique", "captures", "transcripts"];
+
+/// Whether rebound itself gives this kind of name to what it creates in `dir` ("" = the data folder).
+/// The data folder can be any folder of the user, so a reset touches nothing else.
+fn is_own_data_name(dir: &str, name: &str) -> bool {
+    static OWN: OnceLock<HashMap<&str, regex::Regex>> = OnceLock::new();
+    let own = OWN.get_or_init(|| {
+        [
+            ("", r"^((activite|admin)-\d+\.json|debug\.log(\.1)?|\..+\.\d+\.[0-9a-f]{8}\.tmp)$"),
+            ("historique", r"^[0-9a-f]{16}$"),
+            ("captures", r"^\d+-\d+-\d+-.+\.[a-z0-9]{2,5}$"),
+            ("transcripts", r"^session-.+\.jsonl$"),
+            ("logs", r"^serve-\d+\.log$"),
+        ]
+        .into_iter()
+        .map(|(dir, re)| (dir, regex::Regex::new(re).expect("valid data name regex")))
+        .collect()
+    });
+    own.get(dir).is_some_and(|re| re.is_match(name))
+}
+
 /// Switches the active config/data directory (or resets to default when `target` is empty).
 /// Validates writability before changing anything, optionally migrates existing config files,
 /// updates both persistent pointer files (`data-dir.txt` and portable `rebound-home.txt` if present),
@@ -243,24 +279,20 @@ pub fn set_custom_data_dir(target_raw: &str, migrate: bool) -> Result<Value> {
     let same_dir = display_path(&old_dir).eq_ignore_ascii_case(&display_path(&new_dir));
     let mut migrated = 0usize;
     if migrate && !same_dir && old_dir.is_dir() {
-        for fname in [
-            "config.json",
-            "permanent-instances.json",
-            "interface.json",
-            "recent-projects.json",
-            "token",
-            "sandbox.json",
-            "update-check.json",
-        ] {
+        for fname in DATA_FILES {
             let src = old_dir.join(fname);
             let dst = new_dir.join(fname);
-            if src.is_file() && !dst.exists() && fs::copy(&src, &dst).is_ok() {
+            if src.is_file() && !dst.exists() {
+                fs::copy(&src, &dst)
+                    .with_context(|| format!("The data folder was not changed: cannot copy {}", display_path(&src)))?;
                 migrated += 1;
             }
         }
-        let hist_src = old_dir.join("historique");
-        if hist_src.is_dir() {
-            migrated += copy_dir_recursive_missing(&hist_src, &new_dir.join("historique"), Some(&new_dir));
+        for dname in DATA_DIRS.into_iter().chain(["recordings"]) {
+            let src = old_dir.join(dname);
+            if src.is_dir() {
+                migrated += copy_dir_recursive_missing(&src, &new_dir.join(dname), Some(&new_dir));
+            }
         }
     }
 
@@ -310,44 +342,32 @@ pub fn factory_reset_in_dir(
     let mut removed_dirs = 0usize;
     let mut removed_pointers = 0usize;
 
-    let known_files = [
-        "config.json",
-        "permanent-instances.json",
-        "interface.json",
-        "recent-projects.json",
-        "token",
-        "sandbox.json",
-        "update-check.json",
-        "debug.log",
-        "debug.log.1",
-        "aistudio.json",
-    ];
-    for fname in known_files {
+    for fname in DATA_FILES {
         let p = home_dir.join(fname);
         if p.is_file() && fs::remove_file(&p).is_ok() {
             removed_files += 1;
         }
     }
-
-    if let Ok(rd) = fs::read_dir(home_dir) {
-        for ent in rd.flatten() {
-            let p = ent.path();
-            let name = ent.file_name().to_string_lossy().to_ascii_lowercase();
-            if p.is_file()
-                && (name.starts_with("activite-")
-                    || name.starts_with("admin-")
-                    || name.ends_with(".log")
-                    || name.ends_with(".tmp"))
-                && fs::remove_file(&p).is_ok()
-            {
-                removed_files += 1;
-            }
+    let own_entries = |dir: &str| -> Vec<PathBuf> {
+        let Ok(rd) = fs::read_dir(home_dir.join(dir)) else {
+            return Vec::new();
+        };
+        rd.flatten()
+            .filter(|ent| is_own_data_name(dir, &ent.file_name().to_string_lossy()))
+            .map(|ent| ent.path())
+            .collect()
+    };
+    for p in own_entries("") {
+        if p.is_file() && fs::remove_file(&p).is_ok() {
+            removed_files += 1;
         }
     }
-
-    for dname in ["historique", "captures", "logs"] {
-        let d = home_dir.join(dname);
-        if d.is_dir() && fs::remove_dir_all(&d).is_ok() {
+    for dname in DATA_DIRS.into_iter().chain(["logs"]) {
+        for p in own_entries(dname) {
+            let _ = if p.is_dir() { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
+        }
+        // Only an empty folder goes: whatever is left in it is not ours.
+        if fs::remove_dir(home_dir.join(dname)).is_ok() {
             removed_dirs += 1;
         }
     }
@@ -492,12 +512,69 @@ pub fn random_hex(num_bytes: usize) -> String {
     hex::encode(buf)
 }
 
+/// Text of a JSON file, without the byte-order mark some editors (Notepad, PowerShell) put first.
+pub fn read_json_text(path: &Path) -> std::io::Result<String> {
+    let text = fs::read_to_string(path)?;
+    Ok(text.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(text))
+}
+
+/// Reads a saved file: `None` when it is absent or empty, an error when it is there but unusable.
+fn read_saved<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    let text = match read_json_text(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => anyhow::bail!("{} cannot be read ({e})", display_path(path)),
+    };
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|e| anyhow::anyhow!("{} is damaged ({e}); repair it or delete it", display_path(path)))
+}
+
+/// Renames a damaged file so that the next save does not replace what it still holds.
+pub fn set_aside_damaged(path: &Path) {
+    let kept = path.with_extension(format!("damaged-{}.json", chrono::Utc::now().format("%Y%m%d-%H%M%S")));
+    match fs::rename(path, &kept) {
+        Ok(()) => crate::debug_log::error("data", format!("{} was damaged; kept as {}", path.display(), kept.display())),
+        Err(e) => crate::debug_log::error("data", format!("{} is damaged and cannot be kept aside: {e}", path.display())),
+    }
+}
+
 pub fn load_json_object(path: &Path) -> Map<String, Value> {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
+    read_saved(path).ok().flatten().unwrap_or_default()
+}
+
+/// Why the settings of this project cannot be trusted, if so: a guard the user wrote may not be applied.
+pub fn settings_problem(project_root: &Path) -> Option<String> {
+    if let Err(e) = read_saved::<Map<String, Value>>(&config_file()) {
+        return Some(e.to_string());
+    }
+    let invalid = &current_rules_for_project(project_root).invalid_fields;
+    (!invalid.is_empty()).then(|| {
+        format!("these rules of config.json have the wrong type of value: {}", invalid.join(", "))
+    })
+}
+
+/// Keeps the previous version of a settings file next to it; a damaged one never replaces the last good copy.
+pub fn keep_backup(path: &Path) {
+    if read_saved::<Map<String, Value>>(path).is_ok_and(|v| v.is_some()) {
+        let _ = fs::copy(path, path.with_extension("json.bak"));
+    }
+}
+
+/// A damaged file still holds what the user saved: writing over it would lose that for good.
+fn assert_not_damaged(path: &Path) -> Result<()> {
+    let checked = if path.file_name().is_some_and(|n| n == "config.json") {
+        read_saved::<Map<String, Value>>(path).map(|_| ())
+    } else if path == permanent_instances_file() {
+        read_saved::<Vec<PermanentInstance>>(path).map(|_| ())
+    } else {
+        Ok(())
+    };
+    // One message, since most callers only show the outer one.
+    checked.map_err(|e| anyhow::anyhow!("Nothing was saved: {e:#}"))
 }
 
 pub fn load_config() -> Map<String, Value> {
@@ -796,12 +873,11 @@ pub fn update_project_overrides(
     updater: impl FnOnce(&mut Map<String, Value>),
 ) -> Result<()> {
     let path = config_file();
+    assert_not_damaged(&path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    if path.is_file() {
-        let _ = fs::copy(&path, path.with_extension("json.bak"));
-    }
+    keep_backup(&path);
     let mut cfg = load_config();
     let existing_key = find_project_override_key(&cfg, project_root);
     let key = existing_key.unwrap_or_else(|| canonical_project_display(project_root));
@@ -996,6 +1072,7 @@ pub fn save_config_patch(patch: Map<String, Value>) -> Result<()> {
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8], owner_only: bool) -> Result<()> {
+    assert_not_damaged(path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create directory: {}", parent.display()))?;
@@ -1133,7 +1210,7 @@ pub fn purge_project_config_in_home(home_dir: &Path, project_root: &Path) -> Res
     let mut removed_overrides = 0usize;
     let cfg_path = home_dir.join("config.json");
     if cfg_path.is_file() {
-        let mut cfg = load_json_object(&cfg_path);
+        let mut cfg: Map<String, Value> = read_saved(&cfg_path)?.unwrap_or_default();
         let mut matching_keys: Vec<String> = Vec::new();
         if let Some(pmap) = cfg.get("projects").and_then(|v| v.as_object()) {
             for k in pmap.keys() {
@@ -1143,7 +1220,7 @@ pub fn purge_project_config_in_home(home_dir: &Path, project_root: &Path) -> Res
             }
         }
         if !matching_keys.is_empty() {
-            let _ = fs::copy(&cfg_path, cfg_path.with_extension("json.bak"));
+            keep_backup(&cfg_path);
             if let Some(pmap) = cfg.get_mut("projects").and_then(|v| v.as_object_mut()) {
                 for k in matching_keys {
                     if pmap.remove(&k).is_some() {
@@ -1482,6 +1559,9 @@ pub struct RulesConfig {
     pub post_tool_hook: String,
     #[serde(default)]
     pub tasks: Vec<ProjectTask>,
+    /// Rules present in the settings with a value that cannot be read: not applied, so writes are refused.
+    #[serde(skip)]
+    pub invalid_fields: Vec<String>,
 }
 
 impl Default for RulesConfig {
@@ -1511,6 +1591,7 @@ impl Default for RulesConfig {
             pre_tool_hook: String::new(),
             post_tool_hook: String::new(),
             tasks: Vec::new(),
+            invalid_fields: Vec::new(),
         }
     }
 }
@@ -1523,11 +1604,34 @@ fn clean_rule_list(items: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// One unreadable rule must not switch off the others: keeps those that read on their own, names the rest.
+fn readable_rules(val: Value) -> RulesConfig {
+    let Value::Object(fields) = val else {
+        let invalid_fields = if val.is_null() { Vec::new() } else { vec!["rules".to_string()] };
+        return RulesConfig { invalid_fields, ..Default::default() };
+    };
+    let mut kept = Map::new();
+    let mut invalid_fields = Vec::new();
+    for (name, value) in fields {
+        let alone = Value::Object(Map::from_iter([(name.clone(), value.clone())]));
+        if RulesConfig::deserialize(&alone).is_ok() {
+            kept.insert(name, value);
+        } else if !value.is_null() {
+            invalid_fields.push(name);
+        }
+    }
+    let readable = serde_json::from_value(Value::Object(kept)).unwrap_or_default();
+    RulesConfig { invalid_fields, ..readable }
+}
+
 fn parse_rules_value(raw_val: Option<Value>) -> RulesConfig {
     let Some(val) = raw_val else {
         return RulesConfig::default();
     };
-    let mut cfg: RulesConfig = serde_json::from_value(val).unwrap_or_default();
+    let mut cfg = match RulesConfig::deserialize(&val) {
+        Ok(cfg) => cfg,
+        Err(_) => readable_rules(val),
+    };
     cfg.blocked_paths = clean_rule_list(cfg.blocked_paths);
     cfg.read_only_files = clean_rule_list(cfg.read_only_files);
     cfg.warn_on_read = clean_rule_list(cfg.warn_on_read);
@@ -1904,10 +2008,10 @@ pub fn next_permanent_port(existing: &[PermanentInstance]) -> u16 {
 
 pub fn load_permanent_instances() -> Vec<PermanentInstance> {
     let path = permanent_instances_file();
-    let Ok(txt) = fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    serde_json::from_str::<Vec<PermanentInstance>>(&txt).unwrap_or_default()
+    read_saved(&path).unwrap_or_else(|e| {
+        crate::debug_log::error("config", e.to_string());
+        None
+    }).unwrap_or_default()
 }
 
 pub fn save_permanent_instances(list: &[PermanentInstance]) -> Result<()> {
@@ -2253,7 +2357,7 @@ mod tests {
         let home = base.join("home");
         let sb_dir = base.join("bac-a-sable");
         let ptr_dir = base.join("pointers");
-        fs::create_dir_all(home.join("historique").join("proj1")).unwrap();
+        fs::create_dir_all(home.join("historique").join("0123456789abcdef")).unwrap();
         fs::create_dir_all(home.join("captures")).unwrap();
         fs::create_dir_all(&sb_dir).unwrap();
         fs::create_dir_all(&ptr_dir).unwrap();
@@ -2272,7 +2376,7 @@ mod tests {
         ] {
             fs::write(home.join(f), b"data").unwrap();
         }
-        fs::write(home.join("historique").join("proj1").join("c1.json"), b"{}").unwrap();
+        fs::write(home.join("historique").join("0123456789abcdef").join("c1.json"), b"{}").unwrap();
         let sb_cfg = sb_dir.join("config.json");
         fs::write(&sb_cfg, b"{\"moteur\":\"docker\"}").unwrap();
         let ptr1 = ptr_dir.join("data-dir.txt");
@@ -2290,6 +2394,22 @@ mod tests {
         assert!(!sb_cfg.exists());
         assert!(!ptr1.exists());
         assert!(!ptr2.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn factory_reset_leaves_files_that_are_not_ours() {
+        let base = std::env::temp_dir().join(format!("rebound-reset-shared-{}", random_hex(6)));
+        let theirs = ["logs/a.txt", "captures/holiday.png", "historique/notes/n.txt", "build.log", "draft.tmp"];
+        for f in theirs.iter().chain(&["config.json", "historique/0123456789abcdef/journal.jsonl"]) {
+            fs::create_dir_all(base.join(f).parent().unwrap()).unwrap();
+            fs::write(base.join(f), b"x").unwrap();
+        }
+        factory_reset_in_dir(&base, None, &[]).unwrap();
+        for f in theirs {
+            assert!(base.join(f).is_file(), "{f} was deleted");
+        }
+        assert!(!base.join("config.json").exists() && !base.join("historique/0123456789abcdef").exists());
         let _ = fs::remove_dir_all(&base);
     }
 

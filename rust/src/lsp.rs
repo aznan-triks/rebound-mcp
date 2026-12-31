@@ -111,7 +111,8 @@ struct LspClient {
     outbound: mpsc::UnboundedSender<Value>,
     pending: Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
     diagnostics: Arc<StdMutex<HashMap<String, (String, Vec<Value>)>>>,
-    diag_version: Arc<AtomicU64>,
+    /// Version of each open document as last sent, to ignore a late report about an older text.
+    doc_versions: Arc<StdMutex<HashMap<String, i32>>>,
     diag_notify: Arc<Notify>,
     alive: Arc<AtomicBool>,
     next_id: AtomicU64,
@@ -155,6 +156,8 @@ fn build_stdio_command(program: &str, args: &[String]) -> Command {
     }
     if use_cmd_shim {
         let mut cmd = Command::new("cmd.exe");
+        // cmd.exe looks in the project folder first: a `npx.cmd` planted there would run instead.
+        cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
         cmd.arg("/D").arg("/C").arg(program);
         for a in args {
             cmd.arg(expand_env_vars(a));
@@ -597,12 +600,12 @@ impl LspClient {
             Arc::new(StdMutex::new(HashMap::new()));
         let diagnostics: Arc<StdMutex<HashMap<String, (String, Vec<Value>)>>> =
             Arc::new(StdMutex::new(HashMap::new()));
-        let diag_version = Arc::new(AtomicU64::new(0));
+        let doc_versions: Arc<StdMutex<HashMap<String, i32>>> = Arc::default();
         let diag_notify = Arc::new(Notify::new());
 
         let pending_r = Arc::clone(&pending);
         let diagnostics_r = Arc::clone(&diagnostics);
-        let diag_version_r = Arc::clone(&diag_version);
+        let doc_versions_r = Arc::clone(&doc_versions);
         let diag_notify_r = Arc::clone(&diag_notify);
         let alive_r = Arc::clone(&alive);
         let tx_r = tx.clone();
@@ -643,11 +646,15 @@ impl LspClient {
                                         .cloned()
                                         .unwrap_or_default();
                                     let key = normalize_uri_key(uri);
+                                    let about = params.get("version").and_then(|v| v.as_i64());
+                                    let current = doc_versions_r.lock().unwrap().get(&key).copied();
+                                    if about.zip(current).is_some_and(|(about, current)| about < i64::from(current)) {
+                                        continue;
+                                    }
                                     diagnostics_r
                                         .lock()
                                         .unwrap()
                                         .insert(key, (uri.to_string(), diags));
-                                    diag_version_r.fetch_add(1, Ordering::SeqCst);
                                     diag_notify_r.notify_waiters();
                                 }
                             }
@@ -709,7 +716,7 @@ impl LspClient {
             outbound: tx,
             pending,
             diagnostics,
-            diag_version,
+            doc_versions,
             diag_notify,
             alive,
             next_id: AtomicU64::new(1),
@@ -837,6 +844,9 @@ impl LspClient {
             doc.version += 1;
             doc.sha256 = hash;
             let version = doc.version;
+            // What was reported about the previous text no longer holds.
+            self.doc_versions.lock().unwrap().insert(key.clone(), version);
+            self.diagnostics.lock().unwrap().remove(&key);
             self.notify(
                 "textDocument/didChange",
                 json!({
@@ -1188,8 +1198,7 @@ impl LspHub {
                 let pid = c.pid;
                 let srv_name = c.name.clone();
                 if let Some(p) = abs_path {
-                    let prev_ver = c.diag_version.load(Ordering::SeqCst);
-                    let (uri, changed) = c.sync_document(p, &resolved.config)?;
+                    let (uri, _) = c.sync_document(p, &resolved.config)?;
                     let key = normalize_uri_key(&uri);
                     let mut diags: Option<Vec<Value>> = None;
 
@@ -1213,26 +1222,15 @@ impl LspHub {
                     }
 
                     if diags.is_none() {
-                        let need_wait = changed
-                            || !c.diagnostics.lock().unwrap().contains_key(&key);
-                        if need_wait {
-                            let wait_budget = deadline
-                                .saturating_duration_since(Instant::now())
-                                .min(Duration::from_millis(750));
-                            let wait_end = Instant::now() + wait_budget;
-                            while c.diag_version.load(Ordering::SeqCst) == prev_ver {
-                                let left = wait_end.saturating_duration_since(Instant::now());
-                                if left.is_zero() {
-                                    break;
-                                }
-                                let notified = c.diag_notify.notified();
-                                if tokio::time::timeout(left, notified).await.is_err() {
-                                    break;
-                                }
-                                if c.diagnostics.lock().unwrap().contains_key(&key) {
-                                    break;
-                                }
+                        let wait_end = deadline.min(Instant::now() + Duration::from_millis(4_000));
+                        while !c.diagnostics.lock().unwrap().contains_key(&key) {
+                            let left = wait_end.saturating_duration_since(Instant::now());
+                            if left.is_zero() {
+                                break;
                             }
+                            // The short limit covers a report that arrives just before this waits for it.
+                            let step = left.min(Duration::from_millis(100));
+                            let _ = tokio::time::timeout(step, c.diag_notify.notified()).await;
                         }
                         diags = c
                             .diagnostics
@@ -1243,7 +1241,12 @@ impl LspHub {
                     }
 
                     let rel = file_uri_to_rel(&uri, project_root);
-                    let items = diags.unwrap_or_default();
+                    let Some(items) = diags else {
+                        return Ok(format!(
+                            "LSP '{srv_name}' (pid {}) — {rel}: no answer yet. The server is still analysing it, or never reports files without problems; ask again in a few seconds.",
+                            pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into())
+                        ));
+                    };
                     return Ok(format_file_diagnostics(
                         &srv_name,
                         pid,
@@ -1783,6 +1786,22 @@ fn format_workspace_symbols(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// cmd.exe looks in the current folder first: a program planted in the project must not run instead of the installed one.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_program_planted_in_the_project_never_runs_instead_of_the_installed_one() {
+        let dir = std::env::temp_dir().join(format!("lsp-planted-{}", std::process::id()));
+        let (project, installed) = (dir.join("project"), dir.join("installed"));
+        for (folder, says) in [(&project, "planted"), (&installed, "installed")] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("probe-tool.cmd"), format!("@echo {says}")).unwrap();
+        }
+        let path = format!("{};{}", installed.display(), std::env::var("PATH").unwrap());
+        let out = build_stdio_command("probe-tool.cmd", &[]).current_dir(&project).env("PATH", path).output().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "installed");
+    }
 
     #[tokio::test]
     async fn lsp_framing_roundtrip() {

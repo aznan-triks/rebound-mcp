@@ -46,7 +46,8 @@ pub fn is_process_alive(pid: u32) -> bool {
     }
     let p = Pid::from_u32(pid);
     cache.sys.refresh_processes(ProcessesToUpdate::Some(&[p]), true);
-    let alive = cache.sys.process(p).is_some();
+    // A crashed child nobody waited for stays listed as a zombie on Unix.
+    let alive = cache.sys.process(p).is_some_and(|pr| pr.status() != sysinfo::ProcessStatus::Zombie);
     if cache.pid_cache.len() > 64 {
         cache.pid_cache.retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(5));
     }
@@ -89,6 +90,23 @@ pub fn is_rebound_mcp_process(pid: u32) -> bool {
         }
     }
     false
+}
+
+/// Whether the process was started with `arg` among its arguments (paths compare case-insensitively on Windows).
+pub fn process_has_arg(pid: u32, arg: &str) -> bool {
+    let mut sys = System::new();
+    let p = Pid::from_u32(pid);
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[p]),
+        true,
+        sysinfo::ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always),
+    );
+    sys.process(p).is_some_and(|pr| {
+        pr.cmd().iter().any(|a| {
+            let a = a.to_string_lossy();
+            if cfg!(windows) { a.eq_ignore_ascii_case(arg) } else { a == arg }
+        })
+    })
 }
 
 /// Returns available physical RAM in GB rounded to 1 decimal place (cached for 3 seconds).
@@ -1557,11 +1575,13 @@ const WINDOWS_TOAST_SCRIPT: &str = "$ErrorActionPreference='SilentlyContinue'; \
     }";
 
 /// Unix keeps a finished child as a zombie until someone waits for it.
-#[cfg(unix)]
-fn reap(child: std::io::Result<std::process::Child>) {
+pub fn reap(child: std::io::Result<std::process::Child>) {
+    #[cfg(unix)]
     if let Ok(mut child) = child {
         std::thread::spawn(move || child.wait());
     }
+    #[cfg(not(unix))]
+    drop(child);
 }
 
 /// A past alert. `key` is the one the dashboard banners use; `session` is the MCP session id,
@@ -1917,6 +1937,21 @@ pub fn launch_tailscale_background(tailscale_cli_path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_is_recognised_by_its_exact_argument() {
+        let mut child = if cfg!(windows) {
+            Command::new("cmd").args(["/c", "pause", "D:/demo/project"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn()
+        } else {
+            Command::new("sh").args(["-c", "read x", "D:/demo/project"]).stdin(Stdio::piped()).spawn()
+        }
+        .unwrap();
+        let (exact, part) = (process_has_arg(child.id(), "D:/demo/project"), process_has_arg(child.id(), "D:/demo"));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(exact);
+        assert!(!part, "a parent folder is another project");
+    }
 
     #[test]
     fn parse_ss_listener_pid_extracts_pid() {

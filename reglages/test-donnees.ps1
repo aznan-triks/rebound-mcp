@@ -105,6 +105,30 @@ Ok 'single field saved, others intact' ($e.Count -eq 0 -and $b3.cpus -eq 1 -and 
 [void](Save-Reglages ([ordered]@{ 'bac:memoire' = '2g' }))
 Ok 'restore initial snapshot: 2 files restored' ((Restore-Instantane) -eq 2 -and (Get-Content "$tmp\bac.json" -Raw | ConvertFrom-Json).memoire -eq '4g')
 
+# The settings window runs under Windows PowerShell 5.1, which reads a file without BOM as ANSI unless told otherwise.
+$accent = "$tmp\Caf$([char]0xE9)"; New-Item -ItemType Directory $accent | Out-Null
+$utf8 = [Text.UTF8Encoding]::new($false)
+[IO.File]::WriteAllText("$tmp\recents.json", (ConvertTo-Json @($accent, "$tmp", "$tmp\gone") -Compress), $utf8)
+[IO.File]::WriteAllText("$tmp\accent.json", (@{ registre = $accent } | ConvertTo-Json -Compress), $utf8)
+$ps5 = Get-Command powershell.exe -ErrorAction SilentlyContinue
+if ($ps5) {
+  $installeur = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\installer\installer.ps1'))
+  $lireJson = [regex]::Match($installeur, '(?ms)^function Lire-Json.*?^\}').Value
+  $sonde = @"
+. '$(Join-Path $PSScriptRoot 'donnees.ps1')'
+`$ReglagesRecents = '$tmp\recents.json'
+`$ReglagesFichiers = @{ easy = '$tmp\accent.json'; bac = '$tmp\bac.json' }
+function Echec(`$message, [switch]`$Bloquant) { throw 'stopped' }
+$lireJson
+`$casse = try { [void](Lire-Json '$tmp\casse.json'); 'read' } catch { `$_.Exception.Message }
+[int]((Get-Reglages)['easy:registre'][-1]), @(Get-DossiersRecents).Count, [int]((Lire-Json '$tmp\accent.json').registre[-1]), `$casse, @((Lire-Json '$tmp\none.json').PSObject.Properties).Count -join ' '
+"@
+  '{"tunnel":' | Set-Content "$tmp\casse.json"
+  [IO.File]::WriteAllText("$tmp\sonde.ps1", $sonde, [Text.UTF8Encoding]::new($true))
+  $lu = "$(& $ps5.Source -NoProfile -ExecutionPolicy Bypass -File "$tmp\sonde.ps1" | Select-Object -Last 1)"
+  Ok "Windows PowerShell: accents in a path survive, a damaged file stops the installer ($lu)" ($lu -eq '233 2 233 stopped 0')
+}
+
 Remove-Item $tmp -Recurse -Force
 $res
 if ($res -match '^FAIL') { exit 1 }

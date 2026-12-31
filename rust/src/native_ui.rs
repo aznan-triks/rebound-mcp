@@ -585,6 +585,17 @@ fn is_tray_enabled() -> bool {
         .unwrap_or(true)
 }
 
+/// Ten agents waiting at once are one desktop notification that names them, not ten in a row (each starts a process).
+fn one_notification(lang: &str, mut fresh: Vec<(String, String, bool)>) -> Option<(String, String, bool)> {
+    if fresh.len() < 2 {
+        return fresh.pop();
+    }
+    let title = translate_ui_text(lang, "nat.rs.notif_many", &[("count", fresh.len().to_string())]);
+    let critical = fresh.iter().any(|a| a.2);
+    let names: Vec<String> = fresh.into_iter().map(|a| a.0).collect();
+    Some((title, names.join(" · "), critical))
+}
+
 pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -> Result<()> {
     let url = format!("http://127.0.0.1:{port}/?t={token}&native=1");
     let browser_url = format!("http://127.0.0.1:{port}/?t={token}");
@@ -688,20 +699,16 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
                 let lang = detect_ui_lang();
                 let (pending_count, alerts) = poll_background_alerts(&lang).await;
                 seen_alerts.retain(|_, seen| seen.elapsed() < Duration::from_secs(60));
+                let mut fresh = Vec::new();
                 for alert in alerts {
                     if seen_alerts.insert(alert.key.clone(), Instant::now()).is_none() {
                         record_notice(&alert.title, &alert.body, &alert.key, &alert.session);
-                        if proxy_tip
-                            .send_event(UserEvent::NotifyAttention {
-                                title: alert.title,
-                                body: alert.body,
-                                critical: alert.critical,
-                                force: false,
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
+                        fresh.push((alert.title, alert.body, alert.critical));
+                    }
+                }
+                if let Some((title, body, critical)) = one_notification(&lang, fresh) {
+                    if proxy_tip.send_event(UserEvent::NotifyAttention { title, body, critical, force: false }).is_err() {
+                        return;
                     }
                 }
                 let mut tip = format_tray_tooltip(&lang);
@@ -1061,6 +1068,16 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn several_alerts_at_once_are_one_notification() {
+        let alert = |t: &str, critical| (t.to_string(), "why".to_string(), critical);
+        assert_eq!(one_notification("en", vec![]), None);
+        assert_eq!(one_notification("en", vec![alert("A", false)]), Some(alert("A", false)));
+        let (title, body, critical) = one_notification("en", vec![alert("A", false), alert("B", true), alert("C", false)]).unwrap();
+        assert!(title.contains('3') && !title.contains("nat.rs") && critical, "{title}");
+        assert_eq!(body, "A · B · C");
+    }
 
     #[test]
     fn tray_icon_rgba_is_resized_to_32x32() {

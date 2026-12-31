@@ -165,7 +165,8 @@ if [ -n "$CONFIG_DIR" ]; then
   fi
   PTR_FILE="${PTR_DIR}/data-dir.txt"
   DEFAULT_CFG="${HOME}/.easy-mcp"
-  CFG_CLEAN="${CONFIG_DIR%/}"
+  # Absolute: the pointer is read later from any folder.
+  CFG_CLEAN="$(CDPATH= cd -- "$CONFIG_DIR" && pwd)"
   if [ "$CFG_CLEAN" != "$DEFAULT_CFG" ]; then
     mkdir -p "$PTR_DIR"
     printf '%s\n' "$CFG_CLEAN" > "$PTR_FILE"

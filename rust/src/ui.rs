@@ -142,6 +142,12 @@ struct UiState {
     initial_config_snapshot: Arc<InitialConfigSnapshot>,
 }
 
+/// Answer to a setting that could not be written; never "saved" when it is not.
+fn save_failed(e: impl std::fmt::Display) -> Response {
+    let e = e.to_string();
+    Json(json!({ "ok": false, "message": e, "erreurs": [e] })).into_response()
+}
+
 impl UiState {
     fn mark_perm_started(&self, port: u16) {
         self.perm_started_at.lock().unwrap().insert(port, Instant::now());
@@ -159,15 +165,15 @@ impl UiState {
         self.prefs.read().unwrap().clone()
     }
 
-    fn set_ui_pref(&self, key: &str, val: Value) {
+    fn set_ui_pref(&self, key: &str, val: Value) -> anyhow::Result<()> {
         let mut patch = Map::new();
         patch.insert(key.to_string(), val);
-        self.set_ui_prefs_batch(patch);
+        self.set_ui_prefs_batch(patch)
     }
 
-    fn set_ui_prefs_batch(&self, patch: Map<String, Value>) {
+    fn set_ui_prefs_batch(&self, patch: Map<String, Value>) -> anyhow::Result<()> {
         if patch.is_empty() {
-            return;
+            return Ok(());
         }
         let obj = {
             let mut w = self.prefs.write().unwrap();
@@ -180,9 +186,7 @@ impl UiState {
             }
             w.clone()
         };
-        if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(obj)) {
-            let _ = write_atomic(&Self::ui_prefs_path(), &bytes, false);
-        }
+        write_atomic(&Self::ui_prefs_path(), &serde_json::to_vec_pretty(&Value::Object(obj))?, false)
     }
 
     fn current_lang(&self) -> String {
@@ -254,31 +258,17 @@ impl UiState {
         *self.instances_cache.lock().unwrap() = None;
     }
 
+    /// Running instance on `target_port`; 0 means the first one. A stopped target never falls back to
+    /// another project: writes, commands and security settings go through here.
     fn pick_instance(&self, target_port: u16) -> Option<AdminRecord> {
-        let mut all = self.list_instances();
-        if target_port > 0 {
-            if let Some(found) = all.iter().find(|r| r.port == target_port) {
-                return Some(found.clone());
-            }
-            self.invalidate_instances_cache();
-            all = self.list_instances();
-            if let Some(found) = all.iter().find(|r| r.port == target_port) {
-                return Some(found.clone());
-            }
-        }
-        all.into_iter().next()
-    }
-
-    fn pick_exact_or_first(&self, target_port: u16) -> Option<AdminRecord> {
         if target_port == 0 {
-            return self.pick_instance(0);
+            return self.list_instances().into_iter().next();
         }
-        let all = self.list_instances();
-        if let Some(found) = all.iter().find(|r| r.port == target_port) {
-            return Some(found.clone());
-        }
-        self.invalidate_instances_cache();
-        self.list_instances().into_iter().find(|r| r.port == target_port)
+        let find = || self.list_instances().into_iter().find(|r| r.port == target_port);
+        find().or_else(|| {
+            self.invalidate_instances_cache();
+            find()
+        })
     }
 
     async fn call_mcp_admin(
@@ -658,15 +648,14 @@ async fn run_ui_server_inner(
             }
 
             refresh_funnel_routes(&st).await;
-            let running_ports: std::collections::HashSet<u16> =
-                st.list_instances().into_iter().map(|r| r.port).collect();
+            let running = st.list_instances();
             let mut spawned_any = false;
             let relaunch_ids: std::collections::HashSet<String> = relaunch_state
                 .map(|rs| rs.restarted_perm_ids.into_iter().collect())
                 .unwrap_or_default();
             for inst in perms_at_boot {
                 let uses_funnel = effective_tunnel_mode_for_folder(&inst.folder) == "funnel";
-                if running_ports.contains(&inst.port) {
+                if running.iter().any(|r| runs_here(r, &inst)) {
                     if uses_funnel {
                         let has_route = {
                             let routes = st.funnel_routes.read().unwrap();
@@ -692,7 +681,6 @@ async fn run_ui_server_inner(
                 refresh_funnel_routes(&st).await;
             }
             check_root_funnel_conflict(&st, None).await;
-            let mut last_wall = SystemTime::now();
             let (init_online, mut last_net_fp) = network_fingerprint();
             let mut last_net_online = init_online;
             st.network_online.store(init_online, Ordering::Relaxed);
@@ -702,18 +690,15 @@ async fn run_ui_server_inner(
             let mut last_auto_repair: Option<Instant> = None;
             let mut last_public_probe: Option<Instant> = Some(Instant::now());
             loop {
+                // Measured around the 5 s pause only: a long repair is not a wake-up.
+                let pause_start = SystemTime::now();
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                     _ = st.force_network_check.notified() => {
                         last_public_probe = None;
                     }
                 }
-                let now_wall = SystemTime::now();
-                let woke_from_sleep = now_wall
-                    .duration_since(last_wall)
-                    .map(|d| d > Duration::from_secs(45))
-                    .unwrap_or(false);
-                last_wall = now_wall;
+                let woke_from_sleep = pause_start.elapsed().is_ok_and(|d| d > Duration::from_secs(45));
 
                 let (net_online, net_fp) = network_fingerprint();
                 if !net_online {
@@ -831,6 +816,13 @@ async fn run_ui_server_inner(
         )
         .fallback(any(handle_ui_request).layer(DefaultBodyLimit::max(16 * 1024 * 1024)))
         .with_state(state);
+
+    // The idle countdown shown for the sandbox is only true if something carries it out.
+    tokio::spawn(async {
+        if let Err(e) = crate::supervisor::run_supervisor_loop().await {
+            crate::debug_log::error("supervisor", e.to_string());
+        }
+    });
 
     // The console is hidden when launched from the shortcut, so the window is the only way to quit:
     // stop once no visible window titled like the page exists (same rule as interface/serveur.ps1).
@@ -2427,7 +2419,9 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
 
     if let Some(ref proj_p) = project_path {
         if payload.get("_resetAll").and_then(|v| v.as_bool()) == Some(true) {
-            let _ = crate::config::update_project_overrides(proj_p, |m| m.clear());
+            if let Err(e) = crate::config::update_project_overrides(proj_p, |m| m.clear()) {
+                return save_failed(e);
+            }
             sync_live_project_settings(state, Some(proj_p)).await;
             sync_live_tunnel_mode(state, Some(proj_p)).await;
             return Json(json!({
@@ -2466,9 +2460,11 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
                     rest == "tunnel",
                 )
             };
-            let _ = crate::config::update_project_overrides(proj_p, |m| {
+            if let Err(e) = crate::config::update_project_overrides(proj_p, |m| {
                 crate::config::remove_nested_value(m, &nested_key);
-            });
+            }) {
+                return save_failed(e);
+            }
             if need_sync {
                 sync_live_project_settings(state, Some(proj_p)).await;
             }
@@ -2492,7 +2488,7 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
             if !valid {
                 return Json(json!({ "ok": false, "erreurs": ["Unknown preset"] })).into_response();
             }
-            let _ = crate::config::update_project_overrides(proj_p, |m| match preset {
+            if let Err(e) = crate::config::update_project_overrides(proj_p, |m| match preset {
                 "inherit" => m.clear(),
                 "audit" => {
                     m.insert("readOnly".into(), Value::Bool(true));
@@ -2520,7 +2516,9 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
                     crate::config::set_nested_value(m, "rules.autoApproveRequests", Value::String("session".into()));
                 }
                 _ => {}
-            });
+            }) {
+                return save_failed(e);
+            }
             sync_live_project_settings(state, Some(proj_p)).await;
             if preset == "inherit" {
                 sync_live_tunnel_mode(state, Some(proj_p)).await;
@@ -2528,7 +2526,7 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
             return Json(json!({
                 "ok": true,
                 "recharger": true,
-                "message": state.t("srv.save.project_preset", &[("preset", preset.to_string())])
+                "message": state.t("srv.save.project_preset", &[("preset", state.t(&format!("ui.settings.preset_{preset}"), &[]))])
             }))
             .into_response();
         }
@@ -2540,9 +2538,11 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
         {
             let global = load_config();
             let src_ov = crate::config::load_project_overrides_from(&global, Path::new(clone_from));
-            let _ = crate::config::update_project_overrides(proj_p, |m| {
+            if let Err(e) = crate::config::update_project_overrides(proj_p, |m| {
                 *m = src_ov;
-            });
+            }) {
+                return save_failed(e);
+            }
             sync_live_project_settings(state, Some(proj_p)).await;
             sync_live_tunnel_mode(state, Some(proj_p)).await;
             return Json(json!({
@@ -2592,18 +2592,18 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
             _ => {}
         }
         let cfg_p = config_file();
-        if cfg_p.is_file() {
-            let _ = fs::copy(&cfg_p, cfg_p.with_extension("json.bak"));
-        }
+        crate::config::keep_backup(&cfg_p);
         if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(g)) {
-            let _ = write_atomic(&cfg_p, &bytes, false);
+            if let Err(e) = write_atomic(&cfg_p, &bytes, false) {
+                return save_failed(e);
+            }
             crate::config::invalidate_config_caches();
         }
         sync_live_project_settings(state, None).await;
         return Json(json!({
             "ok": true,
             "recharger": true,
-            "message": state.t("srv.save.project_preset", &[("preset", preset.to_string())])
+            "message": state.t("srv.save.global_preset", &[("preset", state.t(&format!("ui.settings.preset_{preset}"), &[]))])
         }))
         .into_response();
     }
@@ -2936,18 +2936,20 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
 
     if touched_easy {
         if let Some(ref proj_p) = project_path {
-            let _ = crate::config::update_project_overrides(proj_p, |m| {
+            if let Err(e) = crate::config::update_project_overrides(proj_p, |m| {
                 for (rk, rv) in proj_patch_entries {
                     crate::config::set_nested_value(m, &rk, rv);
                 }
-            });
+            }) {
+                return save_failed(e);
+            }
         } else {
             let cfg_p = config_file();
-            if cfg_p.is_file() {
-                let _ = fs::copy(&cfg_p, cfg_p.with_extension("json.bak"));
-            }
+            crate::config::keep_backup(&cfg_p);
             if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(easy)) {
-                let _ = write_atomic(&cfg_p, &bytes, false);
+                if let Err(e) = write_atomic(&cfg_p, &bytes, false) {
+                    return save_failed(e);
+                }
                 crate::config::invalidate_config_caches();
             }
             if tray_setting_touched {
@@ -2962,11 +2964,11 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
         if let Some(parent) = bac_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        if bac_path.is_file() {
-            let _ = fs::copy(&bac_path, bac_path.with_extension("json.bak"));
-        }
+        crate::config::keep_backup(&bac_path);
         if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(bac)) {
-            let _ = write_atomic(&bac_path, &bytes, false);
+            if let Err(e) = write_atomic(&bac_path, &bytes, false) {
+                return save_failed(e);
+            }
         }
     }
     if live_sync_needed {
@@ -3353,6 +3355,7 @@ fn format_ui_mcp_json(
         "derniers": derniers,
         "enCours": en_cours,
         "changements": changements,
+        "changementsActifs": d["activeChangeIds"].as_array().map(|a| a.len()),
         "plan": d["plan"],
     })
 }
@@ -3630,14 +3633,8 @@ async fn handle_ui_mcp_undo_all(state: &UiState, body: &Bytes) -> Response {
     let Ok(Some(dash)) = state.call_mcp_admin("dashboard", None, port).await else {
         return Json(json!({ "ok": false, "message": state.t("srv.err.mcp_not_running", &[]) })).into_response();
     };
-    let mut ids: Vec<u64> = dash["changes"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|c| !c["undone"].as_bool().unwrap_or(false))
-        .filter_map(|c| c["id"].as_u64())
-        .collect();
+    let mut ids: Vec<u64> =
+        dash["activeChangeIds"].as_array().into_iter().flatten().filter_map(|v| v.as_u64()).collect();
     // Undo newest first so stacked edits on the same file unwind cleanly.
     ids.sort_unstable_by(|a, b| b.cmp(a));
     if ids.is_empty() {
@@ -3995,11 +3992,15 @@ use film::*;
 
 fn handle_ui_memory(state: &UiState, body: &Bytes) -> Response {
     let b: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+    let mut patch = Map::new();
     if let Some(d) = b.get("dossier").and_then(|v| v.as_str()) {
-        state.set_ui_pref("dernierDossier", json!(d));
+        patch.insert("dernierDossier".into(), json!(d));
     }
     if let Some(f) = b.get("fenetre") {
-        state.set_ui_pref("fenetre", f.clone());
+        patch.insert("fenetre".into(), f.clone());
+    }
+    if let Err(e) = state.set_ui_prefs_batch(patch) {
+        return save_failed(e);
     }
     Json(json!({ "ok": true })).into_response()
 }
@@ -4066,7 +4067,9 @@ fn handle_ui_theme(state: &UiState, body: &Bytes) -> Response {
     if !state.themes.iter().any(|t| t["id"].as_str() == Some(id)) {
         return (StatusCode::BAD_REQUEST, Json(json!({ "erreur": "unknown theme" }))).into_response();
     }
-    state.set_ui_pref("theme", json!(id));
+    if let Err(e) = state.set_ui_pref("theme", json!(id)) {
+        return save_failed(e);
+    }
     Json(json!({ "ok": true })).into_response()
 }
 
@@ -4076,7 +4079,9 @@ fn handle_ui_lang(state: &UiState, body: &Bytes) -> Response {
     if lang != "fr" && lang != "en" {
         return (StatusCode::BAD_REQUEST, Json(json!({ "erreur": "unknown language" }))).into_response();
     }
-    state.set_ui_pref("langue", json!(lang));
+    if let Err(e) = state.set_ui_pref("langue", json!(lang)) {
+        return save_failed(e);
+    }
     notify_native_ui(NativeUiCommand::RefreshLang);
     Json(json!({ "ok": true, "langue": lang })).into_response()
 }

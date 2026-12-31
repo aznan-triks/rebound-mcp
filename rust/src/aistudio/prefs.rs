@@ -195,7 +195,7 @@ pub fn load_aistudio_prefs() -> AiStudioPrefs {
     let context_critical_pct = obj
         .get("contextCriticalPct")
         .and_then(|v| v.as_u64())
-        .map(|n| n.clamp((context_warn_pct as u64).saturating_add(5), 99) as u8)
+        .map(|n| n.clamp((context_warn_pct as u64).saturating_add(5).min(99), 99) as u8)
         .unwrap_or(80u8.max(context_warn_pct.saturating_add(5).min(99)));
     let auto_wrap_up_enabled = obj
         .get("autoWrapUpEnabled")
@@ -330,7 +330,7 @@ impl AiStudioPrefs {
         }
         if let Some(cc) = patch_obj.get("contextCriticalPct").and_then(|v| v.as_u64()) {
             self.context_critical_pct =
-                cc.clamp((self.context_warn_pct as u64).saturating_add(5), 99) as u8;
+                cc.clamp((self.context_warn_pct as u64).saturating_add(5).min(99), 99) as u8;
             cfg_patch.insert(
                 "aistudio.contextCriticalPct".to_string(),
                 json!(self.context_critical_pct),
@@ -460,7 +460,7 @@ impl AiStudioPrefs {
             self.dynamic_thinking,
             self.hide_remote_debugging_banner,
             self.default_profile,
-            self.custom_profiles.len()
+            serde_json::to_string(&self.custom_profiles).unwrap_or_default()
         )
     }
 }

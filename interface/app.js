@@ -184,6 +184,12 @@ let dernierEtat = null, dernierMcp = null, dernierReseau = null, arbreCoupeActue
 let mcpEtaitEnMarche = null;
 let instancePort = URL_INSTANCE || Number(localStorage.getItem('instance_port') || '0');
 let sessionFiltre = '';
+// What the window shows: one project and one session filter. Any change goes through choisirProjet() or resetVueStudio(), which
+// bump vueGen: an answer asked for before the change belongs to another view and must not be painted (vueGardee).
+let vueGen = 0;
+let vuePort = instancePort, vueDossier = '';
+let portArrete = 0;                 // the project on screen when it is known to be stopped
+const brouillonsGardes = new Map(); // project folder -> unsaved drafts of a project that left the screen
 let vueMultiPref = localStorage.getItem('studio_vue_multi') === '1';
 let vueMultiLayout = ['grid', 'cols', 'rows'].includes(localStorage.getItem('studio_multi_layout'))
   ? localStorage.getItem('studio_multi_layout')
@@ -210,6 +216,7 @@ function estModeIdeActif() {
 }
 let majModeIdeUI = () => {};
 let syncIdePourFichier = async () => false;
+let rechargerBrouillon = async () => {};
 let arreterSuiviJobIde = () => {};
 let instancesConnues = [];
 let filtreAppelsMode = ['all', 'errors', 'read', 'write'].includes(localStorage.getItem('seance_filtre_appels'))
@@ -219,7 +226,11 @@ const appelsOuverts = new Set();
 function sauverPrefs(patch) {
   if (readOnlyAuthMode || EMBED_MODE) return;
   if (!patch || typeof patch !== 'object' || !Object.keys(patch).length) return;
-  api('prefs', patch).catch(() => {});
+  garderPreference('prefs', patch);
+}
+// Without a word, a preference that could not be saved would come back to its old value at the next start.
+function garderPreference(chemin, corps) {
+  return api(chemin, corps).then(r => { if (r.ok === false) toast(r.message, true); }).catch(() => {});
 }
 let appVersion = '';
 let dernierUpdate = null;
@@ -261,8 +272,12 @@ let configuredSandboxEngine = 'docker';
 let configuredCustomCli = '';
 let configuredTunnel = 'cloudflare';
 let configuredTrustMode = 'standard';
-async function ouvrirReglagesProjet(dossier) {
+function choisirPortee(dossier) {
+  if (reglagesProjet !== (dossier || '')) fermerConfirm();
   reglagesProjet = dossier || '';
+}
+async function ouvrirReglagesProjet(dossier) {
+  choisirPortee(dossier);
   filtreModifiesSeulement = false;
   if ($('#cb-filtre-modifies')) $('#cb-filtre-modifies').checked = false;
   ouvrirOnglet('reglages');
@@ -594,7 +609,55 @@ function imageStudio(chemin, port) {
     .catch(() => img.replaceWith(Object.assign(document.createElement('div'), { className: 'l saut', textContent: chemin })));
   return img;
 }
+function vueGardee() { const g = vueGen; return () => g === vueGen; }
+function dossierDuPort(port) {
+  const connu = instancesConnues.find(i => i.port === port) || (dernierMcp && dernierMcp.port === port ? dernierMcp : null);
+  return (connu && connu.dossier) || '';
+}
+function choisirProjet(port, { filtre = '', memoriser = true } = {}) {
+  instancePort = port;
+  if (memoriser) {
+    localStorage.setItem('instance_port', String(port));
+    sauverPrefs({ selectedPort: port });
+  }
+  sessionFiltre = filtre;
+  resetVueStudio();
+}
+// Unsaved drafts follow their project: kept aside when it leaves the screen, back when it returns.
+function echangerBrouillons() {
+  const cle = () => vueDossier || String(vuePort);
+  const sales = [...ideDrafts].filter(([, d]) => d.dirty);
+  if (sales.length) brouillonsGardes.set(cle(), sales);
+  ideDrafts.clear();
+  vuePort = instancePort;
+  vueDossier = dossierDuPort(instancePort);
+  const rendus = brouillonsGardes.get(cle()) || [];
+  brouillonsGardes.delete(cle());
+  for (const [chemin, d] of rendus) {
+    ideDrafts.set(chemin, d);
+    fichiersTouches.set(chemin, entreeOuverte(chemin));
+    ajouterOnglet(chemin);
+  }
+}
+const aBrouillonNonEnregistre = () => brouillonsGardes.size > 0 || [...ideDrafts.values()].some(d => d.dirty);
+// An <img> or a link cannot send the X-Token header: the bytes are fetched, then shown through a blob URL.
+function chargerCapture(img, url, { lien = null, frais = false } = {}) {
+  if (img.dataset.demande === url && img.src && !frais) { if (lien) lien.href = img.src; return; }
+  img.dataset.demande = url;
+  if (lien) lien.hidden = true;
+  fetch(url, { headers: { 'X-Token': JETON } })
+    .then(r => (r.ok ? r.blob() : Promise.reject(new Error(String(r.status)))))
+    .then(blob => {
+      if (img.dataset.demande !== url) return;
+      if (img.src.startsWith('blob:')) URL.revokeObjectURL(img.src);
+      img.src = URL.createObjectURL(blob);
+      if (lien) { lien.href = img.src; lien.hidden = NATIVE_MODE; }   // the native window opens http(s) links only
+    })
+    .catch(() => { if (img.dataset.demande === url) { img.removeAttribute('src'); delete img.dataset.demande; } });
+}
 function resetVueStudio() {
+  vueGen++;
+  fermerConfirm();
   arreterReflexion();
   effacerCurseurs();
   fichiersActifsParAgent.clear();
@@ -603,12 +666,15 @@ function resetVueStudio() {
   racine = null; sceneDepuis = 0; sceneVue = false; rafraichirArbre = true;
   attente.length = 0; vus.clear();
   fichiersTouches.clear(); ordreOngletsEd.length = 0; fichierAffiche = null;
-  ideDrafts.clear(); ideRenderedJobIds.clear();
+  echangerBrouillons(); ideRenderedJobIds.clear();
+  hunksActuels = [];
+  for (const id of ['#ed-copier', '#ed-copier-chemin', '#ed-ouvrir-os', '#ed-prev-hunk', '#ed-next-hunk']) if ($(id)) $(id).disabled = true;
   if (typeof arreterSuiviJobIde === 'function') arreterSuiviJobIde();
   if ($('#ide-editor-wrap')) $('#ide-editor-wrap').hidden = true;
   if ($('#ide-conflict-bar')) $('#ide-conflict-bar').hidden = true;
   if ($('#editeur')) $('#editeur').hidden = false;
-  $('#ed-onglets').replaceChildren(); $('#ed-code').replaceChildren(); $('#ed-vide').hidden = false;
+  $('#ed-code').replaceChildren(); $('#ed-vide').hidden = false;
+  majOngletsEditeur();
   $('#ed-titre').textContent = t('ui.studio.editor_idle'); $('#ed-titre').className = '';
   if ($('#ed-sess-badge')) { $('#ed-sess-badge').hidden = true; $('#ed-sess-badge').innerHTML = ''; }
   if ($('#ed-badge')) { $('#ed-badge').hidden = true; $('#ed-badge').textContent = ''; }
@@ -623,7 +689,7 @@ function resetVueStudio() {
   if (typeof majBarreTimeline === 'function') majBarreTimeline();
   apercuBase = ''; apercuPage = '';
   apercuCapture = null; apercuDevUrl = '';
-  if ($('#apercu-frame')) { $('#apercu-frame').hidden = true; $('#apercu-frame').removeAttribute('src'); }
+  if ($('#apercu-frame')) { $('#apercu-frame').hidden = true; $('#apercu-frame').removeAttribute('src'); delete $('#apercu-frame').dataset.liveUrl; }
   if ($('#apercu-capture-wrap')) $('#apercu-capture-wrap').hidden = true;
   if ($('#apercu-rich')) { $('#apercu-rich').hidden = true; $('#apercu-rich').replaceChildren(); }
   if ($('#apercu-vide')) $('#apercu-vide').hidden = false;
@@ -634,6 +700,7 @@ function resetVueStudio() {
   if (typeof syncToggleMinimap === 'function') syncToggleMinimap();
   dernierFilSig = ''; dernierFilTs = 0; dernierFilEl = null; dernierFilCount = 1;
   $('#terminal').replaceChildren(); nbCmds = 0; $('#term-compte').textContent = '';
+  $('#stat-cmds').textContent = '0'; $('#stat-modifies').textContent = '0';
   $('#mcp-direct').replaceChildren(); $('#mcp-direct').dataset.vide = t('ui.studio.waiting');
   if (typeof majPlanStudio === 'function') majPlanStudio(null);
 }
@@ -650,6 +717,8 @@ function appliquerTextes() {
   for (const el of document.querySelectorAll('[data-t-placeholder]')) el.placeholder = t(el.dataset.tPlaceholder);
   for (const el of document.querySelectorAll('[data-t-aria-label]')) el.setAttribute('aria-label', t(el.dataset.tAriaLabel));
   libelleFilm();
+  if (typeof syncModalFilmEtat === 'function') syncModalFilmEtat();
+  if (ongletActuel === 'integrer') rendrePanneauIntegrer();
   if ($('#brand-version') && appVersion) {
     const updAvail = Boolean(dernierUpdate && dernierUpdate.updateAvailable && dernierUpdate.latestVersion);
     $('#brand-version').textContent = updAvail ? `v${appVersion} ↑` : 'v' + appVersion;
@@ -715,13 +784,20 @@ function confirmerAction(message, onOk, opts) {
   const box = $('#bandeau-confirm'), txt = $('#confirm-texte');
   if (!box || !txt) return;
   confirmCallback = onOk;
+  if (!box.contains(document.activeElement)) confirmRetour = document.activeElement;
   txt.textContent = message;
   box.hidden = false;
   try { $('#btn-confirm-cancel')?.focus({ preventScroll: true }); } catch {}
 }
+let confirmRetour = null;   // where the keyboard focus was before the question
 function fermerConfirm() {
   confirmCallback = null;
-  if ($('#bandeau-confirm')) $('#bandeau-confirm').hidden = true;
+  const box = $('#bandeau-confirm');
+  if (!box || box.hidden) return;
+  const rendre = box.contains(document.activeElement) || document.activeElement === document.body;
+  box.hidden = true;
+  if (rendre && confirmRetour && confirmRetour.isConnected) confirmRetour.focus({ preventScroll: true });
+  confirmRetour = null;
 }
 $('#btn-confirm-ok')?.addEventListener('click', async () => {
   const fn = confirmCallback;
@@ -731,6 +807,7 @@ $('#btn-confirm-ok')?.addEventListener('click', async () => {
 $('#btn-confirm-cancel')?.addEventListener('click', fermerConfirm);
 
 async function api(chemin, corps) {
+  if (corps && corps.port && corps.port === portArrete) throw new Error(t('ui.err.project_stopped', { folder: nomDossier(vueDossier) }));
   const opts = {
     method: corps === undefined ? 'GET' : 'POST',
     headers: { 'X-Token': JETON, 'Content-Type': 'application/json' },
@@ -838,16 +915,25 @@ function afficherEtat(e, depuisTexte = false) {
 }
 let mcpReqSeq = 0, mcpAppliedSeq = 0;
 async function fetchMcpLatest() {
-  const seq = ++mcpReqSeq;
+  const seq = ++mcpReqSeq, encore = vueGardee();
   const mcp = await api('mcp' + mcpQuery());
-  if (seq < mcpAppliedSeq) return null;
+  if (seq < mcpAppliedSeq || !encore()) return null;
   mcpAppliedSeq = seq;
-  return mcp;
+  return mcpDuProjetAffiche(mcp);
+}
+// The project on screen stopped or stopped answering: it stays on screen as stopped, another project's answer never replaces it.
+function mcpDuProjetAffiche(m) {
+  if (!m.enMarche || !vueDossier || !instancePort || m.port === instancePort) return m;
+  return {
+    enMarche: false, port: instancePort, dossier: vueDossier, readOnlyAuth: m.readOnlyAuth,
+    instances: m.instances, permanentes: m.permanentes, erreur: t('ui.err.project_stopped', { folder: nomDossier(vueDossier) }),
+  };
 }
 let sondeEnCours = false, sondeEchecs = 0;
 async function sonder() {
   if (sondeEnCours) return;
   sondeEnCours = true;
+  const encore = vueGardee();
   const t0 = performance.now();
   try {
     const [etat, mcp] = await Promise.all([api('etat'), fetchMcpLatest()]);
@@ -860,7 +946,10 @@ async function sonder() {
     majHealthUI(sondeEchecs === 1 ? 'warn' : 'err');
     $('#connexion').hidden = false;
   }
-  finally { sondeEnCours = false; }
+  finally {
+    sondeEnCours = false;
+    if (!encore()) sonder();   // the project changed meanwhile: its own call was skipped, ask again for it
+  }
 }
 
 // ---- Live view: sleek animated strip + bridge during AI thinking phase ----
@@ -1123,7 +1212,7 @@ function formaterPlanMarkdown(plan) {
   if (goals.length) lines.push(`# ${goals[0]}`);
   const done = Number(plan.doneSteps || 0);
   const total = Number(plan.totalSteps || 0);
-  lines.push(`Progress: ${done}/${total}`);
+  lines.push(t('ui.studio.plan_progress_md', { done, total }));
   const markMap = { done: '[x]', in_progress: '[~]', blocked: '[!]', pending: '[ ]' };
   const steps = Array.isArray(plan.steps) ? plan.steps : [];
   for (const s of steps) {
@@ -1134,6 +1223,15 @@ function formaterPlanMarkdown(plan) {
   return lines.join('\n');
 }
 
+// `position: fixed` counts from the nearest contained ancestor (.zone-studio, .carte), not from the window: measure that origin.
+function origineFixe(pop) {
+  const sonde = document.createElement('i');
+  sonde.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0';
+  pop.before(sonde);
+  const r = sonde.getBoundingClientRect();
+  sonde.remove();
+  return r;
+}
 function positionnerPlanPop() {
   const pop = $('#live-plan-pop');
   const pill = $('#live-plan-pill');
@@ -1144,8 +1242,9 @@ function positionnerPlanPop() {
   const popW = Math.min(maxW, pop.offsetWidth || 340);
   const left = Math.max(8, Math.min(window.innerWidth - popW - 8, r.left));
   const top = Math.min(window.innerHeight - 80, r.bottom + 6);
-  pop.style.left = `${Math.round(left)}px`;
-  pop.style.top = `${Math.round(top)}px`;
+  const o = origineFixe(pop);
+  pop.style.left = `${Math.round(left - o.left)}px`;
+  pop.style.top = `${Math.round(top - o.top)}px`;
 }
 
 function rendrePopoverPlan(plan) {
@@ -1275,7 +1374,7 @@ function rendrePopoverPlan(plan) {
         await navigator.clipboard.writeText(md);
         toast(t('ui.studio.plan_copied'));
       } catch {
-        toast(md.slice(0, 120));
+        toast(t('ui.studio.copy_failed'), true);
       }
     });
     actions.append(btnCopy);
@@ -1487,7 +1586,7 @@ function majStatutLive(actif, agentsActifs = [], actionType = '') {
         agentsPill.innerHTML = `${GEAR_SVG_HTML}<span class="barre-agents-count">${echappeHtml(countTxt)}</span>`;
       }
       agentsPill.title = allSess.map(s => {
-        const act = s.activeTool ? `${s.activeTool}${s.activeTarget ? ' · ' + s.activeTarget : ''}` : (s.lastTool ? `${s.lastTool}${s.lastTarget ? ' · ' + s.lastTarget : ''}` : `${s.calls} call(s)`);
+        const act = s.activeTool ? `${s.activeTool}${s.activeTarget ? ' · ' + s.activeTarget : ''}` : (s.lastTool ? `${s.lastTool}${s.lastTarget ? ' · ' + s.lastTarget : ''}` : t('ui.studio.calls_count', { count: s.calls }));
         return `${s.label} — ${act}`;
       }).join('\n');
     } else if (agentsPill.dataset.sig) {
@@ -1807,16 +1906,16 @@ function positionnerPopover(pop, anchor = null) {
   if (pop.classList.contains('sessions-menu-pop')) {
     const btn = anchor || $('#sessions-pilules .sessions-menu-btn');
     if (btn) {
-      const ar = btn.getBoundingClientRect();
+      const ar = btn.getBoundingClientRect(), o = origineFixe(pop);
       pop.style.transform = '';
-      pop.style.top = `${Math.round(ar.bottom + 6)}px`;
-      pop.style.left = `${Math.round(ar.left)}px`;
+      pop.style.top = `${Math.round(ar.bottom + 6 - o.top)}px`;
+      pop.style.left = `${Math.round(ar.left - o.left)}px`;
       const r = pop.getBoundingClientRect();
       const pad = 8;
       let left = ar.left;
       if (left + r.width > window.innerWidth - pad) left = window.innerWidth - pad - r.width;
       if (left < pad) left = pad;
-      pop.style.left = `${Math.round(left)}px`;
+      pop.style.left = `${Math.round(left - o.left)}px`;
       const availH = Math.max(140, window.innerHeight - ar.bottom - 14);
       pop.style.maxHeight = `${Math.min(340, Math.round(availH))}px`;
       return;
@@ -1923,6 +2022,8 @@ addEventListener('keydown', e => {
     if (!$('#film-modal').hidden) { fermerModalFilm(); return; }
     if (!$('#ed-recherche').hidden) { fermerRechercheEditeur(); return; }
     if (document.querySelector('.multi-tile-plan-pop:not([hidden])')) { fermerPlansTuilesMulti(0); return; }
+    const plusOuvert = document.querySelector('.ui-more-wrap.ouvert');
+    if (plusOuvert) { fermerTousMenus(); plusOuvert.querySelector('.ui-more-btn')?.focus({ preventScroll: true }); return; }
     if (vueMultiActive && multiZoomPort) { basculerZoomTuileMulti(0); return; }
     if (document.body.classList.contains('plein') && !film) pleinEcran(false);
   }
@@ -2279,11 +2380,9 @@ async function rendreApercuAdaptatif(flash = false) {
   if (vpGroup) vpGroup.hidden = !(mode === 'server' || mode === 'html');
 
   if (mode === 'capture' && apercuCapture && capWrap && capImg) {
-    const url = `/api/scene-capture${mcpQuery(`name=${encodeURIComponent(apercuCapture.name)}`)}&_t=${Date.now()}`;
-    capImg.src = url;
+    chargerCapture(capImg, `./api/scene-capture${mcpQuery(`name=${encodeURIComponent(apercuCapture.name)}`)}`, { lien, frais: flash });
     capWrap.hidden = false;
     if (nom) nom.textContent = apercuCapture.label || apercuCapture.name;
-    if (lien) { lien.href = url; lien.hidden = false; }
     if (dot) { dot.hidden = false; dot.classList.remove('loading'); }
     if (st) { st.hidden = false; st.className = 'apercu-statut ok'; st.textContent = t('ui.studio.preview_capture_badge'); }
     if (capPin) {
@@ -2330,7 +2429,7 @@ async function rendreApercuAdaptatif(flash = false) {
   }
 
   if (mode === 'file' && fichierAffiche && estFichierPrevisualisable(fichierAffiche.chemin) && rich) {
-    const ch = fichierAffiche.chemin;
+    const ch = fichierAffiche.chemin, encore = vueGardee();
     const ext = ch.split('.').pop().toLowerCase();
     if (nom) nom.textContent = ch.split('/').pop();
     if (dot) { dot.hidden = false; dot.classList.remove('loading'); }
@@ -2345,6 +2444,7 @@ async function rendreApercuAdaptatif(flash = false) {
       if (txt === null && fichierAffiche.existe) {
         const r = await api('scene-file' + mcpQuery(`path=${encodeURIComponent(ch)}&raw=1`)).catch(() => null);
         if (r && r.ok && typeof r.texte === 'string') txt = r.texte;
+        if (!encore() || fichierAffiche?.chemin !== ch || resoudreModeApercuActif() !== 'file') return;
       }
       if (ext === 'json') {
         let pretty = txt || '';
@@ -2608,12 +2708,14 @@ async function copierTexte(txt) {
 }
 $('#ed-copier').addEventListener('click', async () => {
   if (!fichierAffiche) return;
-  let contenu = fichierAffiche.apres ?? fichierAffiche.avant ?? null;
+  const saisi = $('#ide-editor-wrap')?.hidden === false ? ideDrafts.get(fichierAffiche.chemin) : null;
+  let contenu = saisi ? saisi.text : (fichierAffiche.apres ?? fichierAffiche.avant ?? null);
   if (contenu === null && fichierAffiche.existe) {
     const r = await api('scene-file' + mcpQuery(`path=${encodeURIComponent(fichierAffiche.chemin)}&raw=1`)).catch(() => null);
     if (r && r.ok && typeof r.texte === 'string') contenu = r.texte;
   }
   if (contenu !== null) copierTexte(contenu);
+  else toast(t('ui.studio.copy_failed'), true);
 });
 $('#ed-copier-chemin')?.addEventListener('click', async () => {
   if (!fichierAffiche || !fichierAffiche.chemin) return;
@@ -2759,7 +2861,7 @@ function majHudFilm() {
   if (enCours) {
     const ecoule = (enPause ? recPauseDebut : Date.now()) - recDebut - recPauseTotal;
     $('#rec-chrono').textContent = enPause ? `${formaterDuree(ecoule)} · ${t('ui.studio.rec_paused')}` : formaterDuree(ecoule);
-    $('#rec-taille').textContent = `${(recOctets / 1048576).toFixed(1)} MB`;
+    $('#rec-taille').textContent = `${formaterMo(recOctets)} ${t('ui.unit.mb')}`;
   }
 }
 function libelleFilm() {
@@ -2966,8 +3068,8 @@ function rendreDockEnregistrements() {
     const meta = Object.assign(document.createElement('div'), { className: 'rec-card-meta' });
     const when = rec.createdAt ? new Date(rec.createdAt).toLocaleTimeString().slice(0, 5) : '';
     const parts = [formaterDuree(rec.durationMs)];
-    if (hasMp4) parts.push(`MP4 ${formaterMo(rec.mp4Bytes)} MB`);
-    else if (hasRaw) parts.push(`${rawExt.toUpperCase()} ${formaterMo(rec.rawBytes)} MB`);
+    if (hasMp4) parts.push(`MP4 ${formaterMo(rec.mp4Bytes)} ${t('ui.unit.mb')}`);
+    else if (hasRaw) parts.push(`${rawExt.toUpperCase()} ${formaterMo(rec.rawBytes)} ${t('ui.unit.mb')}`);
     if (rec.encoder) parts.push(rec.encoder);
     if (rec.project) parts.push(rec.project);
     if (when) parts.push(when);
@@ -3097,7 +3199,7 @@ function ouvrirDockEnregistrements(open, previewId = null) {
   dock.hidden = !show;
   if (btn) btn.setAttribute('aria-expanded', String(show));
   if (show) {
-    chargerEnregistrements().then(() => {
+    chargerEnregistrements(true).then(() => {
       if (previewId) {
         const found = recordingsList.find(r => r.id === previewId);
         if (found) ouvrirApercuDockEnregistrement(found);
@@ -3109,7 +3211,14 @@ function ouvrirDockEnregistrements(open, previewId = null) {
   }
 }
 
-async function chargerEnregistrements() {
+async function chargerEnregistrements(dire = false) {
+  const reprogrammer = () => {
+    if (!recordingsList.some(estRecActif) || recordingsPollTimer) return;
+    recordingsPollTimer = setTimeout(() => {
+      recordingsPollTimer = null;
+      chargerEnregistrements();
+    }, 900);
+  };
   try {
     const r = await api('films');
     if (r && r.ok && Array.isArray(r.recordings)) {
@@ -3131,7 +3240,7 @@ async function chargerEnregistrements() {
               encoder: rec.encoder || 'h264',
             }));
           } else if (rec.status === 'error') {
-            toast(t('ui.studio.compress_failed', { err: rec.error || 'error' }), true);
+            toast(t('ui.studio.compress_failed', { err: rec.error || t('ui.err.request_failed') }), true);
           }
         }
       }
@@ -3140,23 +3249,18 @@ async function chargerEnregistrements() {
       majBarreStatutEnregistrements();
       rendreDockEnregistrements();
       syncModalFilmEtat();
-      if (recordingsList.some(estRecActif)) {
-        if (!recordingsPollTimer) {
-          recordingsPollTimer = setTimeout(() => {
-            recordingsPollTimer = null;
-            chargerEnregistrements();
-          }, 900);
-        }
-      }
     }
-  } catch {}
+  } catch (e) {
+    if (dire) toast(e.message, true);
+  }
+  reprogrammer();   // a missed poll must not freeze the progress of a running encode
 }
 
 async function actionEnregistrement(action, id = '', extra = {}) {
   try {
     const r = await api('film-action', { action, id, ...extra });
     if (!r || !r.ok) {
-      toast((r && r.erreur) || 'error', true);
+      toast((r && r.erreur) || t('ui.err.request_failed'), true);
       return;
     }
     if (action === 'delete') {
@@ -3218,7 +3322,12 @@ async function envoyerPriseServeur(blob, ext, dureeMs, mode = 'live') {
       ? t('ui.studio.rec_replay_done')
       : (aFfmpeg ? t('ui.studio.rec_encoding_bg') : t('ui.studio.rec_saved_dock')));
   } catch (e) {
-    toast(t('ui.studio.rec_error', { err: e.message }), true);
+    // The take exists only here: hand it to the user as a file instead of losing it.
+    const nom = `rebound-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.${ext || 'webm'}`;
+    const lien = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob), download: nom });
+    lien.click();
+    setTimeout(() => URL.revokeObjectURL(lien.href), 60000);
+    toast(t('ui.studio.rec_error_saved', { err: e.message, name: nom }), true);
   } finally {
     uploadingCount = Math.max(0, uploadingCount - 1);
     await chargerEnregistrements();
@@ -3280,10 +3389,10 @@ function creerEnregistreur(flux, format) {
       return { rec, type: rec.mimeType || c.mimeType || 'video/webm', ext: (rec.mimeType || c.mimeType).startsWith('video/mp4') ? 'mp4' : c.ext };
     } catch {}
   }
-  throw new Error('MediaRecorder unavailable');
+  throw new Error(t('ui.studio.rec_unavailable'));
 }
 
-addEventListener('beforeunload', e => { if (film || uploadingCount > 0) e.preventDefault(); });
+addEventListener('beforeunload', e => { if (film || uploadingCount > 0 || aBrouillonNonEnregistre()) e.preventDefault(); });
 async function filmer(opts = {}) {
   if (film) {
     try { if (film.state !== 'inactive') film.stop(); } catch {}
@@ -3294,7 +3403,7 @@ async function filmer(opts = {}) {
     return toast(t('ui.studio.rec_replay_need_steps'), true);
   }
   if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
-    return toast(t('ui.studio.rec_error', { err: 'Screen capture API unavailable in this window' }), true);
+    return toast(t('ui.studio.rec_error', { err: t('ui.studio.rec_unavailable') }), true);
   }
   let flux;
   try {
@@ -3329,7 +3438,7 @@ async function filmer(opts = {}) {
   filmerReplayActif = mode === 'replay';
   film = recObj.rec;
   film.ondataavailable = e => { if (e.data && e.data.size) { morceaux.push(e.data); recOctets += e.data.size; } };
-  film.onerror = e => { toast(t('ui.studio.rec_error', { err: (e.error && e.error.message) || 'error' }), true); };
+  film.onerror = e => { toast(t('ui.studio.rec_error', { err: (e.error && e.error.message) || t('ui.err.request_failed') }), true); };
   film.onstop = () => {
     clearInterval(recChronoId); recChronoId = null;
     const dureeMs = (recPauseDebut ? recPauseDebut : Date.now()) - recDebut - recPauseTotal;
@@ -3397,8 +3506,8 @@ $('#filmer-pause')?.addEventListener('click', () => {
 });
 
 // ---- Studio: live file tree, live typed code, scrolling terminal (data: /api/scene?pre=1; fallback: scene-logique.js) ----
-const { diffLignes, fenetre, surligner, choisirEntree, reperes, choisirFilm, opType, opText, enrichirOpsDiffIntra, marquerPlagesHtml, peutAnimer, dureeCurseur, SEUILS_RATTRAPAGE, entreeLecture, allegerFrise, pasSuivant, annulablesDepuis } = window.SceneLogique;
-const FRAPPE_MS = 380, CONTEXTE = 40, TERMINAL_MAX = 80, FICHIERS_MAX = 25, FIL_MAX = 100, TIMELINE_MAX = 60, RATTRAPAGE = SEUILS_RATTRAPAGE.solo, RATTRAPAGE_MULTI = SEUILS_RATTRAPAGE.multi, MEM_BUDGET_TEXTE = 4 * 1024 * 1024;
+const { diffLignes, fenetre, surligner, choisirEntree, reperes, choisirFilm, opType, opText, enrichirOpsDiffIntra, marquerPlagesHtml, peutAnimer, dureeCurseur, SEUILS_RATTRAPAGE, entreeLecture, majEntreeLecture, allegerFrise, pasSuivant, annulablesDepuis } = window.SceneLogique;
+const FRAPPE_MS = 380, CONTEXTE = 40, TERMINAL_MAX = 80, FICHIERS_MAX = 25, ONGLETS_MAX = 20, FIL_MAX = 100, TIMELINE_MAX = 60, RATTRAPAGE = SEUILS_RATTRAPAGE.solo, RATTRAPAGE_MULTI = SEUILS_RATTRAPAGE.multi, MEM_BUDGET_TEXTE = 4 * 1024 * 1024;
 const pause = ms => new Promise(r => setTimeout(r, ms));
 // ---- Moteur d'animation Studio : une seule politique pour Solo et Multi ----
 // vitesseStudio: 0 = instant, 1 = normal, 2 = fast. `vite` = queue is catching up (thresholds: SEUILS_RATTRAPAGE).
@@ -3432,16 +3541,24 @@ function estimerTailleEntree(info) {
   if (Array.isArray(info.ops)) n += info.ops.length * 90;
   return n;
 }
+// The file on screen and files with unsaved typing are never dropped to save memory.
+const fichierRetenu = chemin => (fichierAffiche && chemin === fichierAffiche.chemin) || !!ideDrafts.get(chemin)?.dirty;
+function ajouterOnglet(chemin, devant = true) {
+  const idx = ordreOngletsEd.indexOf(chemin);
+  if (idx !== -1 && !devant) return;
+  if (idx !== -1) ordreOngletsEd.splice(idx, 1);
+  ordreOngletsEd.unshift(chemin);
+  if (ordreOngletsEd.length <= ONGLETS_MAX) return;
+  const trop = ordreOngletsEd.findLastIndex((ch, i) => i > 0 && !fichierRetenu(ch));
+  if (trop !== -1) ordreOngletsEd.splice(trop, 1);
+}
 function elaguerMemoireFichiers() {
   while (fichiersTouches.size > FICHIERS_MAX) {
-    const oldest = fichiersTouches.keys().next().value;
-    if (fichierAffiche && oldest === fichierAffiche.chemin && fichiersTouches.size > 1) {
-      const it = fichiersTouches.keys();
-      it.next();
-      fichiersTouches.delete(it.next().value);
-    } else {
-      fichiersTouches.delete(oldest);
-    }
+    const vieux = [...fichiersTouches.keys()].find(ch => !fichierRetenu(ch));
+    if (vieux === undefined) break;
+    fichiersTouches.delete(vieux);
+    const idx = ordreOngletsEd.indexOf(vieux);
+    if (idx !== -1) ordreOngletsEd.splice(idx, 1);
   }
   let total = 0;
   for (const v of fichiersTouches.values()) total += estimerTailleEntree(v);
@@ -3462,32 +3579,30 @@ function elaguerMemoireFichiers() {
     }
   }
 }
+// Any project file can be opened on demand from the file tree, Ctrl+P Quick Open or a kept draft.
+const entreeOuverte = chemin => ({
+  chemin,
+  outil: 'open',
+  avant: null,
+  apres: null,
+  ops: null,
+  lignesHtml: null,
+  existe: true,
+  erreur: '',
+  changeId: 0,
+  sessionId: '',
+  plus: 0,
+  moins: 0,
+  etat: 'r',
+});
 function ouvrirFichierParChemin(chemin) {
   let info = fichiersTouches.get(chemin);
   if (!info) {
-    // Allow opening any project file on demand from the file tree or Ctrl+P Quick Open.
-    info = {
-      chemin,
-      outil: 'open',
-      avant: null,
-      apres: null,
-      ops: null,
-      lignesHtml: null,
-      existe: true,
-      erreur: '',
-      changeId: 0,
-      sessionId: '',
-      plus: 0,
-      moins: 0,
-      etat: 'r',
-    };
+    info = entreeOuverte(chemin);
     fichiersTouches.set(chemin, info);
     elaguerMemoireFichiers();
-    if (!ordreOngletsEd.includes(chemin)) {
-      ordreOngletsEd.unshift(chemin);
-      if (ordreOngletsEd.length > 20) ordreOngletsEd.pop();
-    }
   }
+  ajouterOnglet(chemin, false);
   suivreDirect = ordreOngletsEd[0] === chemin;
   majBoutonSuivre();
   afficherFichierEditeur(info, false);
@@ -3495,6 +3610,10 @@ function ouvrirFichierParChemin(chemin) {
   emettreEmbedEvent('rebound:file-select', { path: chemin, port: instancePort });
 }
 
+function demanderFermetureOnglet(chemin) {
+  if (!ideDrafts.get(chemin)?.dirty) { fermerOngletEditeur(chemin); return; }
+  confirmerAction(t('ui.confirm.ide_close', { path: chemin }), () => fermerOngletEditeur(chemin), { always: true });
+}
 function fermerOngletEditeur(chemin) {
   ideDrafts.delete(chemin);
   const idx = ordreOngletsEd.indexOf(chemin);
@@ -4463,11 +4582,11 @@ function majOngletsEditeur() {
       });
       closeSp.addEventListener('click', ev => {
         ev.stopPropagation();
-        fermerOngletEditeur(chemin);
+        demanderFermetureOnglet(chemin);
       });
       b.append(closeSp);
       b.addEventListener('auxclick', ev => {
-        if (ev.button === 1) { ev.preventDefault(); fermerOngletEditeur(chemin); }
+        if (ev.button === 1) { ev.preventDefault(); demanderFermetureOnglet(chemin); }
       });
       b.addEventListener('click', () => {
         suivreDirect = ordreOngletsEd[0] === chemin;
@@ -4489,9 +4608,9 @@ function majStatsDiff(plus, moins) {
 const SCENE_CHUNK_LINES = 300;
 function formaterTailleOctets(n) {
   const v = Number(n) || 0;
-  if (v < 1024) return `${v} o`;
-  if (v < 1048576) return `${(v / 1024).toFixed(1)} Ko`;
-  return `${(v / 1048576).toFixed(1)} Mo`;
+  if (v < 1024) return `${v} ${t('ui.unit.b')}`;
+  if (v < 1048576) return `${(v / 1024).toFixed(1)} ${t('ui.unit.kb')}`;
+  return `${(v / 1048576).toFixed(1)} ${t('ui.unit.mb')}`;
 }
 function raisonTexteStudio(e) {
   if (e.erreur) return t('ui.studio.unreadable', { err: e.erreur });
@@ -4535,10 +4654,10 @@ function creerBarreChunk(e, dir) {
     const count = e.totalLignes ? Math.min(SCENE_CHUNK_LINES, Math.max(1, e.totalLignes - fin)) : SCENE_CHUNK_LINES;
     btn.textContent = t('ui.studio.load_next', { count, line: fin, total });
   }
-  btn.addEventListener('click', () => chargerChunkEditeur(e, dir));
+  btn.addEventListener('click', () => chargerChunkEditeur(e, dir, true));
   return btn;
 }
-async function chargerChunkEditeur(e, dir) {
+async function chargerChunkEditeur(e, dir, dire = false) {
   if (!e || e.loadingChunk || fichierAffiche !== e) return;
   if (dir === 'prev' && !e.hasPrev) return;
   if (dir === 'next' && !e.hasMore) return;
@@ -4553,7 +4672,12 @@ async function chargerChunkEditeur(e, dir) {
     const reqLimit = dir === 'prev' ? (curStart - reqOffset) : SCENE_CHUNK_LINES;
     if (reqLimit <= 0) { if (dir === 'prev') e.hasPrev = false; return; }
     const fetched = await chargerFenetreFichier(e, reqOffset, reqLimit);
-    if (fichierAffiche !== e || !fetched || !fetched.ok || !Array.isArray(fetched.lignesHtml)) return;
+    if (fichierAffiche !== e) return;
+    if (!fetched || !fetched.ok || !Array.isArray(fetched.lignesHtml)) {
+      bar?.replaceWith(creerBarreChunk(e, dir));
+      if (dire) toast(t('ui.err.request_failed'), true);
+      return;
+    }
     const debutLu = Number(e.debut) || 0;
     const finLu = Number(e.fin) || (debutLu ? debutLu + 25 : 0);
     const lectureEnCours = !!code.querySelector('.l[data-a-lire="1"]');
@@ -4977,6 +5101,7 @@ let tlReplayVitesse = 1;
 let tlReplayGen = 0;
 let archiveMode = null; // { id, title, createdAt, endedAt, liveBackup }
 let savedSessionsList = [];
+let sessionsSauveesErreur = '';
 
 function majBarreTimeline() {
   const bar = $('#studio-timeline');
@@ -5138,7 +5263,7 @@ async function rejouerCmdAnimee(snap, gen) {
       } else {
         const delai = Math.max(4, Math.round(Math.min(16, 260 / Math.max(1, sortie.length)) / speed));
         for (const l of sortie) {
-          if (estAnnule()) break;
+          if (estAnnule()) { corps.replaceChildren(...sortie.map(x => Object.assign(document.createElement('div'), { textContent: x }))); break; }
           corps.append(Object.assign(document.createElement('div'), { className: 'neuf', textContent: l }));
           term.scrollTop = term.scrollHeight;
           await pause(delai);
@@ -5325,9 +5450,8 @@ function appliquerEtapeTimelineMulti(snap) {
     if (refs.termBody) refs.termBody.scrollTop = refs.termBody.scrollHeight;
     pulseElement(refs.foot, snap.ok !== false ? 'term-ok' : 'term-ko', 660);
   } else if (snap.type === 'ext' && snap.capture && refs.apercuCapWrap && refs.apercuCapImg) {
-    const capUrl = `/api/scene-capture?name=${encodeURIComponent(snap.capture)}&port=${encodeURIComponent(st.port)}`;
     refs.apercuCapWrap.hidden = false;
-    refs.apercuCapImg.src = capUrl;
+    chargerCapture(refs.apercuCapImg, `./api/scene-capture?name=${encodeURIComponent(snap.capture)}&port=${encodeURIComponent(st.port)}`);
     if (refs.apercuEmpty) refs.apercuEmpty.hidden = true;
     if (refs.apercuFrame) refs.apercuFrame.hidden = true;
   }
@@ -5551,7 +5675,9 @@ function majBoutonRewind() {
 }
 if ($('#tl-rewind')) $('#tl-rewind').addEventListener('click', async () => {
   // The list may be a poll behind: read it again before choosing what to undo.
+  const encore = vueGardee();
   const frais = await fetchMcpLatest().catch(() => null);
+  if (!encore()) return;
   if (frais) afficherMcp(frais);
   const ids = changementsDepuisPas(timelineIdx);
   if (!ids.length) return;
@@ -5590,8 +5716,8 @@ function rendreListeSessionsArchive() {
   if (!cont) return;
   if (!savedSessionsList.length) {
     cont.replaceChildren(Object.assign(document.createElement('p'), {
-      className: 'doux',
-      textContent: t('ui.studio.sessions_empty'),
+      className: sessionsSauveesErreur ? 'erreur-champ' : 'doux',
+      textContent: sessionsSauveesErreur || t('ui.studio.sessions_empty'),
     }));
     return;
   }
@@ -5657,18 +5783,19 @@ function rendreListeSessionsArchive() {
 }
 
 async function chargerListeSessionsArchive() {
-  try {
-    const r = await api('sessions-saved' + mcpQuery(''));
-    savedSessionsList = (r && r.ok && Array.isArray(r.sessions)) ? r.sessions : [];
-    rendreListeSessionsArchive();
-  } catch {}
+  const encore = vueGardee();
+  const r = await api('sessions-saved' + mcpQuery('')).catch(e => ({ ok: false, error: e.message }));
+  if (!encore()) return;
+  savedSessionsList = (r && r.ok && Array.isArray(r.sessions)) ? r.sessions : [];
+  sessionsSauveesErreur = r && r.ok ? '' : ((r && (r.error || r.erreur)) || t('ui.err.request_failed'));
+  rendreListeSessionsArchive();
 }
 
 async function sauvegarderSessionCourante(title = '') {
   try {
     const r = await api('sessions-save', { port: instancePort, title: String(title || '').trim() });
     if (!r || !r.ok) {
-      toast((r && r.error) || 'error', true);
+      toast((r && r.error) || t('ui.err.request_failed'), true);
       return;
     }
     toast(t('ui.studio.sessions_saved_ok', { title: (r.session && r.session.title) || title || 'Session' }));
@@ -5683,7 +5810,7 @@ async function actionSessionArchive(action, id, extra = {}) {
   try {
     const r = await api('sessions-saved-action', { port: instancePort, action, id, ...extra });
     if (!r || !r.ok) {
-      toast((r && r.error) || 'error', true);
+      toast((r && r.error) || t('ui.err.request_failed'), true);
       return;
     }
     if (action === 'delete') {
@@ -5700,7 +5827,7 @@ async function exporterSessionArchive(id, title = '') {
   try {
     const r = await api('sessions-saved' + mcpQuery(`id=${encodeURIComponent(id)}&pre=0`));
     if (!r || !r.ok || !r.archive) {
-      toast((r && r.error) || 'error', true);
+      toast((r && r.error) || t('ui.err.request_failed'), true);
       return;
     }
     const blob = new Blob([JSON.stringify(r.archive, null, 2)], { type: 'application/json' });
@@ -5725,7 +5852,7 @@ async function importerSessionArchiveFichier(file) {
     const parsed = JSON.parse(txt);
     const r = await api('sessions-save', { port: instancePort, import: parsed });
     if (!r || !r.ok) {
-      toast((r && r.error) || 'error', true);
+      toast((r && r.error) || t('ui.err.request_failed'), true);
       return;
     }
     toast(t('ui.studio.sessions_imported_ok', { title: (r.session && r.session.title) || file.name }));
@@ -5736,6 +5863,7 @@ async function importerSessionArchiveFichier(file) {
 }
 
 function viderAffichagePourArchive() {
+  vueGen++;
   arreterReplay(false);
   fichiersTouches.clear();
   ordreOngletsEd.length = 0;
@@ -5754,10 +5882,12 @@ function viderAffichagePourArchive() {
 }
 
 async function chargerSessionArchive(id) {
+  const encore = vueGardee();
   try {
     const r = await api('sessions-saved' + mcpQuery(`id=${encodeURIComponent(id)}&pre=1`));
+    if (!encore()) return;
     if (!r || !r.ok || !r.archive) {
-      toast((r && r.error) || 'error', true);
+      toast((r && r.error) || t('ui.err.request_failed'), true);
       return;
     }
     const arch = r.archive;
@@ -5770,9 +5900,9 @@ async function chargerSessionArchive(id) {
       nbCmds,
       nbFil,
       nbTours,
-      termNodes: [...$('#terminal').childNodes].map(n => n.cloneNode(true)),
-      filNodes: [...$('#fil-liste').childNodes].map(n => n.cloneNode(true)),
-      bufferedEvents: [],
+      termNodes: [...$('#terminal').childNodes],   // the nodes themselves: a clone loses its click handlers
+      filNodes: [...$('#fil-liste').childNodes],
+      bufferedEvents: attente.splice(0),
     };
     archiveMode = {
       id: arch.id,
@@ -5829,9 +5959,10 @@ function quitterModeArchive() {
     $('#ed-vide').hidden = false;
   }
   majListeChangements();
+  $('#stat-modifies').textContent = String([...fichiersTouches.values()].filter(f => f.etat !== 'r').length);
   if (buffered.length) {
     if (backup.perdus) signalerPerte(backup.perdus);
-    hydraterScene(buffered);
+    hydraterScene(buffered, { tout: true });
   }
   majBoutonSuivre();
   majBarreTimeline();
@@ -5927,20 +6058,14 @@ function construireEntreeEcrit(e) {
   };
 }
 async function jouerEcrit(e, vite) {
+  const encore = vueGardee();
   const entree = construireEntreeEcrit(e);
   fichiersTouches.delete(e.chemin);
   fichiersTouches.set(e.chemin, entree);
   elaguerMemoireFichiers();
   const existingDraft = ideDrafts.get(e.chemin);
-  if (existingDraft && e.outil !== 'studio_edit') {
-    if (existingDraft.dirty) {
-      existingDraft.conflict = true;
-      if (fichierAffiche && fichierAffiche.chemin === e.chemin && $('#ide-conflict-bar')) {
-        $('#ide-conflict-bar').hidden = false;
-      }
-    } else {
-      ideDrafts.delete(e.chemin);
-    }
+  if (existingDraft && !/^studio_/.test(e.outil || '')) {
+    rechargerBrouillon(e.chemin, existingDraft);
   }
   $('#stat-modifies').textContent = String([...fichiersTouches.values()].filter(f => f.etat !== 'r').length);
   majListeChangements();
@@ -5949,12 +6074,9 @@ async function jouerEcrit(e, vite) {
     const cibleHtml = /\.html?$/i.test(e.chemin) && e.existe ? e.chemin : apercuPage;
     if (cibleHtml) chargerApercu(apercuBase, cibleHtml, true);
   }
-  const idx = ordreOngletsEd.indexOf(e.chemin);
-  if (idx !== -1) ordreOngletsEd.splice(idx, 1);
-  ordreOngletsEd.unshift(e.chemin);
-  if (ordreOngletsEd.length > 20) ordreOngletsEd.pop();
+  ajouterOnglet(e.chemin);
   const sessBadge = e.sessionId ? badgeSessionHtml(e.sessionId) : '';
-  const metaDiff = sessBadge + ((entree.plus || entree.moins) ? `<span class="diff-plus">+${entree.plus}</span><span class="diff-moins">−${entree.moins}</span><span>${e.outil}</span>` : `<span>${e.outil}</span>`);
+  const metaDiff = sessBadge + ((entree.plus || entree.moins) ? `<span class="diff-plus">+${entree.plus}</span><span class="diff-moins">−${entree.moins}</span><span>${echappeHtml(e.outil || '')}</span>` : `<span>${echappeHtml(e.outil || '')}</span>`);
   const cheminFil = e.chemin;
   ajouterFil(e.existe ? (entree.etat === 'n' ? '✨' : '✏️') : '🗑️', cheminFil, metaDiff, () => ouvrirFichierParChemin(cheminFil));
   const nomCourt = e.chemin.split('/').pop();
@@ -5963,6 +6085,7 @@ async function jouerEcrit(e, vite) {
     : t('ui.studio.cursor_edit', { file: nomCourt });
   if (!trouver(e.chemin) && e.existe) ajouterFichier(e.chemin, true);
   await ouvrirCheminVivant(e.chemin, lbl, vite || attente.length >= RATTRAPAGE, e.sessionId || '');
+  if (!encore()) return;
   marquer(e.chemin, e.existe ? 'ecrit' : 'parti');
   if (e.avant === null && e.apres === null && !e.ops && e.existe) rafraichirArbre = true;
   if (seulementModifies) filtrerArbre();
@@ -5976,6 +6099,7 @@ async function jouerEcrit(e, vite) {
       if (flashCls) pulseElement($('#cadre-editeur'), flashCls, 900);
     }
     await deplacerCurseurVers($('#ed-titre'), lbl, false, vite, e.sessionId || '', 0.35, true, false, 'edit');
+    if (!encore()) return;
     setCurseurClasse(e.sessionId || '', 'tape', true);
     await afficherFichierEditeur(entree, !vite);
     setCurseurClasse(e.sessionId || '', 'tape', false);
@@ -6154,23 +6278,12 @@ function creerOuMajEntreeLu(e) {
     fichiersTouches.delete(e.chemin);
     fichiersTouches.set(e.chemin, entreeLu);
     elaguerMemoireFichiers();
-    const idx = ordreOngletsEd.indexOf(e.chemin);
-    if (idx !== -1) ordreOngletsEd.splice(idx, 1);
-    ordreOngletsEd.unshift(e.chemin);
-    if (ordreOngletsEd.length > 20) ordreOngletsEd.pop();
-  } else if (entreeLu) {
-    if (entreeLu.etat === 'r') {
-      if (Array.isArray(e.lignesHtml)) entreeLu.lignesHtml = e.lignesHtml;
-      if (e.contenu !== undefined) entreeLu.apres = e.contenu;
-    }
-    if (e.debut) {
-      entreeLu.debut = e.debut;
-      entreeLu.fin = e.fin || 0;
-    }
-  }
+    ajouterOnglet(e.chemin);
+  } else if (entreeLu) majEntreeLecture(entreeLu, e);
   return entreeLu;
 }
 async function animerEventailLectures(lot, vite) {
+  const encore = vueGardee();
   const sid = lot[0].sessionId || '';
   const fanNodes = [];
   let dernierEntree = null, dernierEvt = null;
@@ -6208,6 +6321,7 @@ async function animerEventailLectures(lot, vite) {
     const lblBurst = t('ui.studio.burst_reads', { count: lot.length });
     await deplacerCurseurVers(fanNodes[fanNodes.length - 1], lblBurst, true, false, sid, 0.35, true, false, 'search');
   }
+  if (!encore()) return;
   if (dernierEntree && suivreDirect) {
     const e = dernierEvt;
     const nomCourt = e.chemin === '.' ? '.' : e.chemin.split('/').pop();
@@ -6221,26 +6335,22 @@ async function animerEventailLectures(lot, vite) {
     majOngletsEditeur();
   }
 }
+function voirCapture(capture) {
+  if (!capture) return;
+  apercuCapture = capture;
+  if (ongletInspecteur !== 'apercu') { ongletInspecteur = 'apercu'; majDispositionStudio(); }
+  rendreApercuAdaptatif(true);
+}
+const captureDe = (e, label) => e.capture
+  ? { name: e.capture, dims: e.dims || '', click: e.click || null, url: e.url || '', label, server: e.server || '', tool: e.tool || '' }
+  : null;
 async function jouerExtEvent(e, vite) {
   const cible = e.cible || `${e.server || 'mcp'}/${e.tool || e.outil || 'call'}`;
   majCarteSpatiale('ext', cible, e.sessionId || '');
-  ajouterFil('🖥', cible, `${e.sessionId ? badgeSessionHtml(e.sessionId) : ''}<span class="term-badge ${e.ok ? 'ok' : 'ko'}">${e.ok ? 'OK' : 'ERR'}</span>`, () => {
-    if (e.capture) {
-      if (ongletInspecteur !== 'apercu') setOngletInspecteur('apercu');
-      rendreApercuAdaptatif(true);
-    }
-  });
+  ajouterFil('🖥', cible, `${e.sessionId ? badgeSessionHtml(e.sessionId) : ''}<span class="term-badge ${e.ok ? 'ok' : 'ko'}">${e.ok ? 'OK' : 'ERR'}</span>`, e.capture ? () => voirCapture(captureDe(e, cible)) : null);
   pousserTimeline({ type: 'ext', label: cible.slice(0, 32), cible, sessionId: e.sessionId || '', ok: e.ok !== false, capture: e.capture || '', dims: e.dims || '', click: e.click || null, url: e.url || '', server: e.server || '', tool: e.tool || '' });
   if (e.capture) {
-    apercuCapture = {
-      name: e.capture,
-      dims: e.dims || '',
-      click: e.click || null,
-      url: e.url || '',
-      label: cible,
-      server: e.server || '',
-      tool: e.tool || ''
-    };
+    apercuCapture = captureDe(e, cible);
     rendreApercuAdaptatif(true);
   } else if (e.click && apercuCapture) {
     apercuCapture.click = e.click;
@@ -6277,6 +6387,7 @@ async function jouerMetaEvent(e, vite) {
 }
 async function jouerScene() {
   enJeu = true;
+  let encore = vueGardee();
   arreterReflexion(false);
   let qDone = 0, qTotal = attente.length;
   const qPill = $('#live-queue-pill'), qTxt = $('#live-queue-txt'), qFill = $('#live-queue-fill');
@@ -6294,6 +6405,7 @@ async function jouerScene() {
   majStatutLive(true);
   try {
     while (attente.length) {
+      encore = vueGardee();
       majQueue();
       const e = attente.shift(), vite = !animerActif() || attente.length >= RATTRAPAGE;
       const actType = e.type === 'lu' ? 'read' : e.type === 'ecrit' ? 'write' : 'cmd';
@@ -6329,6 +6441,7 @@ async function jouerScene() {
         setCurseurMode(e.sessionId || '', modeLu);
         const estDir = !!e.isDir || e.outil === 'list_directory';
         const noeudLu = await ouvrirCheminVivant(e.chemin, lblLu, vite || attente.length >= RATTRAPAGE, e.sessionId || '', estDir);
+        if (!encore()) continue;
         if (e.motif && noeudLu) pulseElement(noeudLu, 'arbre-match-pulse', 950);
         marquer(e.chemin, 'lu');
         const cheminLu = e.chemin;
@@ -6382,7 +6495,7 @@ function hydraterScene(events, opts = {}) {
   let dernierHtml = '';
   const term = $('#terminal');
   const termFrag = document.createDocumentFragment();
-  const sliceEvents = opts.archive ? events.slice(-500) : events.slice(-50);
+  const sliceEvents = opts.tout ? events : events.slice(opts.archive ? -500 : -50);
   for (const e of sliceEvents) {
     if (e.type === 'lu') {
       const nomCourt = e.chemin === '.' ? '.' : e.chemin.split('/').pop();
@@ -6393,13 +6506,10 @@ function hydraterScene(events, opts = {}) {
         entreeLu = neuve;
         fichiersTouches.delete(e.chemin);
         fichiersTouches.set(e.chemin, entreeLu);
-        const idx = ordreOngletsEd.indexOf(e.chemin);
-        if (idx !== -1) ordreOngletsEd.splice(idx, 1);
-        ordreOngletsEd.unshift(e.chemin);
-        if (ordreOngletsEd.length > 20) ordreOngletsEd.pop();
+        ajouterOnglet(e.chemin);
       }
       const cheminLu = e.chemin;
-      ajouterFil('📖', `${cheminLu}${plageTxt}`, `${e.sessionId ? badgeSessionHtml(e.sessionId) : ''}<span>${e.motif || e.outil || 'read'}</span>`, entreeLu ? () => ouvrirFichierParChemin(cheminLu) : null);
+      ajouterFil('📖', `${cheminLu}${plageTxt}`, `${e.sessionId ? badgeSessionHtml(e.sessionId) : ''}<span>${echappeHtml(e.motif || e.outil || 'read')}</span>`, entreeLu ? () => ouvrirFichierParChemin(cheminLu) : null);
       if (entreeLu) {
         pousserTimeline({ type: 'lu', label: `${nomCourt}${plageTxt}`, chemin: cheminLu, entree: entreeLu, sessionId: e.sessionId || '', outil: e.outil || 'read', motif: e.motif || '', isDir: !!e.isDir || e.outil === 'list_directory', zone: e.zone || zonePourChemin(e.chemin), debut: e.debut || 0, fin: e.fin || 0 });
         dernierEntree = entreeLu;
@@ -6408,12 +6518,9 @@ function hydraterScene(events, opts = {}) {
       const entree = construireEntreeEcrit(e);
       fichiersTouches.delete(e.chemin);
       fichiersTouches.set(e.chemin, entree);
-      const idx = ordreOngletsEd.indexOf(e.chemin);
-      if (idx !== -1) ordreOngletsEd.splice(idx, 1);
-      ordreOngletsEd.unshift(e.chemin);
-      if (ordreOngletsEd.length > 20) ordreOngletsEd.pop();
+      ajouterOnglet(e.chemin);
       const sessBadge = e.sessionId ? badgeSessionHtml(e.sessionId) : '';
-      const metaDiff = sessBadge + ((entree.plus || entree.moins) ? `<span class="diff-plus">+${entree.plus}</span><span class="diff-moins">−${entree.moins}</span><span>${e.outil}</span>` : `<span>${e.outil}</span>`);
+      const metaDiff = sessBadge + ((entree.plus || entree.moins) ? `<span class="diff-plus">+${entree.plus}</span><span class="diff-moins">−${entree.moins}</span><span>${echappeHtml(e.outil || '')}</span>` : `<span>${echappeHtml(e.outil || '')}</span>`);
       const cheminFil = e.chemin;
       ajouterFil(e.existe ? (entree.etat === 'n' ? '✨' : '✏️') : '🗑️', cheminFil, metaDiff, () => ouvrirFichierParChemin(cheminFil));
       pousserTimeline({ type: 'ecrit', label: e.chemin.split('/').pop(), chemin: cheminFil, entree, sessionId: e.sessionId || '', outil: e.outil || '', zone: e.zone || zonePourChemin(e.chemin), existe: e.existe !== false });
@@ -6442,10 +6549,8 @@ function hydraterScene(events, opts = {}) {
     } else if (e.type === 'ext') {
       const cible = e.cible || `${e.server || 'mcp'}/${e.tool || e.outil || 'call'}`;
       majCarteSpatiale('ext', cible, e.sessionId || '');
-      ajouterFil('🖥', cible, `${e.sessionId ? badgeSessionHtml(e.sessionId) : ''}<span class="term-badge ${e.ok ? 'ok' : 'ko'}">${e.ok ? 'OK' : 'ERR'}</span>`, null);
-      if (e.capture) {
-        apercuCapture = { name: e.capture, dims: e.dims || '', click: e.click || null, url: e.url || '', label: cible, server: e.server || '', tool: e.tool || '' };
-      }
+      ajouterFil('🖥', cible, `${e.sessionId ? badgeSessionHtml(e.sessionId) : ''}<span class="term-badge ${e.ok ? 'ok' : 'ko'}">${e.ok ? 'OK' : 'ERR'}</span>`, e.capture ? () => voirCapture(captureDe(e, cible)) : null);
+      if (e.capture) apercuCapture = captureDe(e, cible);
     } else if (e.type === 'web') {
       const cible = e.url || 'web';
       majCarteSpatiale('web', cible, e.sessionId || '');
@@ -6715,6 +6820,12 @@ function totalPendingAccessMulti() {
   return n;
 }
 
+// Answers an access request. A refused or lost answer is said: the agent is still waiting.
+async function repondreAcces(id, decision, port) {
+  const r = await api('access-decide', { id, decision, port }).catch(e => ({ ok: false, message: e.message }));
+  if (!r.ok) toast(r.message || t('ui.err.request_failed'), true);
+}
+
 function majTitreFenetre() {
   const parts = [];
   const totalWait = Math.max(pendingAccessCount, totalPendingAccessMulti()) + blockingAlertsCount;
@@ -6723,7 +6834,7 @@ function majTitreFenetre() {
   if (dernierMcp && dernierMcp.enMarche && dernierMcp.dossier) {
     parts.push(nomDossier(dernierMcp.dossier));
   } else if (activeCount > 0) {
-    parts.push(`${activeCount} active`);
+    parts.push(t('ui.title.active', { count: activeCount }));
   }
   parts.push('rebound-mcp');
   document.title = parts.join(' — ');
@@ -6945,7 +7056,7 @@ function afficherDemandesAcces(reqs) {
   dernierSigAcces = sig;
   if (!pending.length) { box.hidden = true; box.replaceChildren(); return; }
   box.hidden = false;
-  const rows = [];
+  const rows = [], port = instancePort || 0;
   if (pending.length >= 2) {
     const bar = Object.assign(document.createElement('div'), { className: 'acces-batch-bar' });
     const lblWrap = Object.assign(document.createElement('span'), { className: 'acces-batch-lbl' });
@@ -6955,9 +7066,7 @@ function afficherDemandesAcces(reqs) {
     const mkBatch = (text, decision, cls) => {
       const b = Object.assign(document.createElement('button'), { type: 'button', className: cls, textContent: text });
       b.addEventListener('click', () => avecChargement(b, async () => {
-        for (const r of pending) {
-          await api('access-decide', { id: r.id, decision, port: instancePort || 0 }).catch(() => {});
-        }
+        for (const r of pending) await repondreAcces(r.id, decision, port);
         dernierSigAcces = '';
         sonderScene();
       }));
@@ -6997,7 +7106,8 @@ function afficherDemandesAcces(reqs) {
       const b = Object.assign(document.createElement('button'), { type: 'button', className: cls, textContent: label });
       b.addEventListener('click', async () => {
         b.disabled = true;
-        await api('access-decide', { id: r.id, decision, port: instancePort || 0 });
+        await repondreAcces(r.id, decision, port);
+        b.disabled = false;
         dernierSigAcces = '';
         sonderScene();
       });
@@ -7024,7 +7134,11 @@ function signalerPerte(nb) {
   ajouterFil('⚠️', msg, '', null);
 }
 async function sonderScene() {
-  const s = await api('scene' + mcpQuery(`depuis=${sceneDepuis}&pre=1${!racine || rafraichirArbre ? '&arbre=1' : ''}`));
+  if (portArrete && portArrete === instancePort) { afficherDemandesAcces([]); return; }
+  const encore = vueGardee(), depuis = sceneDepuis;
+  const s = await api('scene' + mcpQuery(`depuis=${depuis}&pre=1${!racine || rafraichirArbre ? '&arbre=1' : ''}`));
+  // Another project, or events a parallel call already delivered.
+  if (!encore() || depuis !== sceneDepuis) return;
   if (s.absent || s.erreur) { racine = null; sceneDepuis = 0; sceneVue = false; afficherDemandesAcces([]); return; }
   if (s.seq < sceneDepuis) { sceneDepuis = 0; sceneVue = false; racine = null; return; }
   if (s.sessions) syncSessionsMeta(s.sessions);
@@ -7057,6 +7171,8 @@ async function sonderScene() {
   if (!sceneVue) {
     sceneVue = true;
     // Hydrate Studio immediately after page refresh (F5) in one fast batch (no freeze, no speed mutation)
+    // A file opened before this first answer is the user's choice: the scene must not take its place.
+    if (fichierAffiche && !historiqueScene.length) { suivreDirect = false; majBoutonSuivre(); }
     if (s.evenements && s.evenements.length) hydraterScene(s.evenements);
     return;
   }
@@ -7116,6 +7232,7 @@ function fermerPlansTuilesMulti(saufPort = 0) {
 function selectionnerCibleSeanceMulti(port, opts = {}) {
   const nextPort = Number(port) || 0;
   if (!nextPort) return;
+  if (nextPort !== portCibleSeance()) fermerConfirm();
   seanceTargetPort = nextPort;
   for (const [p, refs] of multiTileEls.entries()) {
     refs.root.classList.toggle('selectionne', p === seanceTargetPort);
@@ -7546,19 +7663,14 @@ function basculerVueMulti(oui) {
   }
 }
 
-function focusProjetDepuisMulti(port) {
+function focusProjetDepuisMulti(port, filtre = sessionFiltre) {
   if (!port) return;
-  const changedPort = port !== instancePort;
-  instancePort = port;
-  localStorage.setItem('instance_port', String(instancePort));
+  const change = port !== instancePort || filtre !== sessionFiltre;
   vueMultiPref = false;
   localStorage.setItem('studio_vue_multi', '0');
-  sauverPrefs({ selectedPort: instancePort, studioMulti: false });
+  sauverPrefs({ studioMulti: false });
+  if (change) choisirProjet(port, { filtre: port !== instancePort && filtre === sessionFiltre ? '' : filtre });
   majVueMultiUI(false);
-  if (changedPort) {
-    sessionFiltre = '';
-    resetVueStudio();
-  }
   sonder();
   sonderScene();
 }
@@ -7674,13 +7786,7 @@ function ingererSceneMulti(st, s) {
           const drop = st.tabOrder.pop();
           st.files.delete(drop);
         }
-      } else if (entree) {
-        if (entree.etat === 'r') {
-          if (Array.isArray(e.lignesHtml)) entree.lignesHtml = e.lignesHtml;
-          if (e.contenu !== undefined) entree.apres = e.contenu;
-        }
-        if (e.debut) { entree.debut = e.debut; entree.fin = e.fin || 0; }
-      }
+      } else if (entree) majEntreeLecture(entree, e);
       if (entree) {
         if (st.followLive || !st.selectedFile) st.selectedFile = e.chemin;
         st.dirtyTabs = true;
@@ -8347,13 +8453,22 @@ function ouvrirFichierTuileMulti(st, chemin) {
       if (drop !== chemin) st.files.delete(drop);
     }
   }
+  st.dirtyTree = true;
+  montrerFichierTuile(st, chemin);
+}
+// The clicked file is shown even while the timeline is parked on a past step.
+function montrerFichierTuile(st, chemin) {
   st.codeRenderToken++;
   st.selectedFile = chemin;
   st.followLive = st.tabOrder[0] === chemin;
   st.dirtyTabs = true;
   st.dirtyCode = true;
-  st.dirtyTree = true;
   majTuileMulti(st);
+  const refs = multiTileEls.get(st.port);
+  if (refs && st.dirtyCode && !multiLiveFollow && !st.animating) {
+    st.dirtyCode = false;
+    rendreCodeTuileMulti(refs, st);
+  }
 }
 
 function appliquerPanneauxTuileMulti(refs, st) {
@@ -8385,16 +8500,14 @@ function appliquerPanneauxTuileMulti(refs, st) {
 function chargerApercuTuileMulti(refs, st, flash = false) {
   if (!refs || !st) return;
   if (st.apercuCapture && st.apercuCapture.name) {
-    const capUrl = `/api/scene-capture?name=${encodeURIComponent(st.apercuCapture.name)}&port=${encodeURIComponent(st.port)}&_t=${Date.now()}`;
+    const capUrl = `./api/scene-capture?name=${encodeURIComponent(st.apercuCapture.name)}&port=${encodeURIComponent(st.port)}`;
     refs.apercuNom.textContent = st.apercuCapture.label || st.apercuCapture.name;
-    refs.apercuOpen.href = capUrl;
-    refs.apercuOpen.hidden = false;
     refs.inspDotApercu.hidden = false;
     refs.apercuEmpty.hidden = true;
     refs.apercuFrame.hidden = true;
     if (refs.apercuCapWrap && refs.apercuCapImg) {
       refs.apercuCapWrap.hidden = false;
-      refs.apercuCapImg.src = capUrl;
+      chargerCapture(refs.apercuCapImg, capUrl, { lien: refs.apercuOpen, frais: flash });
       if (flash) {
         pulseElement(refs.apercuCapImg, 'maj', 1400);
         if (refs.inspTabs && refs.inspTabs[0]) pulseElement(refs.inspTabs[0], 'apercu-pulse', 980);
@@ -8451,11 +8564,14 @@ function rendreArbreTuileMulti(refs, st) {
   for (const ch of sorted) {
     const parts = ch.split('/');
     let cur = rootNode;
-    for (const dir of parts.slice(0, -1)) {
+    for (const [i, dir] of parts.slice(0, -1).entries()) {
       if (!cur.enfants.has(dir)) {
-        const d = document.createElement('details');
-        if (q || onlyMod || parts.length <= 2) d.open = true;
-        d.append(Object.assign(document.createElement('summary'), { textContent: '📁 ' + dir }));
+        const d = document.createElement('details'), chemin = parts.slice(0, i + 1).join('/');
+        const filtre = !!(q || onlyMod);
+        d.open = filtre || (st.dossiersOuverts?.get(chemin) ?? parts.length <= 2);
+        const titre = Object.assign(document.createElement('summary'), { textContent: '📁 ' + dir });
+        if (!filtre) titre.addEventListener('click', () => (st.dossiersOuverts ??= new Map()).set(chemin, !d.open));   // kept across redraws
+        d.append(titre);
         cur.el.append(d);
         cur.enfants.set(dir, { el: d, enfants: new Map() });
       }
@@ -8479,14 +8595,15 @@ function rendreArbreTuileMulti(refs, st) {
   refs.treeList.replaceChildren(rootNode.el);
 }
 
+// Changes, not files: one file changed three times is three undos. The server lists the latest ones only;
+// `changementsActifs` is the full count when it sends it.
+function nbChangementsActifs(m) {
+  if (m && Number.isFinite(m.changementsActifs)) return m.changementsActifs;
+  return ((m && m.changements) || []).filter(c => !c.annule).length;
+}
 function rendreChangementsTuileMulti(refs, st) {
   const mods = [...st.files.values()].filter(f => f.etat !== 'r');
   refs.inspChgCount.textContent = String(mods.length);
-  if (refs.bUndoAll) {
-    const undoable = mods.filter(f => f.changeId).length;
-    refs.bUndoAll.hidden = undoable < 2;
-    refs.bUndoAll.dataset.count = String(undoable);
-  }
   if (!mods.length) {
     refs.chgList.replaceChildren(Object.assign(document.createElement('div'), {
       className: 'multi-tree-empty',
@@ -8929,6 +9046,7 @@ function creerTuileMulti(st) {
       if (r && r.ok && typeof r.texte === 'string') txt = r.texte;
     }
     if (txt !== null) copierTexte(txt);
+    else toast(t('ui.studio.copy_failed'), true);
   });
   const bFollow = Object.assign(document.createElement('button'), {
     type: 'button', className: 'mini-btn btn-suivre', textContent: t('ui.studio.follow_live'), title: t('ui.studio.follow_live_title')
@@ -8955,9 +9073,9 @@ function creerTuileMulti(st) {
     type: 'search', placeholder: t('ui.studio.find_placeholder'), autocomplete: 'off'
   });
   const edFindCount = Object.assign(document.createElement('span'), { className: 'doux ed-recherche-compte', textContent: '0/0' });
-  const bFindPrev = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn mini-ico', textContent: '↑', title: 'Previous' });
-  const bFindNext = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn mini-ico', textContent: '↓', title: 'Next' });
-  const bFindClose = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn mini-ico', textContent: '✕', title: 'Close (Esc)' });
+  const bFindPrev = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn mini-ico', textContent: '↑', title: t('ui.studio.find_prev_title') });
+  const bFindNext = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn mini-ico', textContent: '↓', title: t('ui.studio.find_next_title') });
+  const bFindClose = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn mini-ico', textContent: '✕', title: t('ui.studio.find_close_title') });
   edFindBar.append(edFindInput, edFindCount, bFindPrev, bFindNext, bFindClose);
   let tileFindHits = [], tileFindIdx = -1;
   const runTileFind = (jumpDelta = 0) => {
@@ -9242,6 +9360,24 @@ function majPinTuileMulti(refs, st) {
   pin.textContent = label;
 }
 
+const MULTI_RELANCE_MS = 5000;   // a failed read is tried again by a later redraw, never by its own answer
+// Loads the part of a file a tile needs, then redraws it once.
+function chargerCodeTuileMulti(refs, st, info, offset) {
+  info._multiFetching = true;
+  chargerFenetreFichier(info, offset, MULTI_LINES_MAX, st.port).then(fetched => {
+    info._multiFetching = false;
+    if (fetched && fetched.ok && Array.isArray(fetched.lignesHtml)) {
+      info.lignesHtml = fetched.lignesHtml;
+      info.winDebut = fetched.debut || offset;
+      info.winFin = fetched.fin || (info.winDebut + info.lignesHtml.length - 1);
+      info._multiReessai = 0;
+    } else {
+      info._multiReessai = Date.now() + MULTI_RELANCE_MS;
+      if (!info.lignesHtml && !info.raison && !info.erreur) info.raison = 'unknown';
+    }
+    if (st.selectedFile === info.chemin && !st.animating) rendreCodeTuileMulti(refs, st);
+  });
+}
 function rendreCodeTuileMulti(refs, st, opts = {}) {
   const differeLecture = !!(opts && opts.differeLecture);
   const pourLecture = !!(opts && (opts.pourLecture || opts.differeLecture));
@@ -9289,18 +9425,8 @@ function rendreCodeTuileMulti(refs, st, opts = {}) {
   const debutInit = Number(info.debut) || 0;
   const multiHorsFenetre = Array.isArray(info.lignesHtml) && info.lignesHtml.length > 0 && debutInit > 0
     && (debutInit < baseNum || debutInit > (baseNum + info.lignesHtml.length - 1));
-  if (multiHorsFenetre && info.existe && !info._multiFetching) {
-    info._multiFetching = true;
-    const targetOffset = Math.max(1, debutInit - 20);
-    chargerFenetreFichier(info, targetOffset, MULTI_LINES_MAX, st.port).then(fetched => {
-      info._multiFetching = false;
-      if (fetched && fetched.ok && Array.isArray(fetched.lignesHtml)) {
-        info.lignesHtml = fetched.lignesHtml;
-        info.winDebut = fetched.debut || targetOffset;
-        info.winFin = fetched.fin || (info.winDebut + info.lignesHtml.length - 1);
-      }
-      if (st.selectedFile === info.chemin && !st.animating) rendreCodeTuileMulti(refs, st);
-    });
+  if (multiHorsFenetre && info.existe && !info._multiFetching && !(info._multiReessai > Date.now())) {
+    chargerCodeTuileMulti(refs, st, info, Math.max(1, debutInit - 20));
   }
 
   if (wantDiff && Array.isArray(info.ops) && info.ops.length) {
@@ -9352,25 +9478,14 @@ function rendreCodeTuileMulti(refs, st, opts = {}) {
   } else {
     const txt = info.existe ? (info.apres ?? '') : (info.avant ?? '');
     if (!txt) {
-      if (info.existe && !info.raison && !info.erreur && !info._multiFetching) {
-        info._multiFetching = true;
+      if (info.existe && !info.raison && !info.erreur && !info._multiFetching && !info.lignesHtml) {
         const targetOffset = (Number(info.debut) || 0) > 0 ? Math.max(1, Number(info.debut) - 20) : 1;
         code.replaceChildren(refs.codePin, Object.assign(document.createElement('div'), {
           className: 'multi-code-vide',
           textContent: t('ui.studio.loading_chunk')
         }));
         majPinTuileMulti(refs, st);
-        chargerFenetreFichier(info, targetOffset, MULTI_LINES_MAX, st.port).then(fetched => {
-          info._multiFetching = false;
-          if (fetched && fetched.ok && Array.isArray(fetched.lignesHtml)) {
-            info.lignesHtml = fetched.lignesHtml;
-            info.winDebut = fetched.debut || 1;
-            info.winFin = fetched.fin || (info.winDebut + info.lignesHtml.length - 1);
-          } else if (!info.raison && !info.erreur) {
-            info.raison = 'unknown';
-          }
-          if (st.selectedFile === info.chemin && !st.animating) rendreCodeTuileMulti(refs, st);
-        });
+        chargerCodeTuileMulti(refs, st, info, targetOffset);
         return;
       }
       code.replaceChildren(refs.codePin, info.existe !== false && IMAGE_STUDIO.test(info.chemin) ? imageStudio(info.chemin, st.port) : Object.assign(document.createElement('div'), {
@@ -9557,7 +9672,8 @@ function majTuileMulti(st, forceAll = false, fromAnim = false) {
           const b = Object.assign(document.createElement('button'), { type: 'button', className: cls, textContent: lbl });
           b.addEventListener('click', async () => {
             b.disabled = true;
-            await api('access-decide', { id: r.id, decision, port: st.port }).catch(() => {});
+            await repondreAcces(r.id, decision, st.port);
+            b.disabled = false;
             st.dirtyAccess = true;
             sonderMultiMaintenant();
           });
@@ -9679,6 +9795,11 @@ function majTuileMulti(st, forceAll = false, fromAnim = false) {
     }));
     rendreChangementsTuileMulti(refs, st);
   }
+  if (refs.bUndoAll) {
+    const annulables = nbChangementsActifs(st.mcp);
+    refs.bUndoAll.hidden = annulables < 2;
+    refs.bUndoAll.dataset.count = String(annulables);
+  }
 
   // Bottom Terminal pane: reconcile live running commands in-place without rebuilding history on every poll
   if (st.dirtyTerm || forceAll) {
@@ -9707,14 +9828,7 @@ function majTuileMulti(st, forceAll = false, fromAnim = false) {
       if (info && (info.plus || info.moins)) {
         b.append(Object.assign(document.createElement('span'), { className: 'multi-tab-diff', textContent: `+${info.plus}/-${info.moins}` }));
       }
-      b.addEventListener('click', () => {
-        st.codeRenderToken++;
-        st.selectedFile = ch;
-        st.followLive = st.tabOrder[0] === ch;
-        st.dirtyTabs = true;
-        st.dirtyCode = true;
-        majTuileMulti(st);
-      });
+      b.addEventListener('click', () => montrerFichierTuile(st, ch));
       return b;
     }));
   }
@@ -9728,10 +9842,8 @@ function majTuileMulti(st, forceAll = false, fromAnim = false) {
   }
 
   // Live in-flight cursor tracking inside tile when an agent tool call or access request is active
-  if (refs.tile) {
-    if (enCours.length > 0) refs.tile.dataset.liveMode = modeCurseurPourOutil(enCours[0].outil);
-    else delete refs.tile.dataset.liveMode;
-  }
+  if (enCours.length > 0) refs.root.dataset.liveMode = modeCurseurPourOutil(enCours[0].outil);
+  else delete refs.root.dataset.liveMode;
   if (!st.animating && vueMultiActive && ongletActuel === 'studio' && voirCurseur && ANIME) {
     if (st.accessRequests.length > 0 && !refs.accessBox.hidden) {
       const r0 = st.accessRequests[0];
@@ -10068,107 +10180,25 @@ function majPiluleTunnel(m) {
   }
   if (typeof ajusterModeInstancesBarre === 'function') ajusterModeInstancesBarre();
 }
-function afficherMcp(m) {
-  dernierMcp = m;
-  majBoutonRewind();
-  if (m && m.readOnlyAuth) {
-    readOnlyAuthMode = true;
-    document.body.classList.add('embed-readonly');
-  }
-  document.body.dataset.mcp = m.enMarche ? 'oui' : 'non';
-  majLibelleEtat();
-
-  // Resolve ?project=<slug|name> automatically against running/permanent projects
-  if (embedProjectPending) {
-    const wanted = embedProjectPending.toLowerCase();
-    const perms = m.permanentes || [];
-    const instsAll = m.instances || [];
-    const hitPerm = perms.find(p => (p.slug || '').toLowerCase() === wanted || nomDossier(p.dossier).toLowerCase() === wanted);
-    const hitInst = instsAll.find(i => nomDossier(i.dossier).toLowerCase() === wanted || String(i.port) === wanted);
-    const targetPort = (hitPerm && hitPerm.actif && hitPerm.port) || (hitInst && hitInst.port) || 0;
-    if (targetPort && targetPort !== instancePort) {
-      embedProjectPending = '';
-      instancePort = targetPort;
-      resetVueStudio();
-      sonder();
-      sonderScene();
-      return;
-    }
-    if (targetPort === instancePort) embedProjectPending = '';
-  }
-
-  // Smart initial tab only on first load (no forced switch while managing projects or modular widgets)
-  if (mcpEtaitEnMarche === null) {
-    if (!URL_WIDGET && !URL_MODULES.length && !URL_TAB && !localStorage.getItem('onglet')) {
-      ouvrirOnglet(m.enMarche ? 'studio' : 'lancer', false);
-    }
-  }
-  mcpEtaitEnMarche = !!m.enMarche;
-  if (typeof majEmbedMiniBar === 'function') majEmbedMiniBar(m);
-
-  const badgeSeanceDot = $('#studio-seance-dot');
-  const badgeProjets = $('#badge-projets');
-  const instBarre = $('#instances-barre'), instPop = $('#instances-menu-pop'), singleLbl = $('#inst-single-label'), countPill = $('#inst-count-pill'), sessPilules = $('#sessions-pilules');
-  const insts = m.instances || [];
-  if (badgeProjets) {
-    badgeProjets.textContent = String(insts.length);
-    badgeProjets.hidden = insts.length === 0;
-  }
-  enregistrerIconesCustom(m);
-  if (m.enMarche && m.port) {
-    enregistrerMetriquesProjet(m.port, m);
-  }
-  majCartePermanentes(m.permanentes || [], insts, m.port || 0);
-  if (!m.enMarche) {
-    majFaviconFenetre('');
-    majIconeProjetEl($('#inst-active-ico'), '');
-    if ($('#inst-active-sb')) $('#inst-active-sb').hidden = true;
-    majIconeProjetEl($('#kpi-dossier-ico'), '');
-    majIconeProjetEl($('#map-proj-ico'), '');
-    if ($('#map-proj-fallback')) $('#map-proj-fallback').hidden = false;
-    if (typeof majBoutonProjetActifReglages === 'function') majBoutonProjetActifReglages();
-    evaluerAlertesBlocage(null);
-    majMultiInstances([]);
-    arreterReflexion(false);
-    $('#mcp-resume').textContent = m.erreur || t('ui.bar.mcp_stopped_hint');
-    $('#mcp-resume').title = '';
-    const btnCopyActive = $('#btn-inst-active-copy');
-    if (btnCopyActive) {
-      btnCopyActive.disabled = true;
-      btnCopyActive.title = t('ui.link.not_ready');
-    }
-    if (badgeSeanceDot) badgeSeanceDot.hidden = true;
-    $('#badge-studio').hidden = true;
-    majPiluleTunnel(m);
-    if ($('#barre-agents-pill')) $('#barre-agents-pill').hidden = true;
-    if (instBarre) instBarre.hidden = true;
-    sessPilules.hidden = true;
-    majPlanStudio(null);
-    majConfortBadges(null);
-    return;
-  }
-
-  // Top-bar active project dropdown: always visible on every tab, lists all active projects with quick MCP link copy
-  if (m.port && m.port !== instancePort) { instancePort = m.port; localStorage.setItem('instance_port', String(instancePort)); }
-  majFaviconFenetre(m.dossier || '');
-  majMultiInstances(insts);
+function majMenuProjets(m, insts) {
+  const instBarre = $('#instances-barre'), instPop = $('#instances-menu-pop'), singleLbl = $('#inst-single-label'), countPill = $('#inst-count-pill');
   if (instBarre && instPop) {
     instBarre.hidden = insts.length === 0;
     instBarre.classList.toggle('travaille', !!(m.enCours && m.enCours.length > 0));
-    const activeInst = insts.find(i => i.port === m.port) || insts[0];
+    const activeInst = insts.find(i => i.port === m.port) || (m.enMarche ? insts[0] : m);
     if (activeInst) {
       majIconeProjetEl($('#inst-active-ico'), activeInst.dossier);
       if ($('#inst-active-sb')) $('#inst-active-sb').hidden = !activeInst.sandbox;
     }
     if (singleLbl && activeInst) {
-      singleLbl.textContent = nomDossier(activeInst.dossier);
+      singleLbl.textContent = nomDossier(activeInst.dossier) + (m.enMarche ? '' : ` · ${t('ui.perm.stopped')}`);
       singleLbl.title = activeInst.dossier;
     }
     if (countPill) {
       countPill.textContent = String(insts.length);
       countPill.hidden = insts.length <= 1;
     }
-    const sigInst = insts.map(i => `${i.port}:${i.dossier}:${i.sandbox}:${i.port === m.port}:${i.hasCustomIcon ? 1 : 0}`).join('|') + '|' + langue;
+    const sigInst = insts.map(i => `${i.port}:${i.dossier}:${i.sandbox}:${i.port === m.port}:${i.hasCustomIcon ? 1 : 0}`).join('|') + '|' + instancePort + '|' + langue;
     if (instPop.dataset.sig !== sigInst) {
       instPop.dataset.sig = sigInst;
       const hdr = Object.assign(document.createElement('div'), {
@@ -10198,11 +10228,7 @@ function afficherMcp(m) {
           instPop.hidden = true;
           $('#btn-instances-menu')?.setAttribute('aria-expanded', 'false');
           if (i.port === instancePort) return;
-          instancePort = i.port;
-          localStorage.setItem('instance_port', String(instancePort));
-          sauverPrefs({ selectedPort: instancePort });
-          sessionFiltre = '';
-          resetVueStudio();
+          choisirProjet(i.port);
           sonder();
           sonderScene();
           if (ongletActuel === 'integrer' && typeof rendrePanneauIntegrer === 'function') rendrePanneauIntegrer();
@@ -10247,11 +10273,7 @@ function afficherMcp(m) {
         selBtn.append(nameEl);
         selBtn.addEventListener('click', () => {
           if (i.port === instancePort) return;
-          instancePort = i.port;
-          localStorage.setItem('instance_port', String(instancePort));
-          sauverPrefs({ selectedPort: instancePort });
-          sessionFiltre = '';
-          resetVueStudio();
+          choisirProjet(i.port);
           sonder();
           sonderScene();
           if (ongletActuel === 'integrer' && typeof rendrePanneauIntegrer === 'function') rendrePanneauIntegrer();
@@ -10273,10 +10295,113 @@ function afficherMcp(m) {
         pill.append(selBtn, copyBtn);
         return pill;
       });
+      if (!m.enMarche) pills.unshift(Object.assign(document.createElement('div'), { className: 'inst-pill actif', textContent: singleLbl ? singleLbl.textContent : '' }));
       instInline.replaceChildren(...pills);
     }
     if (typeof ajusterModeInstancesBarre === 'function') ajusterModeInstancesBarre();
   }
+}
+let toutEteint = false;   // nothing runs any more: the next project started is the one to show
+function afficherMcp(m) {
+  if (!m.enMarche && m.port) {
+    // The same folder came back on another port: still the same project.
+    const revenu = (m.instances || []).find(i => i.port !== m.port && i.dossier === m.dossier);
+    if (revenu || (toutEteint && m.instances && m.instances.length)) {
+      toutEteint = false;
+      portArrete = 0;
+      choisirProjet((revenu || m.instances[0]).port, { memoriser: false });
+      sonder();
+      sonderScene();
+      return;
+    }
+    portArrete = m.port;
+  } else portArrete = 0;
+  toutEteint = !m.enMarche && !m.erreur && !(m.instances || []).length;
+  dernierMcp = m;
+  majBoutonRewind();
+  if (m && m.readOnlyAuth) {
+    readOnlyAuthMode = true;
+    document.body.classList.add('embed-readonly');
+  }
+  document.body.dataset.mcp = m.enMarche ? 'oui' : 'non';
+  majLibelleEtat();
+
+  // Resolve ?project=<slug|name> automatically against running/permanent projects
+  if (embedProjectPending) {
+    const wanted = embedProjectPending.toLowerCase();
+    const perms = m.permanentes || [];
+    const instsAll = m.instances || [];
+    const hitPerm = perms.find(p => (p.slug || '').toLowerCase() === wanted || nomDossier(p.dossier).toLowerCase() === wanted);
+    const hitInst = instsAll.find(i => nomDossier(i.dossier).toLowerCase() === wanted || String(i.port) === wanted);
+    const targetPort = (hitPerm && hitPerm.actif && hitPerm.port) || (hitInst && hitInst.port) || 0;
+    if (targetPort && targetPort !== instancePort) {
+      embedProjectPending = '';
+      choisirProjet(targetPort, { memoriser: false });
+      sonder();
+      sonderScene();
+      return;
+    }
+    if (targetPort === instancePort) embedProjectPending = '';
+  }
+
+  // Smart initial tab only on first load (no forced switch while managing projects or modular widgets)
+  if (mcpEtaitEnMarche === null) {
+    if (!URL_WIDGET && !URL_MODULES.length && !URL_TAB && !localStorage.getItem('onglet')) {
+      ouvrirOnglet(m.enMarche ? 'studio' : 'lancer', false);
+    }
+  }
+  mcpEtaitEnMarche = !!m.enMarche;
+  if (typeof majEmbedMiniBar === 'function') majEmbedMiniBar(m);
+
+  const badgeSeanceDot = $('#studio-seance-dot');
+  const badgeProjets = $('#badge-projets');
+  const sessPilules = $('#sessions-pilules');
+  const insts = m.instances || [];
+  if (badgeProjets) {
+    badgeProjets.textContent = String(insts.length);
+    badgeProjets.hidden = insts.length === 0;
+  }
+  enregistrerIconesCustom(m);
+  if (m.enMarche && m.port) {
+    enregistrerMetriquesProjet(m.port, m);
+  }
+  majCartePermanentes(m.permanentes || [], insts, m.port || 0);
+  if (!m.enMarche) {
+    majFaviconFenetre('');
+    majIconeProjetEl($('#inst-active-ico'), '');
+    if ($('#inst-active-sb')) $('#inst-active-sb').hidden = true;
+    majIconeProjetEl($('#kpi-dossier-ico'), '');
+    majIconeProjetEl($('#map-proj-ico'), '');
+    if ($('#map-proj-fallback')) $('#map-proj-fallback').hidden = false;
+    if (typeof majBoutonProjetActifReglages === 'function') majBoutonProjetActifReglages();
+    evaluerAlertesBlocage(null);
+    majMultiInstances(insts);
+    arreterReflexion(false);
+    $('#mcp-resume').textContent = m.erreur || t('ui.bar.mcp_stopped_hint');
+    $('#mcp-resume').title = '';
+    const btnCopyActive = $('#btn-inst-active-copy');
+    if (btnCopyActive) {
+      btnCopyActive.disabled = true;
+      btnCopyActive.title = t('ui.link.not_ready');
+    }
+    if (badgeSeanceDot) badgeSeanceDot.hidden = true;
+    $('#badge-studio').hidden = true;
+    majPiluleTunnel(m);
+    if ($('#barre-agents-pill')) $('#barre-agents-pill').hidden = true;
+    majMenuProjets(m, insts);
+    sessPilules.hidden = true;
+    majPlanStudio(null);
+    majConfortBadges(null);
+    if (!vueMultiActive) majStatutLive(false);
+    return;
+  }
+
+  // Top-bar active project dropdown: always visible on every tab, lists all active projects with quick MCP link copy
+  if (m.port && m.port !== instancePort) { choisirProjet(m.port, { memoriser: false }); localStorage.setItem('instance_port', String(m.port)); }
+  vueDossier = m.dossier || '';
+  majFaviconFenetre(m.dossier || '');
+  majMultiInstances(insts);
+  majMenuProjets(m, insts);
 
   // Multi-session compact dropdown (Studio, single-line even with 10+ chats), live roster strip & Connected Sessions list
   const sessList = (m.sessions || []).filter(s => s.active > 0 || s.calls > 0 || s.title);
@@ -10347,7 +10472,7 @@ function afficherMcp(m) {
         const b = Object.assign(document.createElement('button'), {
           type: 'button',
           className: 'sess-pill' + ((s.active || liveTool) ? ' actif' : ''),
-          title: `${s.client || 'MCP'} · ${s.calls} call(s) · ${t('ui.studio.chat_rename_title')}`
+          title: `${s.client || 'MCP'} · ${t('ui.studio.calls_count', { count: s.calls })} · ${t('ui.studio.chat_rename_title')}`
         });
         b.style.setProperty('--sess-c', meta.couleur);
         b.setAttribute('aria-pressed', String(sessionFiltre === s.id));
@@ -10380,7 +10505,8 @@ function afficherMcp(m) {
         rowWrap.append(b, bRen);
         return rowWrap;
       }));
-      sessPilules.replaceChildren(trigger, pop);
+      remplacerEnGardantFocus(sessPilules, [trigger, pop]);
+      if (wasOpen) positionnerPopover(pop, trigger);
     }
   } else if (sessionFiltre) {
     sessionFiltre = '';
@@ -10420,7 +10546,7 @@ function afficherMcp(m) {
   if (typeof majBoutonProjetActifReglages === 'function') majBoutonProjetActifReglages();
   majPiluleTunnel(m);
   majTiroirSeance();
-  const activeChangesCount = (m.changements || []).filter(c => !c.annule).length;
+  const activeChangesCount = nbChangementsActifs(m);
   if ($('#changements-compte')) $('#changements-compte').textContent = String(activeChangesCount);
   if ($('#btn-annuler-tout')) {
     $('#btn-annuler-tout').hidden = activeChangesCount < 2;
@@ -11138,17 +11264,11 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
       top.addEventListener('click', ev => {
         if (ev.target.closest('button, a, input')) return;
         if (instancePort === p.port) return;
-        instancePort = p.port; localStorage.setItem('instance_port', String(instancePort));
-        sauverPrefs({ selectedPort: instancePort });
-        sessionFiltre = ''; resetVueStudio(); sonder(); sonderScene();
+        choisirProjet(p.port); sonder(); sonderScene();
       });
       top.addEventListener('dblclick', ev => {
         if (ev.target.closest('button, a, input')) return;
-        if (instancePort !== p.port) {
-          instancePort = p.port; localStorage.setItem('instance_port', String(instancePort));
-          sauverPrefs({ selectedPort: instancePort });
-          sessionFiltre = ''; resetVueStudio();
-        }
+        if (instancePort !== p.port) choisirProjet(p.port);
         ouvrirOnglet('studio'); sonder(); sonderScene();
       });
     }
@@ -11313,7 +11433,7 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
 
       const bStudio = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn btn-perm-studio', textContent: t('ui.launch.view_studio') });
       bStudio.addEventListener('click', () => {
-        if (instancePort !== p.port) { instancePort = p.port; localStorage.setItem('instance_port', String(instancePort)); sauverPrefs({ selectedPort: instancePort }); sessionFiltre = ''; resetVueStudio(); }
+        if (instancePort !== p.port) choisirProjet(p.port);
         ouvrirOnglet('studio'); sonder(); sonderScene();
       });
 
@@ -11353,7 +11473,7 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
       utilActs.append(bStop);
 
       addMenuBtn('⚡', t('ui.studio.session_drawer_heading'), 'btn-perm-session', () => {
-        if (instancePort !== p.port) { instancePort = p.port; localStorage.setItem('instance_port', String(instancePort)); sauverPrefs({ selectedPort: instancePort }); sessionFiltre = ''; resetVueStudio(); }
+        if (instancePort !== p.port) choisirProjet(p.port);
         ouvrirOnglet('seance'); sonder(); sonderScene();
       });
       if (p.isPerm && !p.isSandbox) {
@@ -11518,6 +11638,16 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
   cont.replaceChildren(...renderedNodes);
   restaurerScrollPanneau(scrollSnap);
 }
+// Rebuilding a list keeps the keyboard focus on the same session (data-sid) and the same button.
+function remplacerEnGardantFocus(cont, noeuds) {
+  const actif = cont.contains(document.activeElement) ? document.activeElement : null;
+  const sid = actif?.closest('[data-sid]')?.dataset.sid;
+  const parmi = racineListe => [racineListe, ...racineListe.querySelectorAll('button, [tabindex]')];
+  const zone = () => (sid ? cont.querySelector(`[data-sid="${CSS.escape(sid)}"]`) : cont);
+  const rang = actif ? parmi(zone()).indexOf(actif) : -1;
+  cont.replaceChildren(...noeuds);
+  if (rang >= 0 && zone()) parmi(zone())[rang]?.focus({ preventScroll: true });
+}
 function majBandeauSessionsStudio(sessList, enCours = []) {
   const strip = $('#studio-sessions-strip');
   if (!strip) return;
@@ -11539,7 +11669,7 @@ function majBandeauSessionsStudio(sessList, enCours = []) {
   const sig = list.map(s => {
     const meta = infoSession(s.id);
     const live = liveBySess.get(s.id);
-    return `${s.id}:${meta.label}:${meta.hasExplicitTitle ? 1 : 0}:${s.active || 0}:${(live && live.outil) || s.activeTool || ''}:${(live && live.cible) || s.activeTarget || ''}:${s.lastTool || ''}:${s.lastTarget || ''}:${Math.floor((Number(s.idleSec) || 0) / 5)}:${s.calls || 0}`;
+    return `${s.id}:${meta.label}:${meta.hasExplicitTitle ? 1 : 0}:${s.active || 0}:${(live && live.outil) || s.activeTool || ''}:${(live && live.cible) || s.activeTarget || ''}:${s.lastTool || ''}:${s.lastTarget || ''}:${s.calls || 0}`;   // the idle time is refreshed in place (data-idle-since)
   }).join('|') + '|' + sessionFiltre + '|' + langue;
   if (strip.dataset.sig === sig) return;
   strip.dataset.sig = sig;
@@ -11577,7 +11707,7 @@ function majBandeauSessionsStudio(sessList, enCours = []) {
     const recentTxt = Array.isArray(s.recentTargets) && s.recentTargets.length
       ? `\n${s.recentTargets.join(', ')}`
       : '';
-    card.title = `${meta.label} (${s.client || 'MCP'} · ${s.calls || 0} call(s))${recentTxt}\n${t('ui.studio.session_filter_hint')}`;
+    card.title = `${meta.label} (${s.client || 'MCP'} · ${t('ui.studio.calls_count', { count: s.calls || 0 })})${recentTxt}\n${t('ui.studio.session_filter_hint')}`;
 
     const head = document.createElement('div');
     head.className = 'sess-card-head';
@@ -11633,7 +11763,7 @@ function majBandeauSessionsStudio(sessList, enCours = []) {
     };
     card.addEventListener('click', toggleFilter);
     card.addEventListener('keydown', ev => {
-      if (ev.key === 'Enter' || ev.key === ' ') {
+      if (ev.target === card && (ev.key === 'Enter' || ev.key === ' ')) {
         ev.preventDefault();
         toggleFilter();
       }
@@ -11646,7 +11776,7 @@ function majBandeauSessionsStudio(sessList, enCours = []) {
     card.dataset.sid = s.id;
     nodes.push(card);
   }
-  strip.replaceChildren(...nodes);
+  remplacerEnGardantFocus(strip, nodes);
   marquerAgents();
 }
 if ($('#barre-agents-pill')) {
@@ -11666,7 +11796,7 @@ function majSessionsSeance(sessList) {
   if (cont.dataset.sig === sig) return;
   cont.dataset.sig = sig;
   if (!sessList.length) { cont.replaceChildren(Object.assign(document.createElement('p'), { className: 'doux', textContent: t('ui.session.none_yet') })); return; }
-  cont.replaceChildren(...sessList.map(s => {
+  remplacerEnGardantFocus(cont, sessList.map(s => {
     const meta = infoSession(s.id);
     const row = Object.assign(document.createElement('div'), { className: 'session-row' + (s.active > 0 ? ' actif' : '') });
     row.dataset.sid = s.id;
@@ -11702,8 +11832,8 @@ function majSessionsSeance(sessList) {
     btn.setAttribute('aria-pressed', String(!enMulti && sessionFiltre === s.id));
     btn.addEventListener('click', () => {
       // Vague 3B: in Multi the filter applies to the Solo view, so open the selected project in Solo filtered on this session
-      if (vueMultiActive) { ouvrirSeanceTiroir(false); focusProjetDepuisMulti(portCibleSeance()); sessionFiltre = s.id; }
-      else sessionFiltre = sessionFiltre === s.id ? '' : s.id;
+      if (vueMultiActive) { ouvrirSeanceTiroir(false); focusProjetDepuisMulti(portCibleSeance(), s.id); return; }
+      sessionFiltre = sessionFiltre === s.id ? '' : s.id;
       resetVueStudio(); sonder(); sonderScene();
     });
     acts.append(renBtn, btn);
@@ -11720,8 +11850,8 @@ function majConfortBadges(m) {
   if (cont.dataset.sig === sig) return;
   cont.dataset.sig = sig;
   const pills = [
-    { txt: '⚡ batch_read (0 prompt)', ok: true },
-    { txt: '✍️ write_files / batch (1 prompt)', ok: true },
+    { txt: t('ui.session.badge_batch_read'), ok: true },
+    { txt: t('ui.session.badge_batch_write'), ok: true },
   ];
   if (m) {
     const tmKey = tm === 'full' ? 'ui.settings.trust_badge_full' : (tm === 'undoable' ? 'ui.settings.trust_badge_undoable' : 'ui.settings.trust_badge_standard');
@@ -11836,16 +11966,14 @@ for (const b of document.querySelectorAll('#mcp-auto-approve-seg [data-aa-mode]'
 // ---- Pinned favorite folder chips ----
 function sauverFavoris() {
   localStorage.setItem('dossiers_favoris', JSON.stringify(favorisDossiers));
-  api('favoris', { favoris: favorisDossiers }).catch(() => {});
+  garderPreference('favoris', { favoris: favorisDossiers });
 }
 function basculerFavori(chemin) {
   const norm = chemin.trim().toLowerCase();
   const idx = favorisDossiers.findIndex(f => f.trim().toLowerCase() === norm);
-  const ajout = idx < 0;
   if (idx >= 0) favorisDossiers.splice(idx, 1);
   else favorisDossiers.unshift(chemin);
-  localStorage.setItem('dossiers_favoris', JSON.stringify(favorisDossiers));
-  api('favoris', { dossier: chemin, action: ajout ? 'add' : 'remove' }).catch(() => {});
+  sauverFavoris();   // the whole list: "add" alone would put a new pin last on the server
   majPucesFavoris();
 }
 function creerPuceDossier(chemin, courant) {
@@ -12365,20 +12493,20 @@ function construireListeDossiersMap(c, ligne) {
   const hidden = Object.assign(document.createElement('input'), { type: 'hidden', value: JSON.stringify(map) });
   hidden.dataset.cle = c.k; hidden.dataset.type = c.type; hidden.id = 'c-' + c.k.replace(/\W/g, '_');
 
+  let envoye = hidden.value;
   const syncEtSauver = () => {
+    if (formulaireEnCours) return;
     const out = {};
-    let incomplets = 0;
     for (const row of liste.querySelectorAll('.item-dossier-map')) {
       const a = row.querySelector('.input-alias').value.trim();
       const p = row.querySelector('.input-chemin').value.trim();
-      if (!a && !p) continue;
-      if (!a || !p) { incomplets++; continue; }
-      out[a] = p;
+      if (a && p) out[a] = p;   // a half-typed row waits; it must not hold back the others
     }
     vide.hidden = liste.children.length > 0;
-    if (incomplets > 0) return;
-    hidden.value = JSON.stringify(out);
-    enregistrerChamp(hidden, ligne);
+    const json = JSON.stringify(out);
+    if (json === envoye) return;
+    hidden.value = envoye = json;
+    enregistrerChamp(hidden, ligne).then(ok => { if (!ok && envoye === json) envoye = null; });   // refused: leaving a field tries again
   };
 
   const ajouterLigne = (alias = '', chemin = '', focus = false) => {
@@ -12400,8 +12528,10 @@ function construireListeDossiersMap(c, ligne) {
       type: 'button', className: 'btn-suppr-dossier', textContent: '✕', title: t('ui.settings.remove_folder')
     });
     btnDel.addEventListener('click', () => { row.remove(); syncEtSauver(); });
-    inAlias.addEventListener('change', syncEtSauver);
-    inChemin.addEventListener('change', syncEtSauver);
+    for (const ev of ['change', 'blur']) {
+      inAlias.addEventListener(ev, syncEtSauver);
+      inChemin.addEventListener(ev, syncEtSauver);
+    }
     row.append(aliasWrap, inChemin, btnBrowse, btnDel);
     liste.append(row);
     vide.hidden = true;
@@ -12427,9 +12557,46 @@ function majBandeauNonEnregistre() {
   if ($('#bandeau-non-enregistre')) $('#bandeau-non-enregistre').hidden = champsEnCoursEdition.size === 0;
 }
 
+let formulaireEnCours = false;   // the form is being rebuilt: removing a focused field makes the browser fire its events
+// Rows holding text not saved yet, by setting key: a rebuild puts them back as they are.
+function lignesEnSaisie(f) {
+  const gardees = new Map();
+  for (const l of f.querySelectorAll('.ligne')) {
+    const partielle = [...l.querySelectorAll('.item-dossier-map')].some(r => !r.querySelector('.input-alias').value.trim() || !r.querySelector('.input-chemin').value.trim());
+    const dossierFocus = l.contains(document.activeElement) && document.activeElement.matches('.input-alias, .input-chemin');
+    if (champsEnCoursEdition.has(l.dataset.cle) || partielle || dossierFocus) gardees.set(l.dataset.cle, l);
+  }
+  return gardees;
+}
 function construireFormulaire(champs) {
-  const f = $('#formulaire'); f.replaceChildren();
-  champsEnCoursEdition.clear(); majBandeauNonEnregistre();
+  const f = $('#formulaire'), portee = reglagesProjet || '';
+  const gardees = f.dataset.portee === portee ? lignesEnSaisie(f) : new Map();
+  const actif = f.contains(document.activeElement) ? document.activeElement : null;
+  const actifId = f.dataset.portee === portee && actif ? actif.id : '';
+  const selection = actif && typeof actif.selectionStart === 'number' ? [actif.selectionStart, actif.selectionEnd] : null;
+  formulaireEnCours = true;
+  try { remplirFormulaire(f, champs, portee, gardees); } finally { formulaireEnCours = false; }
+  const cible = actif && actif.isConnected ? actif : (actifId ? document.getElementById(actifId) : null);
+  if (cible) {
+    cible.focus({ preventScroll: true });
+    if (selection) { try { cible.setSelectionRange(...selection); } catch {} }
+  }
+}
+function remplirFormulaire(f, champs, portee, gardees) {
+  f.replaceChildren();
+  f.dataset.portee = portee;
+  for (const cle of [...champsEnCoursEdition]) if (!gardees.has(cle)) champsEnCoursEdition.delete(cle);
+  majBandeauNonEnregistre();
+  // The kept row shows the fresh badges around the text being typed.
+  const poserLigne = (carte, l) => {
+    const g = gardees.get(l.dataset.cle);
+    if (g) {
+      g.classList.toggle('est-surcharge', l.classList.contains('est-surcharge'));
+      g.dataset.overridden = l.dataset.overridden;
+      g.querySelector('label')?.replaceWith(l.querySelector('label'));
+    }
+    carte.append(g || l);
+  };
   const findVal = k => (champs.find(x => x.k === k) || {}).valeur;
   if (!reglagesProjet) {
     configuredSandboxEngine = findVal('bac:moteur') || configuredSandboxEngine;
@@ -12474,13 +12641,14 @@ function construireFormulaire(champs) {
         else cur.add(gKey);
         sectionsRepliees = [...cur];
         localStorage.setItem('sections_repliees', JSON.stringify(sectionsRepliees));
-        api('prefs', { collapsedSections: sectionsRepliees }).catch(() => {});
+        garderPreference('prefs', { collapsedSections: sectionsRepliees });
       });
       f.append(carte);
     }
     count++;
     const l = document.createElement('div'); l.className = 'ligne';
     l.dataset.cle = c.k;
+    l.dataset.portee = portee;
     l.dataset.niveau = c.niveau || 'essentiel';
     l.dataset.recherche = `${c.libelle} ${c.aide} ${c.k}`.toLowerCase();
     const estSurcharge = !!reglagesProjet && !!c.overridden;
@@ -12532,7 +12700,7 @@ function construireFormulaire(champs) {
       l.append(lib, widget);
       l.append(Object.assign(document.createElement('p'), { className: 'aide doux', textContent: c.aide }));
       l.append(Object.assign(document.createElement('p'), { className: 'erreur-champ', hidden: true }));
-      carte.append(l);
+      poserLigne(carte, l);
       continue;
     }
     const lib = Object.assign(document.createElement('label'), { textContent: c.libelle }); const el = champ(c); lib.htmlFor = el.id;
@@ -12563,14 +12731,17 @@ function construireFormulaire(champs) {
     l.append(Object.assign(document.createElement('p'), { className: 'erreur-champ', hidden: true }));
     if (el.type !== 'checkbox' && el.tagName !== 'SELECT') {
       el.addEventListener('input', () => { champsEnCoursEdition.add(c.k); majBandeauNonEnregistre(); });
+      // A rebuild swallows the field's own `change`: leaving it saves what is still pending.
+      el.addEventListener('blur', () => { if (!formulaireEnCours && champsEnCoursEdition.has(c.k)) enregistrerChamp(el, l); });
     }
     el.addEventListener('change', () => {
+      if (formulaireEnCours) return;
       if (c.type === 'oui-non' && SETTINGS_DANGER_KEYS.has(c.k)) {
         l.classList.toggle('actif', el.checked);
       }
       enregistrerChamp(el, l);
     });
-    carte.append(l);
+    poserLigne(carte, l);
   }
   if (countPill) countPill.textContent = String(count);
   rendreDiagnosticMoteurs('#sandbox-env-box', false);
@@ -12582,18 +12753,20 @@ function construireFormulaire(champs) {
 function etatSauve(texte, erreur = false) { const s = $('#sauve'); s.textContent = texte; s.dataset.type = erreur ? 'erreur' : 'ok'; }
 async function enregistrerChamp(el, ligne) {
   const err = ligne.querySelector('.erreur-champ');
+  const projet = ligne.dataset.portee || '';   // the scope this row was built for, not the one on screen when the answer comes
+  const nonEnregistre = () => { if (el.type !== 'hidden') { champsEnCoursEdition.add(el.dataset.cle); majBandeauNonEnregistre(); } };
   champsEnCoursEdition.delete(el.dataset.cle);
   majBandeauNonEnregistre();
   etatSauve(t('ui.settings.saving'));
   try {
     const val = el.type === 'checkbox' ? (el.checked ? 'True' : 'False') : el.value;
     const body = { [el.dataset.cle]: val };
-    if (reglagesProjet) body._project = reglagesProjet;
+    if (projet) body._project = projet;
     const r = await api('reglages', body);
     err.hidden = r.ok; ligne.classList.toggle('refuse', !r.ok);
     if (r.ok) {
       etatSauve('✓ ' + r.message + ' (' + new Date().toLocaleTimeString().slice(0, 5) + ')');
-      if (!reglagesProjet) {
+      if (!projet) {
         if (el.dataset.cle === 'bac:moteur') configuredSandboxEngine = val;
         if (el.dataset.cle === 'bac:binaireConteneur') configuredCustomCli = val;
         if (el.dataset.cle === 'easy:tunnel') configuredTunnel = val;
@@ -12604,21 +12777,16 @@ async function enregistrerChamp(el, ligne) {
         majBandeauSansDocker();
         rendreDiagnosticMoteurs('#sandbox-env-box', false);
       }
-      if (reglagesProjet) {
+      if (projet) {
         const scrollSnap = getScrollPanneauActif();
-        const fid = el.id;
         await chargerConfig();
         restaurerScrollPanneau(scrollSnap);
-        const nextEl = fid ? document.getElementById(fid) : null;
-        if (nextEl && nextEl.tagName !== 'INPUT' || (nextEl && nextEl.type === 'checkbox')) {
-          try { nextEl.focus({ preventScroll: true }); } catch {}
-        }
-        sonder();
-      } else {
-        sonder();
       }
-    } else { err.textContent = r.erreurs.join(' — '); etatSauve(t('ui.settings.save_error'), true); }
-  } catch (e) { etatSauve(t('ui.settings.save_failed', { err: e.message }), true); }
+      sonder();
+      return true;
+    } else { nonEnregistre(); err.textContent = (r.erreurs || [r.message]).join(' — '); etatSauve(t('ui.settings.save_error'), true); }
+  } catch (e) { nonEnregistre(); etatSauve(t('ui.settings.save_failed', { err: e.message }), true); }
+  return false;
 }
 
 // ---- Prefs sync, Host Tasks, GitHub Releases Updater, Integrate & Shortcuts ----
@@ -12701,7 +12869,7 @@ function afficherTachesHote() {
       if (r.stdout) parts.push(r.stdout.trimEnd());
       if (r.stderr) parts.push(r.stderr.trimEnd());
       if (!parts.length && r.message) parts.push(r.message);
-      outPre.textContent = parts.join('\n') || '(no output)';
+      outPre.textContent = parts.join('\n') || t('ui.settings.no_output');
       outPre.hidden = false;
       toast(r.ok ? `${task.name}: OK` : `${task.name}: ERR`, !r.ok);
     }));
@@ -12855,7 +13023,7 @@ function afficherServeursLsp() {
 }
 
 function formaterTestMcp(r) {
-  if (!r || !r.ok) return (r && (r.error || r.message)) || 'Error';
+  if (!r || !r.ok) return (r && (r.error || r.message)) || t('ui.err.request_failed');
   const header = t('ui.settings.mcp_tools_found', { count: r.count ?? (r.tools ? r.tools.length : 0) });
   const lines = (r.tools || []).map(x => `• ${x.name}${x.description ? ' — ' + x.description : ''}`);
   return [header, ...lines].join('\n');
@@ -12935,7 +13103,7 @@ function afficherServeursMcp() {
           const r = await api('action', payload).catch(e => ({ ok: false, error: e.message }));
           outPre.textContent = formaterTestMcp(r);
           outPre.hidden = false;
-          toast(r.ok ? `${srv.name}: ${r.count} tool(s)` : `${srv.name}: ${r.error || 'ERR'}`, !r.ok);
+          toast(r.ok ? `${srv.name}: ${t('ui.settings.tools_count', { count: r.count })}` : `${srv.name}: ${r.error || 'ERR'}`, !r.ok);
         }));
 
         const rulesBox = Object.assign(document.createElement('div'), { className: 'mcp-srv-rules', hidden: true });
@@ -13128,7 +13296,7 @@ function afficherServeursMcp() {
           const r = await api('action', payload).catch(e => ({ ok: false, error: e.message }));
           outPre.textContent = formaterTestMcp(r);
           outPre.hidden = false;
-          toast(r.ok ? `${d.name}: ${r.count} tool(s)` : `${d.name}: ${r.error || 'ERR'}`, !r.ok);
+          toast(r.ok ? `${d.name}: ${t('ui.settings.tools_count', { count: r.count })}` : `${d.name}: ${r.error || 'ERR'}`, !r.ok);
         }));
         acts.append(bTest);
         if (d.alreadyConfigured) {
@@ -13162,9 +13330,9 @@ let updRestartReconnecting = false;
 function formatBytesHuman(bytes) {
   const n = Number(bytes || 0);
   if (!n || n < 0) return '-';
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n < 1024) return `${n} ${t('ui.unit.b')}`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} ${t('ui.unit.kb')}`;
+  return `${(n / (1024 * 1024)).toFixed(1)} ${t('ui.unit.mb')}`;
 }
 
 function fermerMenuUpdateTopbar() {
@@ -13287,7 +13455,7 @@ function attendreReconnexionApresUpdate(targetVer) {
         const reloadBtn = document.createElement('button');
         reloadBtn.type = 'button';
         reloadBtn.className = 'mini-btn principal';
-        reloadBtn.textContent = 'Reload';
+        reloadBtn.textContent = t('ui.banner.reload');
         reloadBtn.addEventListener('click', () => location.reload());
         cx.append(msgSpan, reloadBtn);
         cx.hidden = false;
@@ -14125,10 +14293,14 @@ function majAffichageUpdate(upd) {
         ? `v${curVer || '?'} · ⚠ ${t('ui.upd.badge_err')}`
         : `v${curVer || '?'} · ✓ ${t('ui.upd.badge_ok')}`;
   }
-  if (avail && $('#carte-mises-a-jour')) $('#carte-mises-a-jour').open = true;
+  if (avail && updCarteOuverte !== upd.latestVersion && $('#carte-mises-a-jour')) {
+    updCarteOuverte = upd.latestVersion;   // opened once per version: folding it back must hold
+    $('#carte-mises-a-jour').open = true;
+  }
   if ($('#reglages-nav-upd-dot')) $('#reglages-nav-upd-dot').hidden = !avail;
 }
 
+let updCarteOuverte = '';
 async function sauverPrefsUpdate() {
   const channel = $('#upd-channel')?.value || 'stable';
   const freqVal = Number($('#upd-freq')?.value ?? 6);
@@ -14141,7 +14313,7 @@ async function sauverPrefsUpdate() {
       autoDownload,
     });
     if (r && r.update) majAffichageUpdate(r.update);
-    if (r && !r.ok) toast(r.message || 'Error', true);
+    if (r && !r.ok) toast(r.message || t('ui.err.request_failed'), true);
   } catch (e) {
     toast(e.message, true);
   }
@@ -14153,7 +14325,7 @@ async function preTelechargerMiseAJour(btn) {
       const r = await api('update/stage', {});
       if (r && r.progress) majProgressionUpdate(r.progress);
       if (r && r.ok) demarrerSuiviProgressionUpdate();
-      else toast((r && r.message) || 'Error', true);
+      else toast((r && r.message) || t('ui.err.request_failed'), true);
     } catch (e) {
       toast(e.message, true);
     }
@@ -14190,7 +14362,7 @@ async function installerMiseAJour(btn, opts) {
         if (r && r.ok) {
           demarrerSuiviProgressionUpdate();
         } else {
-          toast((r && r.message) || 'Error', true);
+          toast((r && r.message) || t('ui.err.request_failed'), true);
         }
       } catch (e) {
         toast(e.message, true);
@@ -14212,7 +14384,7 @@ async function rollbackMiseAJour(btn) {
       const r = await api('update/rollback', {});
       if (r && r.progress) majProgressionUpdate(r.progress);
       if (r && r.ok) demarrerSuiviProgressionUpdate();
-      else toast((r && r.message) || 'Error', true);
+      else toast((r && r.message) || t('ui.err.request_failed'), true);
     } catch (e) {
       toast(e.message, true);
     }
@@ -14266,8 +14438,7 @@ function majEmbedMiniBar(m) {
         selEl.addEventListener('change', () => {
           const p = Number(selEl.value);
           if (p && p !== instancePort) {
-            instancePort = p;
-            resetVueStudio();
+            choisirProjet(p, { memoriser: false });
             sonder();
             sonderScene();
             emettreEmbedEvent('rebound:project-change', { port: p });
@@ -14336,7 +14507,7 @@ function appliquerModeEmbedModulaire() {
   if (URL_WIDGET === 'doctor') {
     ouvrirOnglet('lancer', false);
     document.body.classList.add('widget-single', 'widget-doctor');
-    ouvrirModalDoctor();
+    window.ouvrirDoctor();
     return;
   }
   if (URL_WIDGET === 'projects') {
@@ -14409,8 +14580,7 @@ function brancherPostMessageEmbed() {
       ouvrirFichierParChemin(d.path);
     } else if (d.type === 'rebound:set-project') {
       if (typeof d.port === 'number' && d.port > 0 && d.port !== instancePort) {
-        instancePort = d.port;
-        resetVueStudio();
+        choisirProjet(d.port, { memoriser: false });
         sonder();
         sonderScene();
       } else if (typeof d.project === 'string' && d.project.trim()) {
@@ -14421,7 +14591,8 @@ function brancherPostMessageEmbed() {
       appliquerTheme(d.theme);
     } else if (d.type === 'rebound:set-lang' && (d.lang === 'fr' || d.lang === 'en')) {
       langue = d.lang;
-      appliquerTraductions();
+      appliquerTextes();
+      sonder();
     } else if (d.type === 'rebound:set-panes' && d.panes && typeof d.panes === 'object') {
       if (typeof d.panes.tree === 'boolean') voirArbre = d.panes.tree;
       if (typeof d.panes.terminal === 'boolean') voirTerminal = d.panes.terminal;
@@ -14616,7 +14787,7 @@ function construireCartesEnv(env, inGuide) {
         card.append(Object.assign(document.createElement('span'), { className: 'badge-mode', textContent: t('ui.settings.env_active') }));
       } else if (it.canSetupWsl) {
         const bWsl = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.settings.env_setup_wsl') });
-        bWsl.addEventListener('click', () => installerWslDepuisUi(bWsl));
+        bWsl.addEventListener('click', () => installerWslDepuisUi(bWsl, reglagesProjet));
         card.append(bWsl);
       } else if (it.canUse) {
         const bUse = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.settings.env_use') });
@@ -14625,7 +14796,7 @@ function construireCartesEnv(env, inGuide) {
           if (reglagesProjet) payload._project = reglagesProjet;
           const r = await api('reglages', payload).catch(e => ({ ok: false, erreurs: [e.message] }));
           if (r.ok) {
-            if (!reglagesProjet) configuredSandboxEngine = it.id;
+            if (!payload._project) configuredSandboxEngine = it.id;
             etatSauve('✓ ' + r.message);
             await chargerConfig();
           } else {
@@ -14661,15 +14832,16 @@ function rendreDiagnosticMoteurs(selector, inGuide) {
   box.replaceChildren(head, grid);
 }
 
-async function installerWslDepuisUi(btn) {
+async function installerWslDepuisUi(btn, projet = '') {
   await avecChargement(btn, async () => {
     const r = await api('action', { nom: 'installer-wsl' }).catch(e => ({ ok: false, message: e.message }));
     toast(r.message, !r.ok);
     if (r.env) envInfo = r.env;
     else await chargerEnv(true);
     if (r.ok) {
-      await api('reglages', { 'bac:moteur': 'wsl-bwrap' }).catch(() => {});
-      configuredSandboxEngine = 'wsl-bwrap';
+      const sr = await api('reglages', { 'bac:moteur': 'wsl-bwrap', ...(projet && { _project: projet }) }).catch(e => ({ ok: false, erreurs: [e.message] }));
+      if (!sr.ok) toast((sr.erreurs || [sr.message]).join(' — '), true);
+      else if (!projet) configuredSandboxEngine = 'wsl-bwrap';
       await chargerConfig();
     }
     rendreDiagnosticMoteurs('#sandbox-env-box', false);
@@ -14688,7 +14860,10 @@ async function lancerBacAvecSecurite(dossier, btn, permId, cardKey, setCardTrans
     return;
   }
   if (!envInfo) await chargerEnv(false);
-  const eng = (configuredSandboxEngine || 'docker').toLowerCase();
+  // The project may have its own engine: ask for its settings, the global value is only the fallback.
+  const cfg = await api(`config?project=${encodeURIComponent(dossier)}`).catch(() => null);
+  const duProjet = cfg && (cfg.champs || []).find(c => c.k === 'bac:moteur');
+  const eng = ((duProjet && duProjet.valeur) || configuredSandboxEngine || 'docker').toLowerCase();
   if (envInfo && !moteurEstDisponible(eng, envInfo)) {
     const alt = meilleurMoteurAlternatif(envInfo);
     noboxCtx = { dossier, btn, permId, cardKey, setCardTransition, alt };
@@ -14897,7 +15072,7 @@ async function appliquerDataDir(targetPath, reset, migrate, btn) {
       toast(t('ui.datadir.saved_toast', { path: (r.result && r.result.newDir) || targetPath, count: String(migrated) }));
       await Promise.all([chargerConfig(), sonder(), chargerDebugUI()]);
     } else {
-      toast((r && (r.error || r.message)) || 'Error', true);
+      toast((r && (r.error || r.message)) || t('ui.err.request_failed'), true);
     }
   });
   return ok;
@@ -14919,7 +15094,7 @@ async function syncGuideDataDirIfPending() {
     toast(t('ui.datadir.saved_toast', { path: (r.result && r.result.newDir) || desired, count: String(migrated) }));
     return true;
   }
-  toast((r && (r.error || r.message)) || 'Error', true);
+  toast((r && (r.error || r.message)) || t('ui.err.request_failed'), true);
   return false;
 }
 
@@ -14985,16 +15160,16 @@ async function executerFactoryReset(btn) {
       const files = (r.result && r.result.removedFiles) || 0;
       const stopped = r.stoppedInstances || 0;
       toast(t('ui.factory.done_toast', { files: String(files), stopped: String(stopped) }));
-      reglagesProjet = '';
+      choisirPortee('');
       if (r.status) peindreDataDir(r.status);
       await Promise.all([chargerConfig(), sonder(), chargerDebugUI()]);
     } else {
       const errEl = $('#fr-err-txt');
       if (errEl) {
-        errEl.textContent = (r && (r.error || r.message)) || 'Factory reset failed';
+        errEl.textContent = (r && (r.error || r.message)) || t('ui.err.request_failed');
         errEl.hidden = false;
       }
-      toast((r && (r.error || r.message)) || 'Factory reset failed', true);
+      toast((r && (r.error || r.message)) || t('ui.err.request_failed'), true);
     }
   });
 }
@@ -15009,7 +15184,7 @@ function peindreDebug(st) {
   const meta = $('#debug-meta-txt');
   if (meta) {
     const kb = Math.round(((Number(st.logSize) || 0) / 1024) * 10) / 10;
-    meta.textContent = `${st.logPath || 'debug.log'} (${kb} KB) · v${st.version || ''} · ${st.os || ''}/${st.arch || ''}`;
+    meta.textContent = `${st.logPath || 'debug.log'} (${kb} ${t('ui.unit.kb')}) · v${st.version || ''} · ${st.os || ''}/${st.arch || ''}`;
   }
   const pre = $('#debug-log-pre');
   if (pre) {
@@ -15120,7 +15295,7 @@ function majBoutonProjetActifReglages() {
 function majBarrePorteeReglages(cfg) {
   reglagesProjetsListe = Array.isArray(cfg.projects) ? cfg.projects : [];
   const isProj = cfg.scope === 'project' && !!cfg.project;
-  if (isProj) reglagesProjet = cfg.project;
+  if (isProj) choisirPortee(cfg.project);
   const projNom = isProj ? nomDossier(reglagesProjet) : '';
   const panReg = $('#panneau-reglages');
   if (panReg) panReg.classList.toggle('scope-projet', isProj);
@@ -15189,14 +15364,14 @@ function majBarrePorteeReglages(cfg) {
   if (!scopeBranche) {
     scopeBranche = true;
     sel?.addEventListener('change', async () => {
-      reglagesProjet = sel.value || '';
+      choisirPortee(sel.value);
       filtreModifiesSeulement = false;
       if ($('#cb-filtre-modifies')) $('#cb-filtre-modifies').checked = false;
       await chargerConfig();
     });
     $('#btn-scope-global')?.addEventListener('click', async () => {
       if (!reglagesProjet) return;
-      reglagesProjet = '';
+      choisirPortee('');
       filtreModifiesSeulement = false;
       if ($('#cb-filtre-modifies')) $('#cb-filtre-modifies').checked = false;
       await chargerConfig();
@@ -15211,19 +15386,20 @@ function majBarrePorteeReglages(cfg) {
       filtrerReglages();
     });
     $('#btn-reset-all-projet')?.addEventListener('click', () => {
-      if (!reglagesProjet) return;
-      confirmerAction(t('ui.settings.reset_all_confirm', { name: nomDossier(reglagesProjet) }), async () => {
-        const r = await api('reglages', { _project: reglagesProjet, _resetAll: true }).catch(e => ({ ok: false, erreurs: [e.message] }));
+      const projet = reglagesProjet;
+      if (!projet) return;
+      confirmerAction(t('ui.settings.reset_all_confirm', { name: nomDossier(projet) }), async () => {
+        const r = await api('reglages', { _project: projet, _resetAll: true }).catch(e => ({ ok: false, erreurs: [e.message] }));
         if (r.ok) { etatSauve('✓ ' + r.message); await chargerConfig(); sonder(); }
         else toast((r.erreurs || [r.message]).join(' — '), true);
       });
     });
     for (const b of document.querySelectorAll('[data-preset]')) {
       b.addEventListener('click', () => {
-        const preset = b.dataset.preset;
-        if (preset === 'inherit' && !reglagesProjet) return;
+        const preset = b.dataset.preset, projet = reglagesProjet;
+        if (preset === 'inherit' && !projet) return;
         const runPreset = () => avecChargement(b, async () => {
-          const body = reglagesProjet ? { _project: reglagesProjet, _preset: preset } : { _preset: preset };
+          const body = projet ? { _project: projet, _preset: preset } : { _preset: preset };
           const r = await api('reglages', body).catch(e => ({ ok: false, erreurs: [e.message] }));
           if (r.ok) { etatSauve('✓ ' + r.message); await chargerConfig(); sonder(); }
           else toast((r.erreurs || [r.message]).join(' — '), true);
@@ -15232,26 +15408,34 @@ function majBarrePorteeReglages(cfg) {
           confirmerAction(t('ui.settings.preset_unrestricted_confirm'), runPreset, { always: true });
           return;
         }
+        if (preset === 'inherit') {
+          confirmerAction(t('ui.settings.reset_all_confirm', { name: nomDossier(projet) }), runPreset);
+          return;
+        }
         runPreset();
       });
     }
     $('#btn-clone-projet')?.addEventListener('click', () => {
       const src = ($('#select-clone-projet')?.value || '').trim();
-      if (!reglagesProjet || !src) return;
+      const projet = reglagesProjet;
+      if (!projet || !src) return;
       const b = $('#btn-clone-projet');
-      avecChargement(b, async () => {
-        const r = await api('reglages', { _project: reglagesProjet, _cloneFrom: src }).catch(e => ({ ok: false, erreurs: [e.message] }));
+      confirmerAction(t('ui.settings.clone_confirm', { name: nomDossier(projet), from: nomDossier(src) }), () => avecChargement(b, async () => {
+        const r = await api('reglages', { _project: projet, _cloneFrom: src }).catch(e => ({ ok: false, erreurs: [e.message] }));
         if (r.ok) { etatSauve('✓ ' + r.message); await chargerConfig(); sonder(); }
         else toast((r.erreurs || [r.message]).join(' — '), true);
-      });
+      }));
     });
   }
 }
 
+let configDemandee = 0;
 async function chargerConfig() {
+  const demande = ++configDemandee;
   const scrollSnap = getScrollPanneauActif();
   const endpoint = reglagesProjet ? `config?project=${encodeURIComponent(reglagesProjet)}` : 'config';
   const cfg = await api(endpoint);
+  if (demande !== configDemandee) return;   // a newer request is on its way: this answer may be another project's
   if (cfg && cfg.readOnlyAuth) {
     readOnlyAuthMode = true;
     document.body.classList.add('embed-readonly');
@@ -15278,8 +15462,8 @@ async function chargerConfig() {
         localStorage.setItem('onglet', p.activeTab);
         ouvrirOnglet(p.activeTab, false);
       }
-      if (!URL_INSTANCE && typeof p.selectedPort === 'number' && p.selectedPort > 0) {
-        instancePort = p.selectedPort;
+      if (!URL_INSTANCE && typeof p.selectedPort === 'number' && p.selectedPort > 0 && p.selectedPort !== instancePort) {
+        choisirProjet(p.selectedPort, { memoriser: false });
         localStorage.setItem('instance_port', String(instancePort));
       }
     }
@@ -15424,7 +15608,7 @@ async function chargerConfig() {
         const next = b.dataset.langChoice;
         if (!next || next === langue) return;
         langue = next; localStorage.setItem('langue', langue); appliquerTextes();
-        try { await api('langue', { langue }); await Promise.all([chargerConfig(), sonder()]); }
+        try { await garderPreference('langue', { langue }); await Promise.all([chargerConfig(), sonder()]); }
         catch (e) { toast(e.message, true); }
       });
     }
@@ -15433,7 +15617,7 @@ async function chargerConfig() {
   const sel = $('#theme'); sel.replaceChildren();
   for (const th of cfg.themes) sel.add(new Option(th.nom, th.id, false, th.id === themeChoisi));
   appliquerTheme(themeChoisi);
-  if (!themeBranche) { themeBranche = true; sel.addEventListener('change', () => { appliquerTheme(sel.value); api('theme', { id: sel.value }).catch(e => toast(e.message, true)); }); }
+  if (!themeBranche) { themeBranche = true; sel.addEventListener('change', () => { appliquerTheme(sel.value); garderPreference('theme', { id: sel.value }); }); }
   majPucesFavoris();
   majBarrePorteeReglages(cfg);
   construireFormulaire(cfg.champs);
@@ -15458,7 +15642,7 @@ async function chargerConfig() {
       densiteCompacte = compact;
       localStorage.setItem('densite', densiteCompacte ? 'compact' : 'comfort');
       appliquerPrefsUI();
-      api('prefs', { density: densiteCompacte ? 'compact' : 'comfort' }).catch(() => {});
+      garderPreference('prefs', { density: densiteCompacte ? 'compact' : 'comfort' });
     };
     $('#btn-densite-confort')?.addEventListener('click', () => setDensite(false));
     $('#btn-densite-compact')?.addEventListener('click', () => setDensite(true));
@@ -15745,7 +15929,8 @@ async function chargerConfig() {
         const title = t('ui.settings.notif_test_title');
         const body = t('ui.settings.notif_test_body');
         if (!readOnlyAuthMode) {
-          await api('notify', { title, body, critical: false, force: true }).catch(() => {});
+          const r = await api('notify', { title, body, critical: false, force: true }).catch(e => ({ ok: false, message: e.message }));
+          if (r && r.ok === false) { toast(r.message || r.error || t('ui.err.request_failed'), true); return; }
         }
         if (!NATIVE_MODE && typeof Notification !== 'undefined') {
           if (Notification.permission === 'granted') {
@@ -15843,7 +16028,7 @@ async function chargerConfig() {
         const next = b.dataset.guideLang;
         if (!next || next === langue) return;
         langue = next; localStorage.setItem('langue', langue); appliquerTextes();
-        try { await api('langue', { langue }); await Promise.all([chargerConfig(), sonder()]); } catch {}
+        try { await garderPreference('langue', { langue }); await Promise.all([chargerConfig(), sonder()]); } catch {}
         rendreDiagnosticMoteurs('#guide-env-grid', true);
         majRecoGuide();
         majSelectionGuideUI();
@@ -15925,19 +16110,25 @@ async function chargerConfig() {
     $('#fr-exec-btn')?.addEventListener('click', ev => executerFactoryReset(ev.currentTarget));
     $('#carte-dossier-config')?.addEventListener('toggle', ev => { if (ev.currentTarget.open) chargerDataDirUI(); });
     $('#carte-debug')?.addEventListener('toggle', ev => { if (ev.currentTarget.open) chargerDebugUI(); });
+    // Paints the state the server confirmed; says the error and returns null otherwise.
+    const actionDebug = async corps => {
+      const r = await api('debug', corps).catch(e => ({ ok: false, error: e.message }));
+      if (r.status) peindreDebug(r.status);
+      if (r.ok !== false) return r;
+      toast(r.error || r.message || t('ui.err.request_failed'), true);
+      return null;
+    };
     $('#debug-toggle')?.addEventListener('change', async ev => {
-      const enabled = Boolean(ev.currentTarget.checked);
-      const r = await api('debug', { action: 'toggle', enabled }).catch(e => ({ ok: false, error: e.message }));
-      if (r && r.status) peindreDebug(r.status);
+      const c = ev.currentTarget, enabled = Boolean(c.checked);
+      const r = await actionDebug({ action: 'toggle', enabled });
+      if (!r) c.checked = !enabled;
     });
     $('#debug-level')?.addEventListener('change', () => chargerDebugUI());
     $('#debug-refresh')?.addEventListener('click', () => chargerDebugUI());
-    $('#debug-open')?.addEventListener('click', () => api('debug', { action: 'open' }).catch(() => {}));
+    $('#debug-open')?.addEventListener('click', () => actionDebug({ action: 'open' }));
     $('#debug-clear')?.addEventListener('click', () => {
       confirmerAction(t('ui.confirm.clear_debug'), async () => {
-        const r = await api('debug', { action: 'clear' }).catch(() => null);
-        if (r && r.status) peindreDebug(r.status);
-        toast(t('ui.debug.cleared'));
+        if (await actionDebug({ action: 'clear' })) toast(t('ui.debug.cleared'));
       });
     });
     $('#debug-copy')?.addEventListener('click', async ev => {
@@ -15987,9 +16178,8 @@ async function chargerConfig() {
       const ctx = noboxCtx;
       if ($('#modal-sans-bac')) $('#modal-sans-bac').hidden = true;
       await avecChargement(ev.currentTarget, async () => {
-        const sr = await api('reglages', { 'bac:moteur': ctx.alt }).catch(e => ({ ok: false, erreurs: [e.message] }));
+        const sr = await api('reglages', { 'bac:moteur': ctx.alt, _project: ctx.dossier }).catch(e => ({ ok: false, erreurs: [e.message] }));
         if (!sr.ok) { toast((sr.erreurs || [sr.message]).join(' — '), true); return; }
-        configuredSandboxEngine = ctx.alt;
         await chargerConfig();
         await lancerBacDirectement(ctx.dossier, ctx.btn, ctx.cardKey, ctx.setCardTransition);
       });
@@ -16169,6 +16359,7 @@ async function chargerConfig() {
       $('#reperes').replaceChildren();
       $('#ed-copier').disabled = false;
       if (ta.value !== draft.text) ta.value = draft.text;
+      ta.dataset.chemin = e.chemin;   // the file this text belongs to, even while the next tab is loading
       rendreSurfaceIde(draft.text, e.chemin);
       syncScrollIde();
       if (conflictBar) conflictBar.hidden = !draft.conflict;
@@ -16176,13 +16367,36 @@ async function chargerConfig() {
       return true;
     }
 
-    async function sauverFichierIde(force = false) {
-      if (!estModeIdeActif() || !fichierAffiche || !fichierAffiche.chemin || ideSaving) return;
-      const chemin = fichierAffiche.chemin;
-      const draft = ideDrafts.get(chemin);
+    // The agent changed a file open in the IDE: refresh it if nothing was typed, warn and let the user choose otherwise.
+    rechargerBrouillon = async function _rechargerBrouillon(chemin, draft) {
+      if (!draft.dirty) {
+        const r = await api('scene-file' + mcpQuery(`path=${encodeURIComponent(chemin)}&raw=1`)).catch(() => null);
+        if (ideDrafts.get(chemin) !== draft) return;
+        if (r && r.ok && typeof r.texte === 'string' && !draft.dirty) {
+          draft.baseText = draft.text = r.texte;
+          draft.baseHash = r.hash || '';
+          draft.conflict = false;
+        } else draft.conflict = true;
+      } else draft.conflict = true;
       const ta = $('#ide-textarea');
-      if (!draft || !ta) return;
-      const content = ta.value;
+      if (!ta || ta.dataset.chemin !== chemin) return;
+      if (ta.value !== draft.text) {
+        const curseur = ta.selectionStart;
+        ta.value = draft.text;
+        ta.selectionStart = ta.selectionEnd = curseur;
+        rendreSurfaceIde(draft.text, chemin);
+        syncScrollIde();
+      }
+      if (fichierAffiche && fichierAffiche.chemin === chemin && !$('#ide-editor-wrap').hidden) $('#ide-conflict-bar').hidden = !draft.conflict;
+      majBarreStatutIde();
+    };
+
+    async function sauverFichierIde(force = false, chemin = fichierAffiche && fichierAffiche.chemin) {
+      if (!estModeIdeActif() || !chemin || ideSaving) return;
+      const draft = ideDrafts.get(chemin);
+      if (!draft) return;
+      const content = draft.text, encore = vueGardee();
+      const aLecran = () => encore() && fichierAffiche && fichierAffiche.chemin === chemin;
       ideSaving = true;
       majBarreStatutIde();
       try {
@@ -16197,20 +16411,19 @@ async function chargerConfig() {
           draft.conflict = true;
           draft.diskText = r.currentText;
           draft.diskHash = r.currentHash || '';
-          if ($('#ide-conflict-bar')) $('#ide-conflict-bar').hidden = false;
+          if (aLecran() && $('#ide-conflict-bar')) $('#ide-conflict-bar').hidden = false;
           return;
         }
         if (!r || !r.ok) {
-          toast((r && (r.error || r.message)) || 'Save failed', true);
+          toast((r && (r.error || r.message)) || t('ui.err.request_failed'), true);
           return;
         }
         draft.baseText = content;
         draft.baseHash = r.hash || '';
-        draft.text = content;
-        draft.dirty = false;
+        draft.dirty = draft.text !== content;   // typing went on while the save was in flight
         draft.conflict = false;
-        if ($('#ide-conflict-bar')) $('#ide-conflict-bar').hidden = true;
-        if (fichierAffiche && fichierAffiche.chemin === chemin) {
+        if (aLecran()) {
+          if ($('#ide-conflict-bar')) $('#ide-conflict-bar').hidden = true;
           fichierAffiche.apres = content;
           fichierAffiche.lignesHtml = null;
           if (r.changeId) {
@@ -16223,7 +16436,7 @@ async function chargerConfig() {
         toast(t('ui.studio.ide_saved', { path: chemin }));
         declencherSondeScene();
       } catch (err) {
-        toast(err.message || 'Save failed', true);
+        toast(err.message || t('ui.err.request_failed'), true);
       } finally {
         ideSaving = false;
         majBarreStatutIde();
@@ -16261,9 +16474,10 @@ async function chargerConfig() {
       arreterSuiviJobIde();
     }
 
+    let ideCmdEnvoi = false;
     async function lancerCommandeIde(rawCmd) {
       const cmd = String(rawCmd || '').trim();
-      if (!cmd || !estModeIdeActif()) return;
+      if (!cmd || !estModeIdeActif() || ideCmdEnvoi) return;   // the text stays in the bar until the first command answers
       const inputEl = $('#ide-term-input');
 
       // If a human job is still running, send input to its stdin instead of spawning another
@@ -16280,7 +16494,7 @@ async function chargerConfig() {
             $('#terminal').scrollTop = $('#terminal').scrollHeight;
             if (r.done) finaliserBlocJobIde(ideActiveJob, r);
           } else {
-            toast((r && r.error) || 'stdin failed', true);
+            toast((r && r.error) || t('ui.err.request_failed'), true);
           }
         } catch (err) {
           toast(err.message, true);
@@ -16317,10 +16531,13 @@ async function chargerConfig() {
       while (term.childElementCount > TERMINAL_MAX) term.firstChild.remove();
       term.scrollTop = term.scrollHeight;
 
+      const encore = vueGardee();
+      ideCmdEnvoi = true;
       try {
         const r = await api('studio-exec', { port: instancePort, command: cmd, waitMs: 3500 });
+        if (!encore()) return;
         if (!r || !r.ok) {
-          finaliserBlocJobIde({ bloc, corps, badge, invite }, { exitCode: 1, output: (r && r.error) || 'Command failed' });
+          finaliserBlocJobIde({ bloc, corps, badge, invite }, { exitCode: 1, output: (r && r.error) || t('ui.err.request_failed') });
           return;
         }
         if (r.jobId) ideRenderedJobIds.add(r.jobId);
@@ -16353,6 +16570,8 @@ async function chargerConfig() {
         }, 500);
       } catch (err) {
         finaliserBlocJobIde({ bloc, corps, badge, invite }, { exitCode: 1, output: err.message });
+      } finally {
+        ideCmdEnvoi = false;
       }
     }
 
@@ -16388,18 +16607,22 @@ async function chargerConfig() {
     $('#ide-save-btn')?.addEventListener('click', () => sauverFichierIde(false));
     $('#ide-revert-btn')?.addEventListener('click', () => {
       if (!fichierAffiche) return;
-      const d = ideDrafts.get(fichierAffiche.chemin);
+      const chemin = fichierAffiche.chemin, d = ideDrafts.get(chemin);
       if (!d) return;
-      confirmerAction(t('ui.confirm.ide_revert', { path: fichierAffiche.chemin }), () => {
+      confirmerAction(t('ui.confirm.ide_revert', { path: chemin }), () => {
+        const enConflit = d.conflict;
         d.text = d.baseText;
         d.dirty = false;
         d.conflict = false;
-        if ($('#ide-textarea')) $('#ide-textarea').value = d.baseText;
-        if ($('#ide-conflict-bar')) $('#ide-conflict-bar').hidden = true;
-        rendreSurfaceIde(d.baseText, fichierAffiche.chemin);
+        if (enConflit) rechargerBrouillon(chemin, d);
+        if ($('#ide-textarea')?.dataset.chemin === chemin) {
+          $('#ide-textarea').value = d.baseText;
+          if ($('#ide-conflict-bar')) $('#ide-conflict-bar').hidden = true;
+          rendreSurfaceIde(d.baseText, chemin);
+        }
         majOngletsEditeur();
         majBarreStatutIde();
-      });
+      }, { always: true });
     });
 
     $('#ide-conflict-reload')?.addEventListener('click', () => {
@@ -16407,14 +16630,17 @@ async function chargerConfig() {
       const target = fichierAffiche;
       confirmerAction(t('ui.confirm.ide_reload', { path: target.chemin }), async () => {
         ideDrafts.delete(target.chemin);
-        if ($('#ide-conflict-bar')) $('#ide-conflict-bar').hidden = true;
-        await syncIdePourFichier(target, false);
+        if (fichierAffiche && fichierAffiche.chemin === target.chemin) {
+          if ($('#ide-conflict-bar')) $('#ide-conflict-bar').hidden = true;
+          await syncIdePourFichier(fichierAffiche, false);
+        }
         majOngletsEditeur();
-      });
+      }, { always: true });
     });
     $('#ide-conflict-overwrite')?.addEventListener('click', () => {
       if (!fichierAffiche) return;
-      confirmerAction(t('ui.confirm.ide_overwrite', { path: fichierAffiche.chemin }), () => sauverFichierIde(true));
+      const chemin = fichierAffiche.chemin;
+      confirmerAction(t('ui.confirm.ide_overwrite', { path: chemin }), () => sauverFichierIde(true, chemin), { always: true });
     });
     $('#ide-conflict-close')?.addEventListener('click', () => {
       if ($('#ide-conflict-bar')) $('#ide-conflict-bar').hidden = true;
@@ -16429,13 +16655,8 @@ async function chargerConfig() {
       ideTa.addEventListener('click', majBarreStatutIde);
       ideTa.addEventListener('keyup', majBarreStatutIde);
       ideTa.addEventListener('input', () => {
-        if (!fichierAffiche) return;
-        const chemin = fichierAffiche.chemin;
-        let d = ideDrafts.get(chemin);
-        if (!d) {
-          d = { baseText: '', baseHash: '', text: ideTa.value, dirty: true, conflict: false };
-          ideDrafts.set(chemin, d);
-        }
+        const chemin = ideTa.dataset.chemin, d = ideDrafts.get(chemin);
+        if (!d) return;
         d.text = ideTa.value;
         d.dirty = d.text !== d.baseText;
         if (suivreDirect) { suivreDirect = false; majBoutonSuivre(); }
@@ -16473,9 +16694,11 @@ async function chargerConfig() {
       const raw = window.prompt(t('ui.studio.ide_new_file_prompt'), '');
       const rel = String(raw || '').trim();
       if (!rel) return;
+      const encore = vueGardee();
       try {
         const r = await api('studio-file-op', { port: instancePort, op: 'create', path: rel });
-        if (!r || !r.ok) { toast((r && r.error) || 'Create failed', true); return; }
+        if (!r || !r.ok) { toast((r && r.error) || t('ui.err.request_failed'), true); return; }
+        if (!encore()) return;
         ajouterFichier(r.path, true);
         rafraichirArbre = true;
         modeEditeur = 'code';
@@ -16492,11 +16715,14 @@ async function chargerConfig() {
       const raw = window.prompt(t('ui.studio.ide_rename_prompt', { path: oldPath }), oldPath);
       const nextPath = String(raw || '').trim();
       if (!nextPath || nextPath === oldPath) return;
+      const encore = vueGardee();
       try {
         const r = await api('studio-file-op', { port: instancePort, op: 'rename', path: oldPath, newPath: nextPath });
-        if (!r || !r.ok) { toast((r && r.error) || 'Rename failed', true); return; }
-        ideDrafts.delete(oldPath);
+        if (!r || !r.ok) { toast((r && r.error) || t('ui.err.request_failed'), true); return; }
+        if (!encore()) return;
+        const draft = ideDrafts.get(oldPath);
         fermerOngletEditeur(oldPath);
+        if (draft) ideDrafts.set(r.path, draft);
         rafraichirArbre = true;
         ajouterFichier(r.path, true);
         ouvrirFichierParChemin(r.path);
@@ -16508,15 +16734,16 @@ async function chargerConfig() {
       if (!estModeIdeActif() || !fichierAffiche || !fichierAffiche.chemin) return;
       const target = fichierAffiche.chemin;
       confirmerAction(t('ui.studio.ide_delete_confirm', { path: target }), async () => {
+        const encore = vueGardee();
         try {
           const r = await api('studio-file-op', { port: instancePort, op: 'delete', path: target });
-          if (!r || !r.ok) { toast((r && r.error) || 'Delete failed', true); return; }
-          ideDrafts.delete(target);
+          if (!r || !r.ok) { toast((r && r.error) || t('ui.err.request_failed'), true); return; }
+          if (!encore()) return;
           fermerOngletEditeur(target);
           rafraichirArbre = true;
           declencherSondeScene();
         } catch (err) { toast(err.message, true); }
-      });
+      }, { always: !!ideDrafts.get(target)?.dirty });
     });
 
     $('#ide-term-bar')?.addEventListener('submit', ev => {
@@ -16527,13 +16754,16 @@ async function chargerConfig() {
       if (!ideActiveJob) return;
       const job = ideActiveJob;
       confirmerAction(t('ui.confirm.stop_job', { cmd: job.command || job.id }), async () => {
-        await api('mcp-arreter', { id: job.id, port: instancePort }).catch(() => {});
+        const r = await api('mcp-arreter', { id: job.id, port: instancePort }).catch(e => ({ ok: false, message: e.message }));
+        if (!r.ok) toast(r.message || r.error || t('ui.err.request_failed'), true);
       });
     });
     $('#ide-term-input')?.addEventListener('keydown', ev => {
       if (ev.ctrlKey && (ev.key === 'c' || ev.key === 'C') && ideActiveJob) {
         ev.preventDefault();
-        api('mcp-arreter', { id: ideActiveJob.id, port: instancePort }).catch(() => {});
+        api('mcp-arreter', { id: ideActiveJob.id, port: instancePort })
+          .catch(e => ({ ok: false, message: e.message }))
+          .then(r => { if (!r.ok) toast(r.message || r.error || t('ui.err.request_failed'), true); });
         return;
       }
       if (ideActiveJob) return;
@@ -16731,23 +16961,29 @@ async function chargerConfig() {
     });
 
     // Drag & Drop folder onto window (loads Launch folder without auto-starting)
-    let dragDepth = 0;
+    // Only what comes from outside the page counts: a tile, a card or selected text dragged here is not a project folder.
+    let dragDepth = 0, glisseInterne = false;
+    addEventListener('dragstart', () => { glisseInterne = true; }, true);
+    addEventListener('dragend', () => { glisseInterne = false; }, true);
+    addEventListener('pointermove', () => { glisseInterne = false; }, { capture: true, passive: true });   // `dragend` is lost when the dragged node was redrawn
+    const texteVersChamp = ev => !!ev.target.closest?.('input, textarea') && !(ev.dataTransfer && [...ev.dataTransfer.types].includes('Files'));
     addEventListener('dragenter', ev => {
-      if (projDragKey || !ev.dataTransfer) return;
+      if (glisseInterne || !ev.dataTransfer) return;
       dragDepth++;
       if ($('#drop-overlay')) $('#drop-overlay').hidden = false;
     });
-    addEventListener('dragover', ev => { if (projDragKey) return; if (ev.dataTransfer) ev.preventDefault(); });
+    addEventListener('dragover', ev => { if (!glisseInterne && ev.dataTransfer && !texteVersChamp(ev)) ev.preventDefault(); });
     addEventListener('dragleave', () => {
-      if (projDragKey) return;
+      if (glisseInterne) return;
       dragDepth = Math.max(0, dragDepth - 1);
       if (dragDepth === 0 && $('#drop-overlay')) $('#drop-overlay').hidden = true;
     });
     addEventListener('drop', ev => {
-      if (projDragKey) return;
-      ev.preventDefault();
+      if (glisseInterne) return;
       dragDepth = 0;
       if ($('#drop-overlay')) $('#drop-overlay').hidden = true;
+      if (texteVersChamp(ev)) return;
+      ev.preventDefault();
       const dt = ev.dataTransfer;
       if (!dt) return;
       const txt = (dt.getData && (dt.getData('text/plain') || dt.getData('text/uri-list'))) || '';
@@ -16922,10 +17158,10 @@ async function chargerConfig() {
             localStorage.setItem('dossiers_favoris', JSON.stringify(favorisDossiers));
             if (typeof majPucesFavoris === 'function') majPucesFavoris();
             if (reglagesProjet && normPath(reglagesProjet) === normTarget) {
-              reglagesProjet = '';
+              choisirPortee('');
             }
             if (instancePort === cible.port) {
-              instancePort = 0;
+              choisirProjet(0, { memoriser: false });
               localStorage.removeItem('instance_port');
             }
             await chargerConfig();
@@ -17056,6 +17292,7 @@ async function chargerConfig() {
       }
       corps.replaceChildren(wrap);
     }
+    window.ouvrirDoctor = ouvrirDoctor;
     $('#btn-doctor')?.addEventListener('click', ouvrirDoctor);
     $('#doctor-rescan')?.addEventListener('click', ouvrirDoctor);
     $('#doctor-fermer')?.addEventListener('click', () => { if ($('#modal-doctor')) $('#modal-doctor').hidden = true; });
@@ -17132,14 +17369,15 @@ async function chargerConfig() {
       if (mode === 'files') {
         const files = collecterFichiersArbre();
         for (const f of files) {
-          const fl = f.toLowerCase();
+          const fl = normFold(f);
           if (ql && !fl.includes(ql)) continue;
           const touched = fichiersTouches.get(f);
           const ico = touched ? (touched.etat === 'n' ? '✨' : touched.etat === 'd' ? '🗑️' : touched.etat === 'r' ? '👁' : '✏️') : '📄';
           const parts = f.split('/');
           const name = parts.pop();
           const dir = parts.join('/');
-          const score = ql ? (name.toLowerCase().startsWith(ql) ? 3 : name.toLowerCase().includes(ql) ? 2 : 1) : (touched ? 2 : 1);
+          const nl = normFold(name);
+          const score = ql ? (nl.startsWith(ql) ? 3 : nl.includes(ql) ? 2 : 1) : (touched ? 2 : 1);
           items.push({
             group: t('ui.palette.grp_files'),
             ico,
@@ -17167,7 +17405,7 @@ async function chargerConfig() {
             sub: `/${p.slug} · ${p.dossier}`,
             kbd: `:${p.port}`,
             run: () => {
-              if (instancePort !== p.port) { instancePort = p.port; localStorage.setItem('instance_port', String(instancePort)); sauverPrefs({ selectedPort: instancePort }); sessionFiltre = ''; resetVueStudio(); }
+              if (instancePort !== p.port) choisirProjet(p.port);
               ouvrirOnglet('studio'); sonder(); sonderScene();
             }
           });
@@ -17618,6 +17856,7 @@ function initTooltips() {
     if (el.hasAttribute('title')) {
       const raw = el.getAttribute('title');
       if (raw) el.dataset.tooltip = raw;
+      else delete el.dataset.tooltip;
       el.removeAttribute('title');
     }
     return el.dataset.tooltip ? el : null;

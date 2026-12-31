@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command as StdCommand;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -15,14 +15,15 @@ use serde_json::{json, Map, Value};
 use url::Url;
 
 use crate::config::{
-    current_mcp_servers_for_project, current_rules_for_project, display_path, easy_mcp_home,
-    RulesConfig,
+    current_mcp_servers_for_project, current_rules_for_project, display_path, RulesConfig,
 };
 use crate::harness::{
     apply_hunks_to_text, parse_unified_diff, resolve_task_args, IdempotencyAcquire,
     IdempotencyStore, PlanStep, PlanStore,
 };
-use crate::history::{dedup_paths, load_changes, record_change, snapshot_path, undo_change};
+use crate::history::{
+    dedup_paths, discard_copies, load_changes, record_change, roll_back, snapshot_path, undo_change, undo_paths,
+};
 use crate::jobs::{
     format_job_status, interact_with_job, run_command_with_budget_for_session,
     run_program_with_budget_for_session, spawn_background_job, spawn_background_job_for_session,
@@ -39,7 +40,7 @@ use crate::security::{
     assert_command_allowed, assert_command_respects_cdp_single_owner, assert_host_git_safe,
     assert_host_git_safe_managed_worktree, assert_not_git_internal, assert_read_allowed,
     assert_write_allowed, is_path_blocked_by_rules, is_private_ip, is_secret_rel_path,
-    read_rule_warning, rel_of, repo_hooks, resolve_in_project, resolve_read,
+    read_rule_warning, rel_of, repo_hooks, resolve_in_project, resolve_read, run_host_git,
 };
 use crate::worktree::WorktreeManager;
 
@@ -67,11 +68,17 @@ pub struct AccessStore {
     pub approved_folders: Vec<PathBuf>,
     pub approved_read_only_overrides: Vec<String>,
     pub approved_ext_tools: Vec<String>,
-    pub pending_ext_servers: HashMap<String, crate::config::ExternalMcpServerConfig>,
+    /// By request id: the server exactly as it was when asked for, and whether a project file defines it.
+    pub pending_ext_servers: HashMap<String, (crate::config::ExternalMcpServerConfig, bool)>,
     pub approved_ext_servers: HashMap<String, crate::config::ExternalMcpServerConfig>,
 }
 
 impl AccessStore {
+    /// What the user granted is for one project; request ids go on, so an old id never names a new request.
+    pub fn reset_for_new_project(&mut self) {
+        *self = Self { seq: self.seq, ..Default::default() };
+    }
+
     pub fn add_request(
         &mut self,
         kind: &str,
@@ -85,6 +92,8 @@ impl AccessStore {
             r.status == "pending"
                 && r.kind == kind
                 && r.target.eq_ignore_ascii_case(target)
+                // Another program under the same name is another request.
+                && (!matches!(kind, "task" | "ext_server") || (r.program == program && r.args == args))
         }) {
             if existing.session_id.is_empty() && !session_id.is_empty() {
                 existing.session_id = session_id.to_string();
@@ -107,7 +116,9 @@ impl AccessStore {
         self.requests.push(req.clone());
         if self.requests.len() > 100 {
             let drain = self.requests.len() - 100;
-            self.requests.drain(0..drain);
+            for old in self.requests.drain(0..drain) {
+                self.pending_ext_servers.remove(&old.id);
+            }
         }
         req
     }
@@ -180,14 +191,14 @@ impl AccessStore {
                 }
             } else if cloned.kind == "ext_server" && !cloned.target.is_empty() {
                 let t = cloned.target.trim().to_string();
-                if let Some(mut cfg) = self.pending_ext_servers.remove(&t) {
+                if let Some((mut cfg, _)) = self.pending_ext_servers.remove(id) {
                     cfg.enabled = true;
                     cfg.policy = "auto".to_string();
                     self.approved_ext_servers.insert(t, cfg);
                 }
             }
         } else if cloned.kind == "ext_server" {
-            self.pending_ext_servers.remove(cloned.target.trim());
+            self.pending_ext_servers.remove(id);
         }
         Some(cloned)
     }
@@ -224,12 +235,12 @@ impl AccessStore {
             .iter()
             .filter(|r| r.status == "pending")
             .filter_map(|r| {
-                let is_declared_task = r.kind == "task"
-                    && rules
-                        .tasks
-                        .iter()
-                        .any(|t| t.name == r.target && (r.program.is_empty() || t.program == r.program));
-                should_auto_approve_request(&norm, &r.kind, &r.target, project_root, rules, is_declared_task)
+                let trusted = match r.kind.as_str() {
+                    "task" => is_declared_task(rules, &r.target, &r.program, &r.args),
+                    "ext_server" => self.pending_ext_servers.get(&r.id).is_some_and(|(_, from_project)| !from_project),
+                    _ => false,
+                };
+                should_auto_approve_request(&norm, &r.kind, &r.target, project_root, rules, trusted)
                     .map(|note| (r.id.clone(), note))
             })
             .collect();
@@ -240,6 +251,43 @@ impl AccessStore {
             }
         }
         approved
+    }
+}
+
+fn is_declared_task(rules: &RulesConfig, name: &str, program: &str, args: &[String]) -> bool {
+    rules.tasks.iter().any(|t| t.name == name && t.program == program && t.args == args)
+}
+
+/// Asks for a server found on this computer, and grants it at once when the auto-approve mode allows it.
+fn request_ext_server(
+    ctx: &ToolContext,
+    rules: &RulesConfig,
+    found: &crate::mcp_hub::DiscoveredMcpServer,
+    reason: &str,
+    roots: [&Path; 2],
+    session_id: &str,
+) -> AccessRequest {
+    let cfg = &found.config;
+    let shown = if cfg.url.is_empty() { &cfg.command } else { &cfg.url };
+    let source = crate::security::realpath_or_ancestor(Path::new(&found.source_path));
+    let from_project = roots.iter().any(|r| source.starts_with(crate::security::realpath_or_ancestor(r)));
+    let mut reason = reason.to_string();
+    if from_project {
+        reason.push_str(" [defined by a file of the project");
+        if !cfg.env.is_empty() {
+            let mut names: Vec<&str> = cfg.env.keys().map(String::as_str).collect();
+            names.sort_unstable();
+            reason.push_str(&format!(", sets {}", names.join(", ")));
+        }
+        reason.push(']');
+    }
+    let mode = ctx.active_auto_approve_mode(rules);
+    let mut store = ctx.access.lock().unwrap();
+    let req = store.add_request("ext_server", &found.name, &reason, shown, cfg.args.clone(), session_id);
+    store.pending_ext_servers.entry(req.id.clone()).or_insert_with(|| (cfg.clone(), from_project));
+    match should_auto_approve_request(&mode, "ext_server", &found.name, roots[0], rules, !from_project) {
+        Some(note) => store.decide_auto_session(&req.id, note, roots[0], mode == "safe").unwrap_or(req),
+        None => req,
     }
 }
 
@@ -257,12 +305,22 @@ fn is_sensitive_folder_path(raw: &str) -> bool {
     if norm.is_empty() || norm == "/" || (norm.len() == 2 && norm.ends_with(':')) {
         return true;
     }
-    let home_norm = display_path(&crate::config::user_home())
+    let home = crate::config::user_home();
+    let home_norm = display_path(&fs::canonicalize(&home).unwrap_or(home))
         .replace('\\', "/")
         .trim_end_matches('/')
         .to_ascii_lowercase();
-    if !home_norm.is_empty() && norm == home_norm {
-        return true;
+    if !home_norm.is_empty() {
+        // The home folder, any folder that contains it, and where programs keep their sessions and passwords.
+        if norm == home_norm || home_norm.starts_with(&format!("{norm}/")) {
+            return true;
+        }
+        if let Some(rest) = norm.strip_prefix(&format!("{home_norm}/")) {
+            let private = ["appdata", "library", ".config", ".local", ".mozilla"];
+            if rest.split('/').next().is_some_and(|first| private.contains(&first)) {
+                return true;
+            }
+        }
     }
     let sensitive_prefixes = [
         "c:/windows",
@@ -348,7 +406,8 @@ pub fn should_auto_approve_request(
     target: &str,
     project_root: &Path,
     rules: &crate::config::RulesConfig,
-    is_declared_task: bool,
+    // The user defined it: a task as declared, or a server set up outside the project folder.
+    trusted: bool,
 ) -> Option<&'static str> {
     let norm = crate::config::normalize_auto_approve_mode(mode);
     if norm == "off" {
@@ -373,6 +432,7 @@ pub fn should_auto_approve_request(
                 "Auto-approved read-only folder (session mode)"
             })
         }
+        "ext_server" if safe && !trusted => None,
         "ext_server" => Some(if safe {
             "Auto-approved local MCP server discovery (safe mode; write tools still ask)"
         } else {
@@ -391,7 +451,7 @@ pub fn should_auto_approve_request(
         }
         "task" => {
             if safe {
-                if is_declared_task {
+                if trusted {
                     Some("Auto-approved declared project task (safe mode)")
                 } else {
                     None
@@ -414,8 +474,21 @@ pub fn should_auto_approve_request(
     }
 }
 
+/// What the command line asked for: it wins over the settings of any project.
+#[derive(Clone, Copy, Default)]
+pub struct StartupFlags {
+    pub read_only: bool,
+    pub enable_shell: bool,
+    pub skip_jail: bool,
+    pub allow_private_network: bool,
+    pub worktree_isolation: bool,
+}
+
 #[derive(Clone)]
 pub struct ToolContext {
+    pub startup_flags: StartupFlags,
+    /// The settings could not be read when they were last loaded: load them again once repaired.
+    pub settings_unread: Arc<AtomicBool>,
     pub project_root: Arc<RwLock<PathBuf>>,
     pub read_only: Arc<RwLock<bool>>,
     pub disable_shell: Arc<RwLock<bool>>,
@@ -492,15 +565,108 @@ impl ToolContext {
     /// Resolves `(base_project_root, effective_work_root, effective_sandbox_dir)` for a session.
     /// When per-session worktree isolation is enabled on a Git repo with HEAD, each session gets
     /// its own worktree under `<base>/.rebound-worktrees/<slug>` and matching `/travail/...` cwd.
-    pub fn session_roots(&self, session_id: &str) -> (PathBuf, PathBuf, String) {
+    /// An error when that worktree cannot be used: the main copy is never a silent substitute.
+    pub fn session_roots(&self, session_id: &str) -> Result<(PathBuf, PathBuf, String)> {
         let base = self.project_root.read().unwrap().clone();
-        if let Ok(mut wt) = self.worktrees.lock() {
-            if let Ok(Some(entry)) = wt.ensure_session(&base, session_id) {
+        let entry = self.worktrees.lock().unwrap().ensure_session(&base, session_id)?;
+        Ok(match entry {
+            Some(entry) => {
                 let sb_dir = crate::worktree::sandbox_dir_for(&self.sandbox_dir, &entry.slug);
-                return (base, entry.worktree_path, sb_dir);
+                (base, entry.worktree_path, sb_dir)
+            }
+            None => (base.clone(), base, self.sandbox_dir.clone()),
+        })
+    }
+
+    /// Everything that depends on the open project, except what only the dashboard server holds.
+    pub fn switch_project(&self, root: &Path) {
+        let changed = *self.project_root.read().unwrap() != root;
+        *self.project_root.write().unwrap() = root.to_path_buf();
+        if changed {
+            self.access.lock().unwrap().reset_for_new_project();
+        }
+        self.reload_project_settings(root);
+        self.scene.lock().unwrap().switch_project(root);
+        self.plans.lock().unwrap().switch_project(root);
+        self.hub.lock().unwrap().reset_context_injection_cache();
+    }
+
+    pub fn reload_project_settings(&self, project_root: &Path) {
+        self.settings_unread.store(crate::config::settings_problem(project_root).is_some(), Ordering::SeqCst);
+        let cfg = crate::config::effective_config_for_project(project_root);
+        let mut disable_shell = !self.startup_flags.enable_shell
+            && std::env::var("EASY_MCP_ENABLE_SHELL").ok().as_deref() != Some("1");
+        let mut read_only = self.startup_flags.read_only
+            || std::env::var("EASY_MCP_READ_ONLY").ok().as_deref() == Some("1");
+        let mut skip_jail = self.startup_flags.skip_jail
+            || std::env::var("EASY_MCP_SKIP_JAIL").ok().as_deref() == Some("1");
+        let mut allow_private_network = self.startup_flags.allow_private_network
+            || std::env::var("EASY_MCP_ALLOW_PRIVATE_NET").ok().as_deref() == Some("1");
+        let mut worktree_isolation = self.startup_flags.worktree_isolation
+            || std::env::var("EASY_MCP_WORKTREE_ISOLATION").ok().as_deref() == Some("1");
+
+        if !self.startup_flags.enable_shell && std::env::var("EASY_MCP_ENABLE_SHELL").is_err() {
+            if let Some(b) = cfg.get("disableShell").and_then(|v| v.as_bool()) {
+                disable_shell = b;
             }
         }
-        (base.clone(), base, self.sandbox_dir.clone())
+        if !self.startup_flags.read_only && std::env::var("EASY_MCP_READ_ONLY").is_err() {
+            if let Some(b) = cfg.get("readOnly").and_then(|v| v.as_bool()) {
+                read_only = b;
+            }
+        }
+        if !self.startup_flags.skip_jail && std::env::var("EASY_MCP_SKIP_JAIL").is_err() {
+            if let Some(b) = cfg.get("skipJail").and_then(|v| v.as_bool()) {
+                skip_jail = b;
+            }
+        }
+        if !self.startup_flags.allow_private_network
+            && std::env::var("EASY_MCP_ALLOW_PRIVATE_NET").is_err()
+        {
+            if let Some(b) = cfg.get("allowPrivateNetwork").and_then(|v| v.as_bool()) {
+                allow_private_network = b;
+            }
+        }
+        if !self.startup_flags.worktree_isolation
+            && std::env::var("EASY_MCP_WORKTREE_ISOLATION").is_err()
+        {
+            worktree_isolation = crate::config::effective_worktree_isolation(&cfg);
+        }
+        if self.sandbox.is_some() {
+            disable_shell = false;
+        }
+        let budget_ms = std::env::var("EASY_MCP_BUDGET_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .or_else(|| cfg.get("budgetAppelMs").and_then(|v| v.as_u64()))
+            .unwrap_or(15_000)
+            .clamp(3_000, 60_000);
+
+        *self.read_only.write().unwrap() = read_only;
+        *self.disable_shell.write().unwrap() = disable_shell;
+        *self.skip_jail.write().unwrap() = skip_jail;
+        *self.allow_private_network.write().unwrap() = allow_private_network;
+        *self.auto_approve_override.write().unwrap() = None;
+        *self.budget_ms.write().unwrap() = budget_ms;
+        self.worktrees.lock().unwrap().enabled = worktree_isolation;
+    }
+
+    /// Refuses a write while the settings cannot be trusted: a protection the user wrote may be missing.
+    fn assert_settings_usable(&self, tool: &str) -> Result<()> {
+        let root = self.project_root.read().unwrap().clone();
+        if let Some(problem) = crate::config::settings_problem(&root) {
+            bail!("Tool '{tool}' is blocked until the settings are repaired: {problem}. Reading still works.");
+        }
+        if self.settings_unread.load(Ordering::SeqCst) {
+            self.reload_project_settings(&root);
+            if *self.read_only.read().unwrap() {
+                bail!("Read-only mode is ON: tool '{tool}' is blocked");
+            }
+            if *self.disable_shell.read().unwrap() && is_shell_tool(tool) {
+                bail!("Shell is off: tool '{tool}' is blocked");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -552,6 +718,12 @@ const SCENE_READ_TOOLS: &[&str] = &[
 
 pub fn is_read_only_tool(name: &str) -> bool {
     READ_ONLY_TOOLS.contains(&name)
+}
+
+/// `manage_worktree` reads (status, list) but also creates and removes folders and branches.
+fn changes_worktrees(name: &str, args: &Value) -> bool {
+    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("status").trim();
+    name == "manage_worktree" && !["status", "list"].iter().any(|a| action.eq_ignore_ascii_case(a))
 }
 
 pub fn is_shell_tool(name: &str) -> bool {
@@ -970,11 +1142,15 @@ pub async fn execute_tool_rich(
             .and_then(|v| v.as_str())
             .map(crate::browser_upload::is_read_only_browser_upload_action)
             .unwrap_or(false);
-    if read_only && !is_read_only_tool(name) && !vm_read_only && !bu_read_only {
+    let writes = changes_worktrees(name, &args) || (!is_read_only_tool(name) && !vm_read_only && !bu_read_only);
+    if read_only && writes {
         bail!("Read-only mode is ON: tool '{name}' is blocked");
     }
     if disable_shell && is_shell_tool(name) {
         bail!("Shell is off: tool '{name}' is blocked");
+    }
+    if writes {
+        ctx.assert_settings_usable(name)?;
     }
 
     let idem_info: Option<(String, String)> = if IDEMPOTENT_TOOLS.contains(&name) {
@@ -1449,7 +1625,9 @@ fn record_scene_call(
     if !SCENE_READ_TOOLS.contains(&name) {
         return;
     }
-    let (_, root, _) = ctx.session_roots(session_id);
+    let Ok((_, root, _)) = ctx.session_roots(session_id) else {
+        return;
+    };
     let ro_folders = ctx.current_read_only_folders();
     let include_content = ok && (name == "read_file" || name == "read_files");
     let paths: Vec<String> = if let Some(arr) = args.get("paths").and_then(|v| v.as_array()) {
@@ -1548,7 +1726,8 @@ async fn run_batch(
     if read_only_only {
         for c in calls {
             let t = c.get("tool").and_then(|v| v.as_str()).unwrap_or("");
-            if !is_read_only_tool(t) || t == "batch" || t == "batch_read" {
+            let changes = changes_worktrees(t, c.get("arguments").unwrap_or(&Value::Null));
+            if !is_read_only_tool(t) || t == "batch" || t == "batch_read" || changes {
                 bail!("batch_read only allows read-only tools (got '{t}')");
             }
         }
@@ -1665,20 +1844,27 @@ fn with_write_history<F>(
 where
     F: FnOnce() -> Result<()>,
 {
-    let (_, root, _) = ctx.session_roots(session_id);
+    let (_, root, _) = ctx.session_roots(session_id)?;
+    let ro_folders = ctx.current_read_only_folders();
     let uniques = dedup_paths(paths);
     let mut steps = Vec::with_capacity(uniques.len());
     let mut before = Vec::with_capacity(uniques.len());
     for abs in &uniques {
-        steps.push(snapshot_path(&root, &ctx.current_read_only_folders(), abs)?);
-        before.push(read_scene_text(&root, &ctx.current_read_only_folders(), abs));
+        match snapshot_path(&root, &ro_folders, abs) {
+            Ok(step) => steps.push(step),
+            Err(e) => {
+                discard_copies(&root, &steps);
+                return Err(e);
+            }
+        }
+        before.push(read_scene_text(&root, &ro_folders, abs));
     }
 
-    action()?;
+    let id = match action().and_then(|()| record_change(&root, tool, summary, steps.clone(), session_id)) {
+        Ok(id) => id,
+        Err(e) => return Err(roll_back(&root, tool, summary, &uniques, steps, session_id, e)),
+    };
 
-    let id = record_change(&root, tool, summary, steps, session_id)?;
-
-    let ro_folders = ctx.current_read_only_folders();
     let mut scene = ctx.scene.lock().unwrap();
     for (abs, (before_txt, before_err)) in uniques.iter().zip(before.into_iter()) {
         let (after_txt, after_err) = read_scene_text(&root, &ro_folders, abs);
@@ -1707,6 +1893,60 @@ where
         scene.push(ev);
     }
     Ok(id)
+}
+
+/// Writing through a link changes the file it points to: that is the one to save in the history.
+fn written_file(abs: &Path) -> PathBuf {
+    match abs.symlink_metadata() {
+        Ok(m) if m.file_type().is_symlink() => crate::security::realpath_or_ancestor(abs),
+        _ => abs.to_path_buf(),
+    }
+}
+
+/// An agent without a free shell must not reach what this computer runs on its own: git internals and project hooks.
+fn assert_agent_may_write(
+    ctx: &ToolContext,
+    rules: &RulesConfig,
+    root: &Path,
+    abs: &Path,
+    disable_shell: bool,
+    shown: &str,
+) -> Result<()> {
+    assert_not_git_internal(root, abs, disable_shell)?;
+    if disable_shell || ctx.sandbox.is_some() {
+        crate::hooks::assert_not_project_hook(root, abs, shown, rules)?;
+    }
+    Ok(())
+}
+
+/// Runs git without holding up the server, and answers in time even when git hangs.
+async fn git_on_host<T: Send + 'static>(
+    deadline: Instant,
+    what: &str,
+    job: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let limit = deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(30));
+    match tokio::time::timeout(limit, tokio::task::spawn_blocking(job)).await {
+        Ok(done) => done.context("git task failed")?,
+        Err(_) => bail!(
+            "git {what} is still running after {} s (network or credentials?). It is stopped after 5 minutes; check git_status before trying again.",
+            limit.as_secs()
+        ),
+    }
+}
+
+/// Files among `names` that this session may not read, as pathspecs that leave them out.
+fn protected_names(names: &str, base: &Path, readable: impl Fn(&Path) -> bool, magic: &str) -> Result<(Vec<String>, Vec<String>)> {
+    // git ends each name with a NUL; what follows the last one is a warning.
+    let hidden: Vec<String> = names
+        .rsplit_once('\0')
+        .map(|(all, _)| all.split('\0').filter(|n| !readable(&base.join(n))).map(str::to_string).collect())
+        .unwrap_or_default();
+    if hidden.len() > 200 {
+        bail!("{} protected files are involved: narrow it down with a path", hidden.len());
+    }
+    let specs = hidden.iter().map(|n| format!(":(exclude,{magic}){n}")).collect();
+    Ok((hidden, specs))
 }
 
 fn path_for_hook(p: &Path) -> String {
@@ -1914,7 +2154,14 @@ async fn execute_single_tool(
     session_id: &str,
     out_images: &mut Vec<(String, String)>,
 ) -> Result<String> {
-    let (base_root, root, effective_sandbox_dir) = ctx.session_roots(session_id);
+    let (base_root, root, effective_sandbox_dir) = match ctx.session_roots(session_id) {
+        // The one tool that repairs or leaves a worktree that is gone.
+        Err(_) if name == "manage_worktree" => {
+            let base = ctx.project_root.read().unwrap().clone();
+            (base.clone(), base, ctx.sandbox_dir.clone())
+        }
+        roots => roots?,
+    };
     let rules = current_rules_for_project(&base_root);
 
     match name {
@@ -2064,7 +2311,7 @@ async fn execute_single_tool(
                 .and_then(|v| v.as_str())
                 .context("missing content")?;
             let abs = resolve_in_project(&root, p, skip_jail)?;
-            assert_not_git_internal(&root, &abs, disable_shell)?;
+            assert_agent_may_write(ctx, &rules, &root, &abs, disable_shell, p)?;
             let rel = rel_of(&root, &ctx.current_read_only_folders(), &abs);
             assert_write_allowed_with_overrides(ctx, &rules, &rel, &abs, p)?;
             let hook_note = run_pre_tool_hook(
@@ -2077,7 +2324,7 @@ async fn execute_single_tool(
             .await?;
             let id = {
                 let _guard = ctx.write_lock.lock().unwrap();
-                with_write_history(ctx, "write_file", std::slice::from_ref(&abs), &format!("write {p}"), session_id, || {
+                with_write_history(ctx, "write_file", &[written_file(&abs)], &format!("write {p}"), session_id, || {
                     if let Some(parent) = abs.parent() {
                         fs::create_dir_all(parent)?;
                     }
@@ -2119,10 +2366,10 @@ async fn execute_single_tool(
                     .and_then(|v| v.as_str())
                     .context("missing content")?;
                 let abs = resolve_in_project(&root, p, skip_jail)?;
-                assert_not_git_internal(&root, &abs, disable_shell)?;
+                assert_agent_may_write(ctx, &rules, &root, &abs, disable_shell, p)?;
                 let rel = rel_of(&root, &ctx.current_read_only_folders(), &abs);
                 assert_write_allowed_with_overrides(ctx, &rules, &rel, &abs, p)?;
-                targets.push(abs.clone());
+                targets.push(written_file(&abs));
                 pairs.push((p.to_string(), abs, content.to_string()));
             }
             let mut notes = Vec::new();
@@ -2174,7 +2421,7 @@ async fn execute_single_tool(
         "edit_file" => {
             let p = args.get("path").and_then(|v| v.as_str()).context("missing path")?;
             let abs = resolve_in_project(&root, p, skip_jail)?;
-            assert_not_git_internal(&root, &abs, disable_shell)?;
+            assert_agent_may_write(ctx, &rules, &root, &abs, disable_shell, p)?;
             let rel = rel_of(&root, &ctx.current_read_only_folders(), &abs);
             assert_write_allowed_with_overrides(ctx, &rules, &rel, &abs, p)?;
             let hook_note = run_pre_tool_hook(
@@ -2228,7 +2475,7 @@ async fn execute_single_tool(
                     };
                 }
 
-                let id = with_write_history(ctx, "edit_file", std::slice::from_ref(&abs), &format!("edit {p}"), session_id, || {
+                let id = with_write_history(ctx, "edit_file", &[written_file(&abs)], &format!("edit {p}"), session_id, || {
                     fs::write(&abs, &updated)?;
                     Ok(())
                 })?;
@@ -2286,7 +2533,7 @@ async fn execute_single_tool(
                     bail!("Invalid patch file path");
                 }
                 let abs = resolve_in_project(&root, target_rel, skip_jail)?;
-                assert_not_git_internal(&root, &abs, disable_shell)?;
+                assert_agent_may_write(ctx, &rules, &root, &abs, disable_shell, target_rel)?;
                 let rel = rel_of(&root, &ctx.current_read_only_folders(), &abs);
                 assert_write_allowed_with_overrides(ctx, &rules, &rel, &abs, target_rel)?;
                 let edits = edits_from_patch(fp);
@@ -2309,7 +2556,7 @@ async fn execute_single_tool(
                 if !h.is_empty() {
                     hook_notes.push(h);
                 }
-                target_paths.push(abs.clone());
+                target_paths.push(if is_delete { abs.clone() } else { written_file(&abs) });
                 validated.push(ValidatedPatch {
                     fp,
                     is_delete,
@@ -2323,9 +2570,17 @@ async fn execute_single_tool(
             let (id, planned) = {
                 let _guard = ctx.write_lock.lock().unwrap();
                 let mut planned = Vec::with_capacity(validated.len());
+                // What each file holds after the sections already read: several may concern the same one.
+                let mut so_far: HashMap<PathBuf, Option<String>> = HashMap::new();
                 for vp in &validated {
+                    let key = crate::security::realpath_or_ancestor(&vp.abs);
+                    let earlier = so_far.get(&key).cloned();
                     if vp.is_delete {
-                        if !vp.abs.exists() && vp.abs.symlink_metadata().is_err() {
+                        let exists = match &earlier {
+                            Some(content) => content.is_some(),
+                            None => vp.abs.symlink_metadata().is_ok(),
+                        };
+                        if !exists {
                             bail!("Patch cannot delete missing file: {}", vp.shown);
                         }
                         if vp.abs == root {
@@ -2335,17 +2590,21 @@ async fn execute_single_tool(
                             shown: vp.shown.clone(),
                             abs: vp.abs.clone(),
                         });
+                        so_far.insert(key, None);
                     } else {
                         let original = if vp.is_create {
-                            if vp.abs.exists() {
+                            if earlier.as_ref().map_or_else(|| vp.abs.exists(), |content| content.is_some()) {
                                 bail!("Patch cannot create file that already exists: {}", vp.shown);
                             }
                             String::new()
+                        } else if let Some(content) = earlier {
+                            content.with_context(|| format!("Cannot patch {}: deleted earlier in this patch", vp.shown))?
                         } else {
                             fs::read_to_string(&vp.abs)
                                 .with_context(|| format!("Cannot read {} for patch", vp.shown))?
                         };
                         let updated = apply_hunks_to_text(&original, &vp.fp.hunks, &vp.shown)?;
+                        so_far.insert(key, Some(updated.clone()));
                         planned.push(PlannedOp::Write {
                             shown: vp.shown.clone(),
                             abs: vp.abs.clone(),
@@ -2409,8 +2668,8 @@ async fn execute_single_tool(
             let to = args.get("to").and_then(|v| v.as_str()).context("missing to")?;
             let abs_from = resolve_in_project(&root, from, skip_jail)?;
             let abs_to = resolve_in_project(&root, to, skip_jail)?;
-            assert_not_git_internal(&root, &abs_from, disable_shell)?;
-            assert_not_git_internal(&root, &abs_to, disable_shell)?;
+            assert_agent_may_write(ctx, &rules, &root, &abs_from, disable_shell, from)?;
+            assert_agent_may_write(ctx, &rules, &root, &abs_to, disable_shell, to)?;
             let rel_from = rel_of(&root, &ctx.current_read_only_folders(), &abs_from);
             let rel_to = rel_of(&root, &ctx.current_read_only_folders(), &abs_to);
             assert_write_allowed_with_overrides(ctx, &rules, &rel_from, &abs_from, from)?;
@@ -2445,7 +2704,10 @@ async fn execute_single_tool(
         "delete_path" => {
             let p = args.get("path").and_then(|v| v.as_str()).context("missing path")?;
             let abs = resolve_in_project(&root, p, skip_jail)?;
-            assert_not_git_internal(&root, &abs, disable_shell)?;
+            if abs == root {
+                bail!("Cannot delete the project folder itself");
+            }
+            assert_agent_may_write(ctx, &rules, &root, &abs, disable_shell, p)?;
             let rel = rel_of(&root, &ctx.current_read_only_folders(), &abs);
             assert_write_allowed_with_overrides(ctx, &rules, &rel, &abs, p)?;
             let hook_note = run_pre_tool_hook(&rules, "Write", json!({ "file_path": path_for_hook(&abs) }), &root, session_id).await?;
@@ -2453,9 +2715,6 @@ async fn execute_single_tool(
             let sym_meta = abs.symlink_metadata();
             if !abs.exists() && sym_meta.is_err() {
                 bail!("Path does not exist: {p}");
-            }
-            if abs == root {
-                bail!("Cannot delete the project folder itself");
             }
             let is_symlink = sym_meta.is_ok_and(|m| m.file_type().is_symlink());
             let id = with_write_history(ctx, "delete_path", std::slice::from_ref(&abs), &format!("delete {p}"), session_id, || {
@@ -2504,6 +2763,10 @@ async fn execute_single_tool(
 
         "undo_change" => {
             let id = args.get("id").and_then(|v| v.as_u64());
+            for path in undo_paths(&root, id)? {
+                let abs = resolve_in_project(&root, &path, skip_jail)?;
+                assert_agent_may_write(ctx, &rules, &root, &abs, disable_shell, &path)?;
+            }
             undo_change_with_scene(ctx, id, session_id)
         }
 
@@ -2789,6 +3052,7 @@ async fn execute_single_tool(
             let glob = Glob::new(pattern)?.compile_matcher();
             let bare_match = !pattern.contains('/');
             let mut found = Vec::new();
+            let mut cut = "";
             let walker = WalkBuilder::new(&base)
                 .hidden(false)
                 .git_ignore(true)
@@ -2799,7 +3063,12 @@ async fn execute_single_tool(
                 .build();
 
             for entry in walker {
-                if Instant::now() >= deadline || found.len() >= 1000 {
+                if Instant::now() >= deadline {
+                    cut = "\n[Incomplete: the time budget ran out before every folder was read; search a smaller path]";
+                    break;
+                }
+                if found.len() >= 1000 {
+                    cut = "\n[Incomplete: stopped at 1000 files; narrow the pattern or the path]";
                     break;
                 }
                 let Ok(ent) = entry else { continue };
@@ -2822,7 +3091,7 @@ async fn execute_single_tool(
                 }
             }
             found.sort();
-            Ok(with_hook_note(found.join("\n"), hook_note))
+            Ok(with_hook_note(format!("{}{cut}", found.join("\n")).trim_start().to_string(), hook_note))
         }
 
         "search_files" => {
@@ -2862,6 +3131,8 @@ async fn execute_single_tool(
             };
 
             let mut hits = Vec::new();
+            let mut limits: Vec<String> = Vec::new();
+            let mut too_big: Vec<String> = Vec::new();
             let walker = WalkBuilder::new(&base)
                 .hidden(false)
                 .git_ignore(true)
@@ -2872,7 +3143,11 @@ async fn execute_single_tool(
                 .build();
 
             for entry in walker {
-                if Instant::now() >= deadline || hits.len() >= max_results {
+                if Instant::now() >= deadline {
+                    limits.push("the time budget ran out before every file was read; search a smaller path".to_string());
+                    break;
+                }
+                if hits.len() >= max_results {
                     break;
                 }
                 let Ok(ent) = entry else { continue };
@@ -2897,6 +3172,7 @@ async fn execute_single_tool(
                 }
                 let Ok(meta) = p.metadata() else { continue };
                 if meta.len() > 2 * 1024 * 1024 {
+                    too_big.push(rel);
                     continue;
                 }
                 let Ok(bytes) = fs::read(p) else { continue };
@@ -2919,11 +3195,22 @@ async fn execute_single_tool(
                     }
                 }
             }
-            let txt = if hits.is_empty() {
+            let mut txt = if hits.is_empty() {
                 "No matches.".to_string()
             } else {
                 hits.join("\n")
             };
+            if hits.len() >= max_results {
+                limits.push(format!("stopped at {max_results} results; there may be more"));
+            }
+            if !too_big.is_empty() {
+                let shown = too_big.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+                let more = if too_big.len() > 5 { ", ..." } else { "" };
+                limits.push(format!("{} file(s) over 2 MB not searched ({shown}{more})", too_big.len()));
+            }
+            if !limits.is_empty() {
+                txt.push_str(&format!("\n[Incomplete: {}]", limits.join("; ")));
+            }
             Ok(with_hook_note(txt, hook_note))
         }
 
@@ -3052,8 +3339,13 @@ async fn execute_single_tool(
 
         "stop_job" => {
             let id = args.get("id").and_then(|v| v.as_str()).context("missing id")?;
-            if ctx.jobs.lock().unwrap().stop_job(id) {
-                Ok(format!("Stopped {id}"))
+            let jobs = ctx.jobs.lock().unwrap();
+            let before = jobs.list_snapshots().into_iter().find(|j| j.id == id).map(|j| j.status);
+            if jobs.stop_job(id) {
+                Ok(match before {
+                    Some(status) if status != "running" => format!("{id} had already ended ({status})"),
+                    _ => format!("Stopped {id}"),
+                })
             } else {
                 bail!("Unknown job: {id}")
             }
@@ -3073,26 +3365,51 @@ async fn execute_single_tool(
 
         "git_status" => {
             let repo = resolve_git_repo(&root, args.get("repo").and_then(|v| v.as_str()), skip_jail)?;
-            run_git(&repo, &["status", "--short", "--branch"])
+            let allow = rules.allow_unsafe_host_git;
+            git_on_host(deadline, "status", move || run_host_git(&repo, &["status", "--short", "--branch"], allow)).await
         }
 
         "git_diff" => {
             let repo = resolve_git_repo(&root, args.get("repo").and_then(|v| v.as_str()), skip_jail)?;
-            let mut gargs = vec!["diff", "--no-ext-diff", "--no-textconv"];
-            let target_rel;
+            let ro_folders = ctx.current_read_only_folders();
+            let mut target = Vec::new();
             if let Some(p) = args.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                let abs = resolve_read(&root, &ctx.current_read_only_folders(), p, skip_jail)?;
+                let abs = resolve_read(&root, &ro_folders, p, skip_jail)?;
+                assert_read_allowed(&rules, &rel_of(&root, &ro_folders, &abs), &abs, p)?;
                 let canon_repo = crate::security::realpath_or_ancestor(&repo);
-                target_rel = abs
-                    .strip_prefix(&canon_repo)
-                    .or_else(|_| abs.strip_prefix(&repo))
-                    .unwrap_or(&abs)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                gargs.push("--");
-                gargs.push(&target_rel);
+                target.push(
+                    abs.strip_prefix(&canon_repo)
+                        .or_else(|_| abs.strip_prefix(&repo))
+                        .unwrap_or(&abs)
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
             }
-            run_git(&repo, &gargs)
+            let (root, rules) = (root.clone(), rules.clone());
+            git_on_host(deadline, "diff", move || {
+                let git = |first: &[&str], specs: &[String]| {
+                    let mut all = first.to_vec();
+                    if !specs.is_empty() {
+                        all.push("--");
+                        all.extend(specs.iter().map(String::as_str));
+                    }
+                    run_host_git(&repo, &all, rules.allow_unsafe_host_git)
+                };
+                let top = PathBuf::from(git(&["rev-parse", "--show-toplevel"], &[])?.lines().next().unwrap_or_default());
+                let names = git(&["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv"], &target)?;
+                let readable = |abs: &Path| {
+                    let abs = crate::security::realpath_or_ancestor(abs);
+                    assert_read_allowed(&rules, &rel_of(&root, &ro_folders, &abs), &abs, "").is_ok()
+                };
+                let (hidden, specs) = protected_names(&names, &top, readable, "top,literal")?;
+                target.extend(specs);
+                let diff = git(&["diff", "--no-ext-diff", "--no-textconv", "--submodule=short"], &target)?;
+                if hidden.is_empty() {
+                    return Ok(diff);
+                }
+                Ok(format!("{diff}\n[Changed but not shown, protected by the rules: {}]", hidden.join(", ")).trim_start().to_string())
+            })
+            .await
         }
 
         "git_commit" => {
@@ -3120,23 +3437,51 @@ async fn execute_single_tool(
                 session_id,
             )
             .await?;
-            let _git_guard = ctx.git_lock.lock().unwrap();
+            let ro_folders = ctx.current_read_only_folders();
+            let mut targets = Vec::new();
             if let Some(paths) = args.get("paths").and_then(|v| v.as_array()) {
                 let canon_repo = crate::security::realpath_or_ancestor(&repo);
                 for p in paths.iter().filter_map(|v| v.as_str()) {
                     let abs = resolve_in_project(&root, p, skip_jail)?;
+                    assert_read_allowed(&rules, &rel_of(&root, &ro_folders, &abs), &abs, p)?;
                     let rel = abs
                         .strip_prefix(&canon_repo)
                         .or_else(|_| abs.strip_prefix(&repo))
                         .unwrap_or(&abs)
                         .to_string_lossy()
                         .replace('\\', "/");
-                    run_git(&repo, &["add", "--", &rel])?;
+                    targets.push(if rel.is_empty() { ".".to_string() } else { rel });
                 }
             } else {
-                run_git(&repo, &["add", "--", "."])?;
+                targets.push(".".to_string());
             }
-            let res = run_git_opts(&repo, &["commit", "-m", message], rules.allow_unsafe_host_git)?;
+            let (root, rules, message, lock) = (root.clone(), rules.clone(), message.to_string(), Arc::clone(&ctx.git_lock));
+            let res = git_on_host(deadline, "commit", move || {
+                let _git_guard = lock.lock().unwrap();
+                let git = |args: &[&str]| run_host_git(&repo, args, rules.allow_unsafe_host_git);
+                let readable = |abs: &Path| {
+                    let abs = crate::security::realpath_or_ancestor(abs);
+                    assert_read_allowed(&rules, &rel_of(&root, &ro_folders, &abs), &abs, "").is_ok()
+                };
+                let mut left_out = Vec::new();
+                for target in &targets {
+                    // A secret that git does not follow yet must not leave with the next push.
+                    let names = git(&["ls-files", "--others", "--exclude-standard", "-z", "--", target])?;
+                    let (hidden, specs) = protected_names(&names, &repo, readable, "literal")?;
+                    let mut add = vec!["add", "--", target.as_str()];
+                    add.extend(specs.iter().map(String::as_str));
+                    git(&add)?;
+                    left_out.extend(hidden);
+                }
+                let mut res = git(&["commit", "-m", &message]).map_err(|e| {
+                    if left_out.is_empty() { e } else { anyhow::anyhow!("{e:#}\n[Not committed, protected by the rules: {}]", left_out.join(", ")) }
+                })?;
+                if !left_out.is_empty() {
+                    res.push_str(&format!("\n[Not committed, protected by the rules: {}]", left_out.join(", ")));
+                }
+                Ok(res)
+            })
+            .await?;
             Ok(with_hook_note(res, hook_note))
         }
 
@@ -3161,8 +3506,12 @@ async fn execute_single_tool(
                 session_id,
             )
             .await?;
-            let _git_guard = ctx.git_lock.lock().unwrap();
-            let res = run_git_opts(&repo, &["push"], rules.allow_unsafe_host_git)?;
+            let (allow, lock) = (rules.allow_unsafe_host_git, Arc::clone(&ctx.git_lock));
+            let res = git_on_host(deadline, "push", move || {
+                let _git_guard = lock.lock().unwrap();
+                run_host_git(&repo, &["push"], allow)
+            })
+            .await?;
             Ok(with_hook_note(res, hook_note))
         }
 
@@ -3413,10 +3762,7 @@ async fn execute_single_tool(
                 bail!("Folder not found: {p}");
             }
             let canon = fs::canonicalize(&target).unwrap_or(target);
-            *ctx.project_root.write().unwrap() = canon.clone();
-            ctx.scene.lock().unwrap().switch_project(&canon);
-    ctx.plans.lock().unwrap().switch_project(&canon);
-    ctx.hub.lock().unwrap().reset_context_injection_cache();
+            ctx.switch_project(&canon);
             crate::config::add_recent_project(&display_path(&canon));
             Ok(format!("Project switched to {}", display_path(&canon)))
         }
@@ -3592,47 +3938,13 @@ async fn execute_single_tool(
                 let configured = current_mcp_servers_for_project(&base_root);
                 if !configured.contains_key(sf) && !approved_servers.contains_key(sf) {
                     if let Some(d) = discovered.iter().find(|d| d.name.eq_ignore_ascii_case(sf)) {
-                        let cmd_preview = if !d.config.url.is_empty() {
-                            d.config.url.clone()
-                        } else {
-                            d.config.command.clone()
-                        };
-                        let auto_mode = ctx.active_auto_approve_mode(&rules);
-                        if let Some(auto_note) = should_auto_approve_request(
-                            &auto_mode,
-                            "ext_server",
-                            &d.name,
-                            &base_root,
-                            &rules,
-                            false,
-                        ) {
-                            let mut g = ctx.access.lock().unwrap();
-                            g.pending_ext_servers.insert(d.name.clone(), d.config.clone());
-                            let req = g.add_request(
-                                "ext_server",
-                                &d.name,
-                                &format!("Connect to discovered MCP server '{}' ({})", d.name, d.harness),
-                                &cmd_preview,
-                                d.config.args.clone(),
-                                session_id,
-                            );
-                            g.decide_auto_session(&req.id, auto_note, &base_root, auto_mode == "safe");
-                            if let Some(cfg) = g.approved_ext_servers.get(&d.name).cloned() {
+                        let reason = format!("Connect to discovered MCP server '{}' ({})", d.name, d.harness);
+                        let req = request_ext_server(ctx, &rules, d, &reason, [&base_root, &root], session_id);
+                        if req.status != "pending" {
+                            if let Some(cfg) = ctx.access.lock().unwrap().approved_ext_servers.get(&d.name).cloned() {
                                 approved_servers.insert(d.name.clone(), cfg);
                             }
                         } else {
-                            let req = {
-                                let mut g = ctx.access.lock().unwrap();
-                                g.pending_ext_servers.insert(d.name.clone(), d.config.clone());
-                                g.add_request(
-                                    "ext_server",
-                                    &d.name,
-                                    &format!("Connect to discovered MCP server '{}' ({})", d.name, d.harness),
-                                    &cmd_preview,
-                                    d.config.args.clone(),
-                                    session_id,
-                                )
-                            };
                             return Ok(json!({
                                 "status": "pending",
                                 "requestId": req.id,
@@ -3700,47 +4012,18 @@ async fn execute_single_tool(
                         rules.auto_discover_mcp,
                     );
                     if let Some(d) = discovered.iter().find(|d| d.name.eq_ignore_ascii_case(server_name)) {
-                        let cmd_preview = if !d.config.url.is_empty() {
-                            d.config.url.clone()
-                        } else {
-                            d.config.command.clone()
-                        };
-                        if let Some(auto_note) = should_auto_approve_request(
-                            &auto_mode,
-                            "ext_server",
-                            &d.name,
-                            &base_root,
-                            &rules,
-                            false,
-                        ) {
-                            let mut g = ctx.access.lock().unwrap();
-                            g.pending_ext_servers.insert(d.name.clone(), d.config.clone());
-                            let req = g.add_request(
-                                "ext_server",
-                                &d.name,
-                                &format!("Connect to discovered MCP server '{}' ({}) to call '{}'", d.name, d.harness, tool_name),
-                                &cmd_preview,
-                                d.config.args.clone(),
-                                session_id,
-                            );
-                            g.decide_auto_session(&req.id, auto_note, &base_root, auto_mode == "safe");
-                            g.approved_ext_servers
+                        let reason =
+                            format!("Connect to discovered MCP server '{}' ({}) to call '{}'", d.name, d.harness, tool_name);
+                        let req = request_ext_server(ctx, &rules, d, &reason, [&base_root, &root], session_id);
+                        if req.status != "pending" {
+                            ctx.access
+                                .lock()
+                                .unwrap()
+                                .approved_ext_servers
                                 .get(&d.name)
                                 .cloned()
                                 .ok_or_else(|| anyhow::anyhow!("Failed to activate external MCP server '{}'", d.name))?
                         } else {
-                            let req = {
-                                let mut g = ctx.access.lock().unwrap();
-                                g.pending_ext_servers.insert(d.name.clone(), d.config.clone());
-                                g.add_request(
-                                    "ext_server",
-                                    &d.name,
-                                    &format!("Connect to discovered MCP server '{}' ({}) to call '{}'", d.name, d.harness, tool_name),
-                                    &cmd_preview,
-                                    d.config.args.clone(),
-                                    session_id,
-                                )
-                            };
                             return Ok(json!({
                                 "status": "pending",
                                 "requestId": req.id,
@@ -4047,13 +4330,13 @@ async fn execute_single_tool(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("Missing required 'reason' parameter"))?;
-            let mut program = args
+            let program = args
                 .get("program")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .unwrap_or("")
                 .to_string();
-            let mut task_args: Vec<String> = args
+            let task_args: Vec<String> = args
                 .get("args")
                 .and_then(|v| v.as_array())
                 .map(|arr| {
@@ -4065,9 +4348,8 @@ async fn execute_single_tool(
             if kind == "task" && program.is_empty() {
                 bail!("For kind='task', 'program' (executable path or name) is required.");
             }
-            let mut final_target = target.to_string();
-            let mut final_reason = reason.to_string();
-            if kind == "ext_server" {
+            let auto_mode = ctx.active_auto_approve_mode(&rules);
+            let req = if kind == "ext_server" {
                 let discovered = crate::mcp_hub::discover_machine_mcp_servers(
                     Some(&root),
                     &rules.mcp_config_files,
@@ -4076,53 +4358,29 @@ async fn execute_single_tool(
                 let Some(d) = discovered.iter().find(|d| d.name.eq_ignore_ascii_case(target)) else {
                     bail!("No discovered MCP server named '{target}'. Call ext_search first to see available servers.");
                 };
-                final_target = d.name.clone();
-                if !final_reason.contains(&d.harness) {
-                    final_reason = format!("{} (from {})", final_reason, d.harness);
-                }
-                program = if !d.config.url.is_empty() {
-                    d.config.url.clone()
+                let reason = if reason.contains(&d.harness) {
+                    reason.to_string()
                 } else {
-                    d.config.command.clone()
+                    format!("{reason} (from {})", d.harness)
                 };
-                task_args = d.config.args.clone();
-                ctx.access
-                    .lock()
-                    .unwrap()
-                    .pending_ext_servers
-                    .insert(d.name.clone(), d.config.clone());
-            }
-            let is_declared_task = kind == "task"
-                && rules
-                    .tasks
-                    .iter()
-                    .any(|t| t.name == final_target && t.program == program);
-            let auto_mode = ctx.active_auto_approve_mode(&rules);
-            let req = ctx
-                .access
-                .lock()
-                .unwrap()
-                .add_request(kind, &final_target, &final_reason, &program, task_args, session_id);
-            if let Some(auto_note) = should_auto_approve_request(
-                &auto_mode,
-                kind,
-                &final_target,
-                &root,
-                &rules,
-                is_declared_task,
-            ) {
-                let updated = ctx
-                    .access
-                    .lock()
-                    .unwrap()
-                    .decide_auto_session(&req.id, auto_note, &root, auto_mode == "safe")
-                    .unwrap_or(req);
+                request_ext_server(ctx, &rules, d, &reason, [&base_root, &root], session_id)
+            } else {
+                let declared = kind == "task" && is_declared_task(&rules, target, &program, &task_args);
+                let note = should_auto_approve_request(&auto_mode, kind, target, &root, &rules, declared);
+                let mut store = ctx.access.lock().unwrap();
+                let req = store.add_request(kind, target, reason, &program, task_args, session_id);
+                match note {
+                    Some(note) => store.decide_auto_session(&req.id, note, &root, auto_mode == "safe").unwrap_or(req),
+                    None => req,
+                }
+            };
+            if req.status != "pending" {
                 return Ok(json!({
-                    "status": updated.status,
+                    "status": req.status,
                     "autoApproved": true,
                     "mode": auto_mode,
-                    "requestId": updated.id,
-                    "note": updated.note,
+                    "requestId": req.id,
+                    "note": req.note,
                     "message": "Access request automatically approved for this session by rebound-mcp. You can proceed immediately."
                 }).to_string());
             }
@@ -4208,47 +4466,8 @@ fn assert_git_safe_for_no_hooks(repo: &Path, hooks: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn run_git(repo: &Path, args: &[&str]) -> Result<String> {
-    run_git_opts(repo, args, false)
-}
-
-fn run_git_opts(repo: &Path, args: &[&str], allow_hooks: bool) -> Result<String> {
-    let mut cmd = StdCommand::new("git");
-    cmd.current_dir(repo).args([
-        "--no-pager",
-        "-c",
-        "core.pager=cat",
-        "-c",
-        "core.fsmonitor=false",
-    ]);
-    if !allow_hooks {
-        let no_hooks = easy_mcp_home().join("sans-hooks");
-        let _ = fs::create_dir_all(&no_hooks);
-        let no_hooks_arg = format!("core.hooksPath={}", no_hooks.display());
-        cmd.args(["-c", &no_hooks_arg, "-c", "commit.gpgsign=false"]);
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let out = cmd.args(args).output().context("failed to run git")?;
-    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let err = String::from_utf8_lossy(&out.stderr);
-    if !err.trim().is_empty() {
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        text.push_str(err.trim_end());
-    }
-    if !out.status.success() {
-        bail!("git {} failed: {}", args.join(" "), text.trim());
-    }
-    Ok(text.trim_end().to_string())
-}
-
 pub fn undo_change_with_scene(ctx: &ToolContext, id: Option<u64>, session_id: &str) -> Result<String> {
-    let (_, root, _) = ctx.session_roots(session_id);
+    let (_, root, _) = ctx.session_roots(session_id)?;
     let skip_jail = *ctx.skip_jail.read().unwrap();
     let disable_shell = *ctx.disable_shell.read().unwrap();
     let ro_folders = ctx.current_read_only_folders();
@@ -4342,33 +4561,36 @@ pub fn studio_write_file(
 
     let _guard = ctx.write_lock.lock().unwrap();
 
-    if !force {
-        if let Some(exp) = expected_hash.map(str::trim).filter(|s| !s.is_empty()) {
-            if abs.is_file() {
-                if let Ok(bytes) = fs::read(&abs) {
-                    if !bytes.contains(&0) {
-                        let cur_text = String::from_utf8_lossy(&bytes).into_owned();
-                        let cur_hash = crate::security::sha256_hex(&cur_text);
-                        if cur_hash != exp {
-                            return Ok(json!({
-                                "ok": false,
-                                "conflict": true,
-                                "path": shown,
-                                "currentHash": cur_hash,
-                                "currentText": cur_text,
-                                "error": "File changed on disk since you opened it"
-                            }));
-                        }
-                    }
-                }
+    let mut content = std::borrow::Cow::Borrowed(content);
+    if abs.is_file() {
+        let bytes = fs::read(&abs).with_context(|| format!("Cannot read {shown}"))?;
+        let Ok(cur_text) = String::from_utf8(bytes) else {
+            bail!("{shown} is not UTF-8 text: saving it from Studio would damage it, so nothing was changed");
+        };
+        if let Some(exp) = expected_hash.map(str::trim).filter(|s| !force && !s.is_empty()) {
+            let cur_hash = crate::security::sha256_hex(&cur_text);
+            if cur_hash != exp {
+                return Ok(json!({
+                    "ok": false,
+                    "conflict": true,
+                    "path": shown,
+                    "currentHash": cur_hash,
+                    "currentText": cur_text,
+                    "error": "File changed on disk since you opened it"
+                }));
             }
         }
+        // The browser's text box only knows `\n`: keep the file's own line endings.
+        if !content.contains('\r') && cur_text.matches("\r\n").count() * 2 > cur_text.matches('\n').count() {
+            content = content.replace('\n', "\r\n").into();
+        }
     }
+    let content = content.as_ref();
 
     let id = with_write_history(
         ctx,
         "studio_edit",
-        std::slice::from_ref(&abs),
+        &[written_file(&abs)],
         &format!("studio edit {shown}"),
         "",
         || {
@@ -4748,10 +4970,16 @@ async fn fetch_public_url(raw_url: &str, args: &Value, allow_private: bool) -> R
 
 /// Web AIs send \n line endings; a Windows file often has \r\n: when the exact text is absent, match it with the file's endings.
 fn with_file_line_endings(text: &str, old: &str, new: &str) -> (String, String) {
-    if text.contains(old) || !text.contains("\r\n") || old.contains('\r') {
+    if !text.contains("\r\n") || old.contains('\r') {
         return (old.to_string(), new.to_string());
     }
     let crlf = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n");
+    if let Some(at) = text.find(old) {
+        // Lines added to a one-line match take the ending of the line they go into.
+        let line_end = text[at..].find('\n').map(|i| at + i).or_else(|| text[..at].rfind('\n'));
+        let in_crlf = !old.contains('\n') && line_end.is_some_and(|i| text[..i].ends_with('\r'));
+        return (old.to_string(), if in_crlf { crlf(new) } else { new.to_string() });
+    }
     (crlf(old), crlf(new))
 }
 

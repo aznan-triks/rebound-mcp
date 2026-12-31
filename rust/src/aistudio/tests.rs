@@ -99,6 +99,16 @@ async fn write_ws_server_text(stream: &mut TcpStream, text: &str) {
     stream.flush().await.unwrap();
 }
 
+/// The browser announces each document before the page can call the bridge.
+fn page_context_event(sid: &str) -> String {
+    json!({
+        "method": "Runtime.executionContextCreated",
+        "sessionId": sid,
+        "params": { "context": { "id": 1, "uniqueId": "U1", "origin": format!("https://{AISTUDIO_HOST}"), "auxData": {} } }
+    })
+    .to_string()
+}
+
 #[tokio::test]
 async fn cdp_bridge_attaches_injects_and_replies_to_binding_call() {
     let listener = TcpListener::bind(format!("{LOOPBACK_HOST}:0")).await.unwrap();
@@ -177,12 +187,14 @@ async fn cdp_bridge_attaches_injects_and_replies_to_binding_call() {
         assert!(saw_focus && saw_binding && saw_inject && !saw_download && saw_discover);
 
         // Simulate page invoking __reboundCdpCall with GET_STATE
+        write_ws_server_text(&mut sock, &page_context_event("S-MOCK")).await;
         write_ws_server_text(
             &mut sock,
             &json!({
                 "method": "Runtime.bindingCalled",
                 "sessionId": "S-MOCK",
                 "params": {
+                    "executionContextId": 1,
                     "name": "__reboundCdpCall",
                     "payload": json!({ "id": "cdp_1", "msg": { "type": "GET_STATE" } }).to_string()
                 }
@@ -391,12 +403,14 @@ async fn cdp_bridge_persistent_attaches_second_tab_dynamically() {
         assert!(saw_tab2_inject);
 
         // 7. Invoke __reboundCdpCall on S-TAB-2 and verify reply routes to S-TAB-2
+        write_ws_server_text(&mut sock, &page_context_event("S-TAB-2")).await;
         write_ws_server_text(
             &mut sock,
             &json!({
                 "method": "Runtime.bindingCalled",
                 "sessionId": "S-TAB-2",
                 "params": {
+                    "executionContextId": 1,
                     "name": "__reboundCdpCall",
                     "payload": json!({ "id": "cdp_tab2", "msg": { "type": "GET_STATE" } }).to_string()
                 }
@@ -872,12 +886,14 @@ async fn cdp_bridge_injects_autocontinue_into_gemini_web_tab() {
             }
         }
         // Verify unthrottled SLEEP_MS helper works via __reboundCdpCall without blocking
+        write_ws_server_text(&mut sock, &page_context_event("S-GEM")).await;
         write_ws_server_text(
             &mut sock,
             &json!({
                 "method": "Runtime.bindingCalled",
                 "sessionId": "S-GEM",
                 "params": {
+                    "executionContextId": 1,
                     "name": "__reboundCdpCall",
                     "payload": json!({ "id": "cdp_sleep", "msg": { "type": "SLEEP_MS", "ms": 10 } }).to_string()
                 }
@@ -1703,7 +1719,7 @@ async fn per_tab_session_settings_active_account_prefix_and_plan_updated_at_ms()
             stop: Arc::new(StopSignal::default()),
             done: Arc::new(Notify::new()),
             status: slot_status,
-            ctrl_tx: Arc::new(Mutex::new(None)),
+            ctrl_tx: Arc::new(Mutex::new(Some(mpsc::unbounded_channel().0))),
         },
     );
     assert_eq!(mgr.active_google_account_prefix(Some("chrome")), "/u/2");
@@ -2383,7 +2399,7 @@ fn reconnect_selection_refuses_devtools_active_port_and_classifies_cdp_errors() 
         window_titles: Vec::new(),
     }];
     assert!(
-        select_reconnect_cdp_endpoint(&prompted_only, &cur, "chrome", "chrome", |_| false).is_none(),
+        select_reconnect_cdp_endpoint(&prompted_only, &cur, "chrome", |_| false).is_none(),
         "reconnecting slot must NEVER switch over to a prompted DevToolsActivePort endpoint"
     );
 
@@ -2399,7 +2415,7 @@ fn reconnect_selection_refuses_devtools_active_port_and_classifies_cdp_errors() 
             window_titles: Vec::new(),
         },
     ];
-    let picked = select_reconnect_cdp_endpoint(&mixed, &cur, "chrome", "chrome", |_| false)
+    let picked = select_reconnect_cdp_endpoint(&mixed, &cur, "chrome", |_| false)
         .expect("should pick promptless http endpoint");
     assert_eq!(picked.port, 9225);
 

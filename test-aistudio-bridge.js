@@ -304,7 +304,7 @@ function freePort() {
   const mergedDraft = AC.mergePromptWithComposerDraft(frPrompt, 'Ajoute aussi un test pour Brave.', '');
   const mergedEmpty = AC.mergePromptWithComposerDraft(frPrompt, '   ', '');
   const mergedStale = AC.mergePromptWithComposerDraft(frPrompt, frPrompt, frPrompt);
-  const mergedStalePrev = AC.mergePromptWithComposerDraft(enPrompt, 'Continue (relance auto #1) : termine les etapes.', '');
+  const mergedStalePrev = AC.mergePromptWithComposerDraft(enPrompt, AC.buildContinuationPrompt({ lastTurnText: 'Etape 1 terminee, je continue la suite.' }, {}, 1), '');
   const frDevPrompt = AC.buildContinuationPrompt({ lastTurnText: '\u00c9tape 1 termin\u00e9e.' }, { promptPreset: 'dev' }, 2);
   const enDevPrompt = AC.buildContinuationPrompt({ lastTurnText: 'Step 1 done.' }, { promptPreset: 'dev' }, 2);
   const stFrRemaining = AC.classifyTurnState(
@@ -3688,7 +3688,7 @@ function freePort() {
         const staleFence77 = AC.isStaleAutoContinueText('Continue exactement l\u00e0 o\u00f9 tu t\u2019es arr\u00eat\u00e9 pour terminer le bloc.');
         const staleAttach77 = AC.isStaleAutoContinueText('Rebound Auto a joint directement dans cette conversation : a.png.');
         const staleCustom77 = AC.isStaleAutoContinueText('Custom auto prompt XYZ', '', '', ['Custom auto prompt XYZ']);
-        const staleDup77 = AC.isStaleAutoContinueText('Continue (relance auto #1) : suite.\n\nContinue (relance auto #2) : suite.');
+        const staleDup77 = AC.isStaleAutoContinueText(`${AC.buildContinuationPrompt({ lastTurnText: 'Etape 1 terminee, je continue la suite.' }, {}, 1)}\n\n${AC.buildContinuationPrompt({ lastTurnText: 'Etape 1 terminee, je continue la suite.' }, {}, 2)}`);
         const realUser77 = AC.isStaleAutoContinueText('Ne fais pas ca, change plutot la couleur', '', '', ['Custom auto prompt XYZ']);
 
         // 77d. inspectComposerDraft: Send-state cross-check suppresses phantom text when Mic-only/disabled & not typing,
@@ -3901,7 +3901,7 @@ function freePort() {
 
         // 78c. Inline-concatenated stale auto prompt (zero blank line between copy #1 and #2)
         const inlineConcatStale78 = AC.isStaleAutoContinueText(
-          'Continue (relance auto #1) : termine (ou [REBOUND_ASK] si tu attends un choix humain).Continue (relance auto #1) : termine.'
+          `${AC.buildContinuationPrompt({ lastTurnText: 'Etape 1 terminee, je continue la suite.' }, {}, 1)}${AC.buildContinuationPrompt({ lastTurnText: 'Etape 1 terminee, je continue la suite.' }, {}, 1)}`
         );
         // 78d. cdpInsertFresh must NOT call composer.replaceChildren() before CDP_INSERT_TEXT
         const cdpFreshStart = acSrc.indexOf('const cdpInsertFresh = async () => {');
@@ -4080,7 +4080,7 @@ function freePort() {
         });
         const insertCount79 = cdpCalls79.filter(t => t === 'CDP_INSERT_TEXT').length;
         const singleNewlineStale79 = AC.isStaleAutoContinueText(
-          'Continue (relance auto #1) : termine la suite.\nContinue (relance auto #1) : termine la suite.'
+          `${AC.buildContinuationPrompt({ lastTurnText: 'Etape 1 terminee, je continue la suite.' }, {}, 1)}\n${AC.buildContinuationPrompt({ lastTurnText: 'Etape 1 terminee, je continue la suite.' }, {}, 1)}`
         );
         const dockYesIgnored79 = gem79.findConfirmButton(global.document) === null;
 
@@ -5832,9 +5832,10 @@ function freePort() {
         closest: () => null,
         cloneNode: () => ({ textContent: txt, querySelectorAll: () => [] }),
       });
-      const dsContFr = ds98.findContinueButton({ querySelectorAll: () => [makeBtn98('Continuer la r\u00e9ponse')] });
-      const dsContAria = ds98.findContinueButton({ querySelectorAll: () => [makeBtn98('', 'Continue generating')] });
-      const dsContZh = ds98.findContinueButton({ querySelectorAll: () => [makeBtn98('继续')] });
+      const rootOf98 = btn => ({ querySelectorAll: () => [btn] });
+      const dsContFr = ds98.findContinueButton(rootOf98(makeBtn98('Continuer la r\u00e9ponse')));
+      const dsContAria = ds98.findContinueButton(rootOf98(makeBtn98('', 'Continue generating')));
+      const dsContZh = ds98.findContinueButton(rootOf98(makeBtn98('继续')));
       ok(
         'v3.57.0 adds DeepSeek/Qwen Full Auto accept-all override, standalone Auto-click Continue, persisted clean drawer & immediate SSE reconnect',
         AC95.compareSemver(man97.version, '3.57.0') >= 0 &&
@@ -6927,7 +6928,7 @@ function freePort() {
           pack109.includes('directly inside your thinking trace OR your final reply') &&
           Array.isArray(CA95.SLASH_COMMANDS) && CA95.SLASH_COMMANDS.some(c => c.cmd === '/pack') &&
           bgSrc109.includes("case 'BUILD_ONESHOT_PACK':") &&
-          bgSrc109.includes('lastThought: lastThought.slice(-limit)') &&
+          bgSrc109.includes('lastThought: lastChars(lastThought, limit)') &&
           acSrc109.includes("['local_only', 'Local 1-Shot']") &&
           acSrc109.includes('Apply Locally (0 reply)') &&
           acSrc109.includes('Pack 1-Shot'),
@@ -7064,6 +7065,941 @@ function freePort() {
     }
   }
 
+  await contentSafetyTests();
+  // ---------------------------------------------------------------------------------------------
+  // Auto-Continue safety: the real panel (autocontinue.js + chat-agent.js) mounted on a small DOM,
+  // with a virtual clock. An action is never sent twice, nor into another conversation.
+  // ---------------------------------------------------------------------------------------------
+  async function autocontinueSafetyTests() {
+    const realSetTimeout = global.setTimeout;
+    const realSetImmediate = global.setImmediate;
+    const realNow = Date.now;
+    const GLOBAL_KEYS = ['document', 'window', 'location', 'localStorage', 'sessionStorage', 'MutationObserver',
+      'CustomEvent', 'Event', 'InputEvent', 'ClipboardEvent', 'DataTransfer', 'Option', 'getComputedStyle', 'chrome', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'];
+    const savedGlobals = GLOBAL_KEYS.map(k => [k, Object.getOwnPropertyDescriptor(global, k)]);
+    const setGlobal = (k, value) => Object.defineProperty(global, k, { value, configurable: true, writable: true });
+
+    // --- small DOM: tag, #id, .class, [attr], [attr=v], [attr*=v i], :not(...), descendants, comma lists ---
+    const splitTop = (s, sep) => {
+      const out = []; let depth = 0; let cur = ''; let quote = '';
+      for (const c of s) {
+        if (quote) { cur += c; if (c === quote) quote = ''; continue; }
+        if (c === '"' || c === "'") quote = c;
+        if (c === '[' || c === '(') depth += 1;
+        if (c === ']' || c === ')') depth -= 1;
+        if (!depth && c === sep) { if (cur.trim()) out.push(cur.trim()); cur = ''; } else cur += c;
+      }
+      if (cur.trim()) out.push(cur.trim());
+      return out;
+    };
+    const matchCompound = (el, comp) => {
+      const re = /^([a-zA-Z][\w-]*|\*)|#([\w-]+)|\.([\w-]+)|\[([\w-]+)(?:([*^$]?=)["']?([^"'\]]*)["']?(\s+i)?)?\]|:not\(([^)]*)\)|:[\w-]+/g;
+      let m;
+      while ((m = re.exec(comp))) {
+        if (m[1]) { if (m[1] !== '*' && el.tagName !== m[1].toUpperCase()) return false; }
+        else if (m[2]) { if (el.attrs.id !== m[2]) return false; }
+        else if (m[3]) { if (!String(el.attrs.class || '').split(/\s+/).includes(m[3])) return false; }
+        else if (m[4]) {
+          let v = el.attrs[m[4]];
+          if (v === undefined) return false;
+          if (m[5]) {
+            let w = m[6];
+            if (m[7]) { v = v.toLowerCase(); w = w.toLowerCase(); }
+            if (m[5] === '=' && v !== w) return false;
+            if (m[5] === '*=' && !v.includes(w)) return false;
+            if (m[5] === '^=' && !v.startsWith(w)) return false;
+            if (m[5] === '$=' && !v.endsWith(w)) return false;
+          }
+        } else if (m[8] !== undefined && matchCompound(el, m[8])) return false;
+      }
+      return true;
+    };
+    const matchesSel = (el, sel) => splitTop(String(sel), ',').some(one => {
+      const parts = splitTop(one.replace(/\s*>\s*/g, ' '), ' ');
+      if (!matchCompound(el, parts[parts.length - 1])) return false;
+      let p = el.parentElement;
+      for (let i = parts.length - 2; i >= 0; i -= 1) {
+        while (p && !matchCompound(p, parts[i])) p = p.parentElement;
+        if (!p) return false;
+        p = p.parentElement;
+      }
+      return true;
+    });
+    class El {
+      constructor(tag, attrs, kids) {
+        this.tagName = String(tag || 'div').toUpperCase();
+        this.nodeType = 1;
+        this.attrs = Object.assign({}, attrs);
+        this.childNodes = [];
+        this.parentElement = null;
+        this.isConnected = true;
+        this.dataset = {};
+        this.style = { setProperty() {}, removeProperty() {} };
+        this.listeners = {};
+        this.value = '';
+        this.offsetParent = {};
+        this.classList = { add() {}, remove() {}, toggle() {}, contains: () => false };
+        (kids || []).forEach(k => this.appendChild(k));
+      }
+      get id() { return this.attrs.id || ''; }
+      set id(v) { this.attrs.id = String(v); }
+      get className() { return this.attrs.class || ''; }
+      set className(v) { this.attrs.class = String(v); }
+      get children() { return this.childNodes.filter(k => k instanceof El); }
+      get childElementCount() { return this.children.length; }
+      get firstChild() { return this.childNodes[0] || null; }
+      get parentNode() { return this.parentElement; }
+      get textContent() { return this.childNodes.map(k => (k instanceof El ? k.textContent : k)).join(''); }
+      set textContent(v) { this.childNodes = String(v) ? [String(v)] : []; }
+      get innerText() { return this.textContent; }
+      set innerText(v) { this.textContent = v; }
+      get isContentEditable() { return this.attrs.contenteditable === 'true'; }
+      appendChild(c) { this.childNodes.push(c); if (c instanceof El) { c.parentElement = this; c.isConnected = true; } return c; }
+      append(...c) { c.forEach(x => (x instanceof El || typeof x === 'string') && this.appendChild(x)); }
+      prepend(c) { this.childNodes.unshift(c); if (c instanceof El) c.parentElement = this; }
+      insertBefore(c, ref) { const i = this.childNodes.indexOf(ref); if (i < 0) return this.appendChild(c); this.childNodes.splice(i, 0, c); c.parentElement = this; return c; }
+      replaceChildren(...c) { this.childNodes = []; this.append(...c); }
+      addEventListener(t, f) { (this.listeners[t] = this.listeners[t] || []).push(f); }
+      removeEventListener() {}
+      setAttribute(k, v) { this.attrs[k] = String(v); }
+      getAttribute(k) { return this.attrs[k] === undefined ? null : this.attrs[k]; }
+      hasAttribute(k) { return k in this.attrs; }
+      removeAttribute(k) { delete this.attrs[k]; }
+      attachShadow() { this.shadow = new El('shadow'); this.shadow.activeElement = null; return this.shadow; }
+      all() { return this.children.flatMap(c => [c, ...c.all()]); }
+      querySelectorAll(s) { return this.all().filter(e => matchesSel(e, s)); }
+      querySelector(s) { return this.querySelectorAll(s)[0] || null; }
+      matches(s) { return matchesSel(this, s); }
+      closest(s) { for (let p = this; p; p = p.parentElement) if (matchesSel(p, s)) return p; return null; }
+      contains(o) { for (let p = o; p; p = p.parentElement) if (p === this) return true; return false; }
+      compareDocumentPosition() { return 4; }
+      cloneNode() { const c = new El(this.tagName, this.attrs, this.childNodes.map(k => (k instanceof El ? k.cloneNode() : k))); c.value = this.value; return c; }
+      replaceWith(n) { const p = this.parentElement; if (p) p.childNodes.splice(p.childNodes.indexOf(this), 1, n); }
+      remove() { this.isConnected = false; if (this.parentElement) this.parentElement.childNodes = this.parentElement.childNodes.filter(k => k !== this); }
+      dispatchEvent() { return true; }
+      click() { (this.listeners.click || []).forEach(f => f({ isTrusted: true, stopPropagation() {}, preventDefault() {} })); }
+      focus() {} select() {} blur() {} scrollIntoView() {}
+      getBoundingClientRect() { return { left: 0, top: 0, right: 100, bottom: 20, width: 100, height: 20 }; }
+      getClientRects() { return [1]; }
+      find(pred) { return this.all().find(pred) || null; }
+    }
+    const h = (tag, attrs, ...kids) => new El(tag, attrs, kids);
+
+    // --- virtual clock: timers run in order, instantly ---
+    let nowMs = realNow();
+    let timers = [];
+    let timerId = 0;
+    const flush = async () => { for (let i = 0; i < 4; i += 1) await new Promise(r => realSetImmediate(r)); };
+    const addTimer = (fn, ms, every) => {
+      timerId += 1;
+      timers.push({ id: timerId, at: nowMs + Math.max(1, Number(ms) || 0), fn, every });
+      return timerId;
+    };
+    const dropTimer = id => { timers = timers.filter(t => t.id !== id); };
+    const advance = async ms => {
+      const end = nowMs + ms;
+      await flush();
+      for (;;) {
+        const next = timers.filter(t => t.at <= end).sort((a, b) => a.at - b.at || a.id - b.id)[0];
+        if (!next) break;
+        nowMs = Math.max(nowMs, next.at);
+        if (next.every) next.at = nowMs + next.every; else dropTimer(next.id);
+        next.fn();
+        await flush();
+      }
+      nowMs = end;
+    };
+
+    const extDir = path.join(__dirname, 'extensions', 'aistudio-bridge');
+    const ACS = require(path.join(extDir, 'autocontinue.js'));
+    const CAS = require(path.join(extDir, 'chat-agent.js'));
+    const savedConfig = { settleMs: ACS.DEFAULT_CONFIG.settleMs, cooldownMs: ACS.DEFAULT_CONFIG.cooldownMs };
+
+    const mount = opts => {
+      const o = opts || {};
+      timers = [];
+      const makeStore = init => {
+        const data = Object.assign({}, init);
+        return { data, getItem: k => (k in data ? data[k] : null), setItem: (k, v) => { data[k] = String(v); }, removeItem: k => { delete data[k]; } };
+      };
+      const local = makeStore(Object.assign({ 'rebound_ac_shield_profile_v1:fake': 'free' }, o.storage));
+      const session = makeStore(o.session);
+      const listeners = {};
+      const body = new El('body');
+      const html = new El('html', {}, [body]);
+      const doc = {
+        documentElement: html, body, head: null, hidden: false, readyState: 'complete', activeElement: null, title: '',
+        createElement: t => { const x = new El(t); x.isConnected = false; return x; },
+        getElementById: id => html.querySelector('#' + id),
+        querySelectorAll: s => html.querySelectorAll(s), querySelector: s => html.querySelector(s),
+        addEventListener(t, f) { (listeners[t] = listeners[t] || []).push(f); }, removeEventListener() {}, dispatchEvent() { return true; },
+        execCommand: () => true,
+      };
+      const env = { sent: [], calls: [], body, local, session };
+      setGlobal('document', doc);
+      setGlobal('Option', class extends El { constructor(t, v) { super('option'); this.textContent = t; this.value = v; } });
+      setGlobal('localStorage', local);
+      setGlobal('sessionStorage', session);
+      setGlobal('MutationObserver', class { observe() {} disconnect() {} });
+      setGlobal('CustomEvent', class { constructor(t, i) { this.type = t; Object.assign(this, i); } });
+      setGlobal('Event', global.CustomEvent);
+      setGlobal('InputEvent', global.CustomEvent);
+      setGlobal('getComputedStyle', () => ({ display: 'block', visibility: 'visible', opacity: '1' }));
+      const go = href => { const u = new URL(href); setGlobal('location', { href, hostname: u.hostname, pathname: u.pathname, origin: u.origin, search: u.search }); };
+      go(o.url || 'https://fake.test/c/a');
+      env.go = go;
+      setGlobal('window', {
+        innerWidth: 1200, innerHeight: 800, addEventListener() {}, removeEventListener() {}, getComputedStyle: global.getComputedStyle,
+        ReboundProtocol: P,
+        __reboundCdpSend: async msg => { env.calls.push(msg); return o.bridge ? o.bridge(msg, env) : { ok: false }; },
+      });
+      if (o.chatAgent) window.ReboundChatAgent = CAS;
+      Object.assign(window, o.window);
+      Object.assign(ACS.DEFAULT_CONFIG, { settleMs: 60, cooldownMs: 50 });
+      const turn = text => { const e = new El('div'); e.textContent = text; body.appendChild(e); return e; };
+      env.turn = turn;
+      env.turns = (o.turns || ['Step 1 done, I will continue with step 2 next.']).map(turn);
+      env.users = (o.users || ['go']).map(turn);
+      env.composer = body.appendChild(new El('textarea'));
+      env.submits = 0;
+      const adapter = Object.assign({
+        matchesHost: host => host === 'fake.test', label: 'Fake',
+        findModelTurns: () => env.turns, extractTurnText: e => e.textContent, findUserTurns: () => env.users,
+        findComposer: () => env.composer, findContinueButton: () => null, findRetryButton: () => null,
+        detectErrorText: () => '', isGenerating: () => false,
+        submitPrompt: async (d, text) => {
+          env.submits += 1;
+          if (env.failSubmits > 0) { env.failSubmits -= 1; return { ok: false, reason: 'composer busy' }; }
+          env.sent.push(text);
+          return { ok: true };
+        },
+      }, o.adapter ? o.adapter(env) : {});
+      ACS.registerAdapter('fake', adapter);
+      env.failSubmits = o.failSubmits || 0;
+      ACS.autoBoot();
+      env.ctl = window.__reboundAutoContinueControl;
+      env.state = () => env.ctl.getState();
+      env.host = html.querySelector('#rebound-autocontinue-host');
+      env.shadow = env.host.shadow;
+      env.drawer = () => env.shadow.find(x => x.className === 'drawer');
+      env.openDrawer = () => { if (env.drawer().hidden) env.shadow.find(x => /\bpill\b/.test(x.className)).click(); };
+      env.button = label => env.shadow.find(e => e.tagName === 'BUTTON' && e.textContent === label);
+      env.logLines = () => { env.openDrawer(); const log = env.shadow.find(x => x.className === 'log'); return log ? log.children.map(c => c.textContent) : []; };
+      env.logText = () => env.logLines().join('\n');
+      env.fire = (type, extra) => {
+        const ev = Object.assign({ isTrusted: true, prevented: false,
+          preventDefault() { this.prevented = true; }, stopPropagation() {}, stopImmediatePropagation() {} }, extra);
+        (listeners[type] || []).forEach(f => f(ev));
+        return ev;
+      };
+      env.key = extra => env.fire('keydown', Object.assign({ key: 'Enter', target: env.composer }, extra));
+      env.executions = () => env.calls.filter(c => c.type === 'EXECUTE_CALLS');
+      return env;
+    };
+
+    const only = process.env.REBOUND_SAFETY_ONLY || '';
+    const test = async (name, run) => {
+      if (only && !name.startsWith(only + ' ')) return;
+      let detail = '';
+      try { detail = await run(); } catch (err) { detail = 'threw: ' + (err && err.stack ? err.stack.split('\n').slice(0, 3).join(' | ') : err); }
+      try { if (typeof window !== 'undefined' && window.__reboundAutoContinueUnmount) window.__reboundAutoContinueUnmount(); } catch { /* torn down */ }
+      timers = [];
+      ok('Auto-Continue safety: ' + name, !detail, detail);
+    };
+    // Returns '' when every expectation holds, otherwise the list of what was seen instead.
+    const expect = checks => Object.entries(checks)
+      .filter(([, [got, want]]) => JSON.stringify(got) !== JSON.stringify(want))
+      .map(([k, [got, want]]) => `${k}: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`)
+      .join('; ');
+    const CALL = (tool, args) => `<rebound_call>{"project":"demo","tool":"${tool}","arguments":${JSON.stringify(args || {})}}</rebound_call>`;
+    const toolReply = msg => (msg.type === 'EXECUTE_CALLS'
+      ? { ok: true, results: msg.calls.map(c => ({ ok: true, tool: c.tool, text: 'r' })), formatted: '<rebound_results>ok</rebound_results>' }
+      : { ok: false });
+    const heldTool = () => {
+      const held = {};
+      held.bridge = msg => (msg.type === 'EXECUTE_CALLS' ? new Promise(r => { held.release = () => r(toolReply(msg)); }) : { ok: false });
+      return held;
+    };
+    const toolAdapter = () => ({ supportsToolBridge: true });
+    const attachBridge = msg => (msg.type === 'READ_PROJECT_FILES_FOR_ATTACH' ? { ok: true, items: [{}] } : { ok: false });
+
+    try {
+      setGlobal('setTimeout', (fn, ms, ...a) => addTimer(() => fn(...a), ms));
+      setGlobal('clearTimeout', dropTimer);
+      setGlobal('setInterval', (fn, ms) => addTimer(fn, ms, Math.max(1, Number(ms) || 1)));
+      setGlobal('clearInterval', dropTimer);
+      Date.now = () => nowMs;
+
+      // --- H2 / M9: a tool never runs twice because its result could not be sent ---
+      await test('H2 a tool executed just before the hourly cap is not executed again when the cap frees up', async () => {
+        const e = mount({
+          turns: [CALL('undo_change')], adapter: toolAdapter, bridge: toolReply,
+          storage: { 'rebound_ac_hourly_cap_v1:fake': '1', 'rebound_ac_hourly_log_v1:fake': JSON.stringify([nowMs - 3000000]) },
+        });
+        e.ctl.configure({ enabled: true });
+        await advance(6000);
+        const capped = { runs: e.executions().length, sent: e.sent.length };
+        await advance(720000);
+        return expect({ 'runs while capped': [capped.runs, 1], 'sent while capped': [capped.sent, 0], 'runs in total': [e.executions().length, 1], 'results sent': [e.sent.length, 1] });
+      });
+      await test('H2 a refused submit resends the result without running the tool again', async () => {
+        const e = mount({ turns: [CALL('run_command')], adapter: toolAdapter, bridge: toolReply, failSubmits: 1 });
+        e.ctl.configure({ enabled: true });
+        await advance(20000);
+        return expect({ runs: [e.executions().length, 1], 'results sent': [e.sent.filter(t => t.includes('rebound_results')).length, 1] });
+      });
+      await test('H2 normal use: a tool runs once and its result is sent once', async () => {
+        const e = mount({ turns: [CALL('read_file')], adapter: toolAdapter, bridge: toolReply });
+        e.ctl.configure({ enabled: true });
+        await advance(20000);
+        return expect({ runs: [e.executions().length, 1], sent: [e.sent.length, 1], on: [e.state().enabled, true] });
+      });
+
+      // --- H3: Auto stays bound to its conversation ---
+      await test('H3 opening an old chat from a blank page pauses Auto and sends nothing there', async () => {
+        const e = mount({ url: 'https://fake.test/app', turns: [], users: [] });
+        e.ctl.configure({ enabled: true });
+        await advance(400);
+        e.go('https://fake.test/app/old-chat');
+        e.users = [e.turn('old question')];
+        e.turns = [e.turn('Here is part 1 of the old answer, I will continue with part 2.')];
+        await advance(8000);
+        return expect({ on: [e.state().enabled, false], 'sent into the old chat': [e.sent.length, 0] });
+      });
+      await test('H3 normal use: a thread created by sending from the blank page keeps Auto on', async () => {
+        const e = mount({ url: 'https://fake.test/app', turns: [], users: [] });
+        e.ctl.configure({ enabled: true });
+        await advance(400);
+        e.composer.value = 'Do the work';
+        e.key();
+        e.composer.value = '';
+        await advance(300);
+        e.go('https://fake.test/app/new-chat');
+        e.users = [e.turn('Do the work')];
+        await advance(6000);
+        e.turns = [e.turn('Step 1 done, I will continue with step 2 next.')];
+        await advance(8000);
+        return expect({ on: [e.state().enabled, true], 'continuation sent': [e.sent.length > 0, true] });
+      });
+      await test('H3 normal use: a slow new thread (URL changes after the answer started) keeps Auto on', async () => {
+        const e = mount({ url: 'https://fake.test/app', turns: [], users: [] });
+        e.ctl.configure({ enabled: true });
+        await advance(400);
+        e.users = [e.turn('Do the work')];
+        await advance(20000);
+        e.go('https://fake.test/app/new-chat');
+        await advance(2000);
+        return expect({ on: [e.state().enabled, true] });
+      });
+
+      // --- H4 / H6: STOP or a conversation change cancels what was in flight ---
+      await test('H4 STOP while a tool runs sends nothing afterwards and says so', async () => {
+        const held = heldTool();
+        const e = mount({ turns: [CALL('read_file')], adapter: toolAdapter, bridge: held.bridge });
+        e.ctl.configure({ enabled: true });
+        await advance(3000);
+        e.button('STOP').click();
+        held.release();
+        await advance(20000);
+        return expect({ on: [e.state().enabled, false], sent: [e.sent.length, 0], 'reason in the log': [/not sent/i.test(e.logText()), true] });
+      });
+      await test('H4 STOP during the pause before sending cancels the send', async () => {
+        const e = mount({ turns: [CALL('read_file')], adapter: toolAdapter, bridge: toolReply, storage: { 'rebound_ac_shield_profile_v1:fake': 'cautious' } });
+        e.ctl.configure({ enabled: true });
+        for (let i = 0; i < 40 && !e.executions().length; i += 1) await advance(100);
+        await advance(300);
+        const before = e.sent.length;
+        e.button('STOP').click();
+        await advance(60000);
+        return expect({ 'sent before STOP': [before, 0], 'sent after STOP': [e.sent.length, 0], runs: [e.executions().length, 1] });
+      });
+      await test('H4 STOP while files upload sends nothing afterwards', async () => {
+        let release = null;
+        const e = mount({
+          turns: ['Here it is.\n[REBOUND_ATTACH:a.png]'], bridge: attachBridge,
+          adapter: () => ({ attachFiles: () => new Promise(r => { release = () => r({ attached: 1, via: 'x' }); }) }),
+        });
+        e.ctl.configure({ enabled: true });
+        await advance(4000);
+        const uploading = Boolean(release);
+        e.button('STOP').click();
+        if (release) release();
+        await advance(20000);
+        return expect({ 'upload started': [uploading, true], on: [e.state().enabled, false], sent: [e.sent.length, 0] });
+      });
+      await test('H6 a conversation change while a tool runs never sends the result into the other chat', async () => {
+        const held = heldTool();
+        const e = mount({ turns: [CALL('read_file')], adapter: toolAdapter, bridge: held.bridge });
+        e.ctl.configure({ enabled: true });
+        await advance(3000);
+        e.go('https://fake.test/c/other');
+        e.turns = [e.turn('Another conversation, finished. [REBOUND_DONE]')];
+        held.release();
+        await advance(20000);
+        return expect({ runs: [e.executions().length, 1], 'sent into the other chat': [e.sent.length, 0] });
+      });
+      await test('H6 a conversation change while files upload never sends into the other chat', async () => {
+        let release = null;
+        const e = mount({
+          turns: ['Here it is.\n[REBOUND_ATTACH:a.png]'], bridge: attachBridge,
+          adapter: () => ({ attachFiles: () => new Promise(r => { release = () => r({ attached: 1, via: 'x' }); }) }),
+        });
+        e.ctl.configure({ enabled: true });
+        await advance(4000);
+        e.go('https://fake.test/c/other');
+        e.turns = [e.turn('Another conversation, finished. [REBOUND_DONE]')];
+        if (release) release();
+        await advance(20000);
+        return expect({ 'sent into the other chat': [e.sent.length, 0] });
+      });
+      await test('H6 normal use: approving a tool by hand with Auto OFF still runs it and sends the result', async () => {
+        const e = mount({ turns: [CALL('write_file')], adapter: toolAdapter, bridge: toolReply, storage: { 'rebound_chat_mode_v1:fake': 'manual' } });
+        e.ctl.configure({ enabled: true });
+        await advance(3000);
+        e.button('STOP').click();
+        e.openDrawer();
+        const btn = e.shadow.find(b => b.tagName === 'BUTTON' && /^(approve|run|execute)/i.test(b.textContent));
+        const off = e.state().enabled;
+        if (btn) btn.click();
+        await advance(20000);
+        return expect({ 'approve button': [Boolean(btn), true], 'Auto before': [off, false], runs: [e.executions().length, 1], sent: [e.sent.length, 1] });
+      });
+
+      await test('H6 a tool call left waiting for approval is not run from another conversation', async () => {
+        const e = mount({ turns: [CALL('write_file')], adapter: toolAdapter, bridge: toolReply, storage: { 'rebound_chat_mode_v1:fake': 'manual' } });
+        e.ctl.configure({ enabled: true });
+        await advance(3000);
+        e.button('STOP').click();
+        e.go('https://fake.test/c/other');
+        e.turns = [e.turn('Another conversation, finished. [REBOUND_DONE]')];
+        e.openDrawer();
+        const btn = e.button('Approve & Run');
+        if (btn) btn.click();
+        await advance(20000);
+        return expect({ 'approve button': [Boolean(btn), true], runs: [e.executions().length, 0], sent: [e.sent.length, 0] });
+      });
+      await test('H6 a first message being armed is not sent into a conversation opened meanwhile', async () => {
+        let release = null;
+        const e = mount({
+          url: 'https://fake.test/app', chatAgent: true, turns: [], users: [], adapter: toolAdapter,
+          bridge: m => (m.type === 'GET_STATE' ? new Promise(r => { const prev = release; release = () => { if (prev) prev(); r({ ok: true, state: { projects: [{ id: 'p', name: 'demo', enabled: true, connected: true }], toolsByProject: {} } }); }; }) : { ok: false }),
+        });
+        await advance(50);
+        if (release) release();
+        e.composer.value = 'Do the work';
+        // The project list is still loading when Enter is pressed.
+        const ev = e.key();
+        e.go('https://fake.test/app/old-chat');
+        if (release) release();
+        await advance(5000);
+        return expect({ intercepted: [ev.prevented, true], 'sent into the old chat': [e.sent.length, 0] });
+      });
+
+      // --- H14 / H15: only a real notice locks the account ---
+      const page = (...kids) => { const doc = h('html', {}, h('body', {}, ...kids)); doc.hidden = false; doc.documentElement = doc; doc.body = doc.children[0]; setGlobal('document', doc); return doc; };
+      const RISKY = {
+        claude: 'Why does Claude say "your account has been suspended"? Help me write an appeal.',
+        gemini: 'Add a captcha step: the user must complete the security check before signup',
+        deepseek: 'My server logs show "unusual activity detected" from your account, explain',
+        qwen: 'The login page shows "account locked" after five failures, explain',
+      };
+      const TURNS = {
+        gemini: [['div', { 'data-testid': 'user-prompt-bubble' }], ['div', { 'data-testid': 'model-response' }]],
+        claude: [['div', { 'data-testid': 'user-message' }], ['div', { 'data-testid': 'assistant-message' }]],
+        deepseek: [['div', { class: 'ds-user-message' }], ['div', { class: 'ds-assistant-message' }]],
+        qwen: [['div', { class: 'chat-user-message' }], ['div', { class: 'response-message-content' }]],
+      };
+      for (const id of Object.keys(RISKY)) {
+        await test(`H14 ${id}: text typed in the composer never raises an account alert`, async () => {
+          const doc = page(h('main', {}, h('form', {}, h('div', { contenteditable: 'true', role: 'textbox', class: 'ql-editor' }, h('p', {}, RISKY[id])))));
+          const hit = ACS.ADAPTERS.get(id).detectAccountRisk(doc, nowMs);
+          return expect({ kind: [hit && hit.kind, null] });
+        });
+        await test(`H15 ${id}: a question or an answer about bans or captchas never raises an account alert`, async () => {
+          const [[ut, ua], [mt, ma]] = TURNS[id];
+          const doc = page(h('main', {}, h('div', {}, h(ut, ua, h('p', {}, RISKY[id])), h(mt, ma, h('p', {}, RISKY[id])))));
+          const hit = ACS.ADAPTERS.get(id).detectAccountRisk(doc, nowMs);
+          return expect({ kind: [hit && hit.kind, null] });
+        });
+        await test(`H15 ${id}: a real suspension notice or captcha dialog still raises the alert`, async () => {
+          const [[ut, ua], [mt, ma]] = TURNS[id];
+          const talk = () => h('div', {}, h(ut, ua, h('p', {}, 'Hello')), h(mt, ma, h('p', {}, 'Hi, how can I help?')));
+          const composer = () => h('form', {}, h('div', { contenteditable: 'true', role: 'textbox' }, h('p', {}, 'draft')));
+          const kind = (...kids) => { const r = ACS.ADAPTERS.get(id).detectAccountRisk(page(...kids), nowMs); return r && r.kind; };
+          return expect({
+            alert: [kind(h('main', {}, talk(), h('div', { role: 'alert' }, 'Your account has been suspended due to a policy violation.'), composer())), 'account_suspended'],
+            'plain block': [kind(h('main', {}, talk(), h('div', {}, h('span', {}, 'Your account has been suspended.')), composer())), 'account_suspended'],
+            'block shared with the composer': [kind(h('main', {}, talk(), h('div', {}, 'Your account has been suspended.', composer()))), 'account_suspended'],
+            'captcha dialog': [kind(h('main', {}, talk(), composer()), h('div', { role: 'dialog' }, 'Verify you are human', h('input', { type: 'text' }))), 'captcha_challenge'],
+            'alert inside the answer': [kind(h('main', {}, h('div', {}, h(ut, ua, 'Hello'), h(mt, ma, h('div', { role: 'alert' }, 'Your account has been suspended.'))), composer())), 'account_suspended'],
+          });
+        });
+      }
+      await test('H15 an ordinary answer mentioning a captcha or a locked account is not an account risk', async () => {
+        const state = t => ACS.classifyTurnState({ lastTurnText: t, turnCount: 2 }, { nowMs }).state;
+        return expect({
+          captcha: [state('Added the captcha: users must now complete the captcha before signup. [REBOUND_DONE]') === 'account_risk', false],
+          locked: [state('The login page now shows "Account locked" after 5 failures. [REBOUND_DONE]') === 'account_risk', false],
+          'real notice as an error': [ACS.classifyTurnState({ lastTurnText: 'ok', errorText: 'Your account has been suspended.' }, { nowMs }).state, 'account_risk'],
+        });
+      });
+      await test('H15 panel: an answer about bans keeps Auto working, a real notice stops it', async () => {
+        const e = mount({ turns: ['The login page now shows "Account locked" after 5 failures. Next I will add the test.'] });
+        e.ctl.configure({ enabled: true });
+        await advance(8000);
+        const talk = { on: e.state().enabled, sent: e.sent.length > 0 };
+        window.__reboundAutoContinueUnmount();
+        const r = mount({ adapter: () => ({ detectAccountRisk: () => ACS.parseAccountRiskBanner('Your account has been suspended.', nowMs) }) });
+        r.ctl.configure({ enabled: true });
+        await advance(8000);
+        return expect({ 'on after the answer': [talk.on, true], 'continued': [talk.sent, true], 'on after a real notice': [r.state().enabled, false], 'sent after a real notice': [r.sent.length, 0] });
+      });
+
+      // --- H16: an answer that talks about rate limits is an answer ---
+      await test('H16 an answer about rate limits is not a flood notice', async () => {
+        const dec = t => ACS.classifyTurnState({ lastTurnText: t, turnCount: 2 }, { nowMs }).action;
+        return expect({
+          done: [dec('Fixed the rate limit handling. [REBOUND_DONE]'), 'stop'],
+          'done (fr)': [dec("J'ai corrig\u00e9 la gestion du rate limit. [REBOUND_DONE]"), 'stop'],
+          'http 429': [dec('The client now retries on "too many requests", I will continue with the tests.') === 'wait_rate_limit', false],
+          'title': [dec('Rate limit handling is in place, I will continue with the tests.') === 'wait_rate_limit', false],
+        });
+      });
+      await test('H16 a real flood notice shown as the answer is still recognised', async () => {
+        const dec = t => ACS.classifyTurnState({ lastTurnText: t, turnCount: 2 }, { nowMs }).action;
+        return expect({
+          fr: [dec('Messages trop fr\u00e9quentes. Veuillez r\u00e9essayer plus tard.'), 'wait_rate_limit'],
+          en: [dec('You are sending messages too quickly. Please try again in 60 seconds.'), 'wait_rate_limit'],
+          exceeded: [dec('Rate limit exceeded. Please try again later.'), 'wait_rate_limit'],
+          zh: [dec('\u53d1\u9001\u6d88\u606f\u8fc7\u4e8e\u9891\u7e41\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5'), 'wait_rate_limit'],
+        });
+      });
+      for (const id of Object.keys(TURNS)) {
+        await test(`H16 ${id}: the last answer or the draft about rate limits does not pause Auto`, async () => {
+          const [[ut, ua], [mt, ma]] = TURNS[id];
+          const answer = page(h('main', {}, h(ut, ua, 'Fix it'), h(mt, ma, h('p', {}, 'Fixed the rate limit handling. [REBOUND_DONE]'))));
+          const a = ACS.ADAPTERS.get(id).detectRateLimit(answer, nowMs);
+          const draft = page(h('main', {}, h(ut, ua, 'Hello'), h(mt, ma, h('p', {}, 'Hi.')), h('form', {}, h('div', { contenteditable: 'true', role: 'textbox' }, h('p', {}, 'Handle HTTP 429 too many requests')))));
+          const d = ACS.ADAPTERS.get(id).detectRateLimit(draft, nowMs);
+          return expect({ answer: [a && a.reason, null], draft: [d && d.reason, null] });
+        });
+      }
+
+      // --- H17: "Confirm" is only an approval inside a tool request ---
+      const dialog = (text, ...labels) => h('div', { role: 'dialog' }, h('p', {}, text), h('div', {}, ...labels.map(l => h('button', {}, l))));
+      for (const id of ['claude', 'gemini']) {
+        const pick = d => {
+          const [[ut, ua], [mt, ma]] = TURNS[id];
+          const b = ACS.ADAPTERS.get(id).findAllowButton(page(h('main', {}, h(ut, ua, 'x'), h(mt, ma, 'y')), d));
+          return b && b.textContent;
+        };
+        await test(`H17 ${id}: an ordinary confirmation dialog is never confirmed automatically`, async () => expect({
+          payment: [pick(dialog('Your plan will renew at 200 USD per month.', 'Cancel', 'Confirm')), null],
+          deletion: [pick(dialog('Delete 3 files? This cannot be undone.', 'Cancel', 'Confirm')), null],
+          app: [pick(dialog('Leave this app and lose your changes?', 'Annuler', 'Accepter')), null],
+        }));
+        await test(`H17 ${id}: normal use, a tool request is still approved`, async () => expect({
+          confirm: [pick(dialog('Claude wants to use the tool read_file from rebound-mcp', 'Cancel', 'Confirm')), 'Confirm'],
+          fr: [pick(dialog("Autoriser l'outil read_file du connecteur Rebound ?", 'Refuser', 'Accepter')), 'Accepter'],
+          allow: [pick(dialog('Gemini would like to read a file', 'Deny', 'Allow')), 'Allow'],
+          once: [pick(dialog('Use write_file?', 'Deny', 'Allow once')), 'Allow once'],
+        }));
+      }
+
+      // --- H18: a protocol tag quoted in an explanation is not an order ---
+      await test('H18 a mention of the attach or extract tag in prose does nothing', async () => expect({
+        extract: [ACS.parseExtractDirectives("Termin\u00e9. Je n'ai pas eu besoin de [REBOUND_EXTRACT] ici. [REBOUND_DONE]"), null],
+        attach: [ACS.parseAttachDirectives('Pour joindre un fichier, le protocole pr\u00e9voit [REBOUND_ATTACH: chemin/fichier.png] en fin de r\u00e9ponse. Voil\u00e0. [REBOUND_DONE]'), null],
+        'attach (en)': [ACS.parseAttachDirectives('The protocol also has [REBOUND_ATTACH: path] but I did not need it.\n\nAll done. [REBOUND_DONE]'), null],
+      }));
+      await test('H18 normal use: tags closing the answer are obeyed, several at once included', async () => expect({
+        two: [(ACS.parseAttachDirectives('Here they are.\n[REBOUND_ATTACH: a.png]\n[REBOUND_ATTACH: b.png]\n[REBOUND_CONTINUE]') || {}).paths, ['a.png', 'b.png']],
+        inline: [(ACS.parseAttachDirectives('Please attach the diagram [REBOUND_ATTACH: docs/arch.png]') || {}).paths, ['docs/arch.png']],
+        extract: [(ACS.parseExtractDirectives('Image ready.\n[REBOUND_EXTRACT: out/pic.png]\n[REBOUND_DONE]') || {}).outputDir, 'out'],
+      }));
+
+      // --- H19: the user's own staged file is never sent for them ---
+      await test('H19 a file the user staged but did not send is never sent by an automatic attachment', async () => {
+        let own = false;
+        const files = [{ id: 1, path: 'shot.png', kind: 'file' }];
+        const e = mount({
+          turns: ['Task complete.\n[REBOUND_ATTACH:shot.png]'], storage: { rebound_ac_autosend_draft_v1: '0' },
+          adapter: () => ({ hasComposerAttachment: () => true, attachFiles: async () => { own = true; return { attached: 1, via: 'x' }; } }),
+          bridge: msg => (msg.type === 'GET_AUTOCONTINUE_GROUND_TRUTH'
+            ? { ok: true, groundTruth: { connectedServers: 1, servers: [{ port: 1, name: 'demo', connected: true, pendingAttachments: files }], pendingAttachments: files } }
+            : attachBridge(msg)),
+        });
+        e.ctl.configure({ enabled: true });
+        await advance(20000);
+        return expect({ 'files added to the user draft': [own, false], sent: [e.sent.length, 0] });
+      });
+
+      // --- H20: Enter that validates an IME composition is not a send ---
+      await test('H20 Enter during an IME composition is left to the page', async () => {
+        const e = mount({
+          chatAgent: true, turns: [], users: [], adapter: toolAdapter,
+          bridge: m => (m.type === 'GET_STATE' ? { ok: true, state: { projects: [{ id: 'p', name: 'demo', enabled: true, connected: true }], toolsByProject: {} } } : { ok: false }),
+        });
+        await advance(500);
+        e.composer.value = 'nihao';
+        const composing = e.key({ isComposing: true, keyCode: 229 });
+        await advance(3000);
+        const during = { prevented: composing.prevented, sent: e.sent.length };
+        const final = e.key({ isComposing: false, keyCode: 13 });
+        await advance(3000);
+        return expect({ prevented: [during.prevented, false], sent: [during.sent, 0], 'the final Enter still arms the chat': [final.prevented, true] });
+      });
+
+
+      // --- M5: the anti-duplicate key belongs to one conversation ---
+      await test('M5 the anti-duplicate key differs between chats and survives a reload of the same chat', async () => {
+        const run = async (url, users) => {
+          const e = mount({ url, users, turns: [CALL('write_file', { path: 'a.txt', content: 'x' })], adapter: toolAdapter, bridge: toolReply });
+          e.ctl.configure({ enabled: true });
+          await advance(8000);
+          window.__reboundAutoContinueUnmount();
+          const call = e.executions()[0];
+          return call ? P.buildIdempotencyKey(call.turnId, 0, 'write_file', call.calls[0].arguments) : 'not run';
+        };
+        const a1 = await run('https://fake.test/c/a');
+        const a2 = await run('https://fake.test/c/a');
+        const b = await run('https://fake.test/c/b');
+        const other = await run('https://fake.test/c/a', ['go again']);
+        return expect({ ran: [a1 === 'not run', false], 'same chat after a reload': [a2 === a1, true], 'other chat': [b === a1, false], 'same call after another message': [other === a1, false] });
+      });
+
+      // --- M6: only the site's own "Continue" under the answer is clicked ---
+      for (const id of ['claude', 'deepseek', 'qwen']) {
+        await test(`M6 ${id}: a "Continue" button outside the answer is never clicked`, async () => {
+          const [[ut, ua], [mt, ma]] = TURNS[id];
+          const btn = () => h('button', {}, 'Continue');
+          const pick = (inTurn, underTurn, ...outside) => {
+            const b = ACS.ADAPTERS.get(id).findContinueButton(page(
+              h('main', {}, h('div', {}, h(ut, ua, 'x'), h(mt, ma, 'Answer', ...inTurn), ...underTurn), h('form', {}, h('textarea', {}))), ...outside));
+            return Boolean(b);
+          };
+          return expect({
+            'advert dialog': [pick([], [], h('div', { role: 'dialog' }, 'Upgrade to Pro', btn())), false],
+            'side menu': [pick([], [], h('aside', {}, btn())), false],
+            'floating banner': [pick([], [], h('div', { class: 'promo' }, 'New plan', btn())), false],
+            'inside the answer': [pick([btn()], []), true],
+            'under the answer': [pick([], [h('div', {}, btn())]), true],
+          });
+        });
+      }
+
+      // --- M7: only our own text counts as an old automatic message ---
+      await test('M7 a message of the user that starts like an automatic one is never replaced', async () => {
+        const stale = t => ACS.isStaleAutoContinueText(t, 'Continue.', '', []);
+        return expect({
+          question: [stale('Continue right where you left off, but first answer me: why did you delete the file?'), false],
+          'question (fr)': [stale("Continue exactement l\u00e0 o\u00f9 tu t'es arr\u00eat\u00e9, mais d'abord explique-moi l'erreur"), false],
+          edited: [stale('Continue (auto-continue #2): pick up where you left off, but do NOT delete the database, I changed my mind'), false],
+          'edited at the end': [stale(`${ACS.buildContinuationPrompt({ lastTurnText: 'Step 1 done.' }, {}, 2)} And do not touch the database.`), false],
+          harness: [stale('/rebound-harness pour le projet X, corrige le bug de connexion'), false],
+          closing: [stale('Cl\u00f4ture auto de session : attends, ne committe pas encore, je veux relire'), false],
+          footer: [stale('[Auto-Continue active: end with [REBOUND_DONE] when finished.] but wait for my answer first'), false],
+        });
+      });
+      await test('M7 normal use: every automatic message left in the composer is still recognised', async () => {
+        const stale = t => ACS.isStaleAutoContinueText(t, '', '', []);
+        const build = (text, cfg, snap) => ACS.buildContinuationPrompt(Object.assign({ lastTurnText: text }, snap), cfg || {}, 2);
+        const en = 'Step 1 done, I will continue.'; const fr = "\u00c9tape 1 termin\u00e9e, je continue la suite des fichiers.";
+        const all = {};
+        for (const [lang, text] of [['en', en], ['fr', fr]]) {
+          all[`default ${lang}`] = build(text);
+          all[`dev ${lang}`] = build(text, { promptPreset: 'dev' });
+          all[`bridge ${lang}`] = build(text, { toolBridgeArmed: true });
+          all[`next step ${lang}`] = build(text, {}, { groundTruth: { nextStep: 'write the tests' } });
+          all[`remaining ${lang}`] = build(`${text}\n- [ ] write the tests\n- [ ] update the docs`);
+          all[`open block ${lang}`] = build(`${text}\n\`\`\`js\nconst a = 1;`);
+          all[`wrap-up ${lang}`] = build(text, { maxConsecutive: 2 });
+          all[`wrap-up context ${lang}`] = build(text, {}, { contextPct: 95 });
+          all[`wrap-up quota ${lang}`] = build(text, {}, { usageQuota: { pct: 95, source: 'gemini_5h' } });
+          all[`wrap-up banner ${lang}`] = build(text, {}, { usageQuota: { pct: 95, source: 'claude_banner' } });
+          all[`recovery ${lang}`] = build(text, { isContextRecovery: true }, { initialUserPrompt: 'Fix it' });
+          all[`attached ${lang}`] = ACS.buildAttachmentFollowUpPrompt(['a.png', 'b c.png'], { isFrench: lang === 'fr' });
+          all[`extracted ${lang}`] = ACS.buildExtractionFollowUpPrompt(['out/a.png'], { isFrench: lang === 'fr' });
+        }
+        all.harness = ACS.buildHarnessCommandPrompt('demo');
+        all.twice = `${all['default en']}\n${all['default en']}`;
+        all.joined = `${all['default fr']}${all['default fr']}`;
+        return Object.entries(all).filter(([, t]) => !stale(t)).map(([k, t]) => `${k} not recognised: ${t.slice(0, 160)}`).join('; ');
+      });
+
+      // --- M8: the closing instruction is never added to the user's request ---
+      await test('M8 a queued message sent near the limit does not get the closing instruction', async () => {
+        let busy = false; let pct = 10;
+        const e = mount({ adapter: () => ({ isGenerating: () => busy, detectUsageWarning: () => ({ matched: true, pct, rawText: `You have used ${pct}% of your limit` }) }) });
+        e.ctl.configure({ enabled: true });
+        await advance(8000);
+        e.sent.length = 0;
+        busy = true; pct = 95;
+        e.turns.push(e.turn('Step 2 done, I will continue with step 3 next.'));
+        await advance(2000);
+        e.composer.value = 'Also add tests';
+        e.key();
+        busy = false;
+        for (let i = 0; i < 100 && !e.sent.length; i += 1) await advance(100);
+        e.composer.value = '';
+        const first = e.sent[0] || '';
+        return expect({ 'sent first': [first.startsWith('Also add tests'), true], 'closing instruction added': [/wrap-up|new work/i.test(first), false], 'Auto protocol kept': [first.includes('[REBOUND_DONE]'), true] });
+      });
+
+      await test('M9 an answer that grows while its result waits is not run again', async () => {
+        const e = mount({
+          turns: [CALL('run_command')], adapter: toolAdapter, bridge: toolReply,
+          storage: { 'rebound_ac_hourly_cap_v1:fake': '1', 'rebound_ac_hourly_log_v1:fake': JSON.stringify([nowMs - 3000000]) },
+        });
+        e.ctl.configure({ enabled: true });
+        await advance(6000);
+        e.turns[0].textContent += '\nThe rest of the answer.';
+        await advance(720000);
+        return expect({ runs: [e.executions().length, 1], 'results sent': [e.sent.length, 1] });
+      });
+
+      // --- M10: files attached, message refused: only the message is retried ---
+      await test('M10 a refused message after an attachment is retried without attaching again', async () => {
+        let staged = 0;
+        const e = mount({
+          turns: ['Here it is.\n[REBOUND_ATTACH:a.png]'], bridge: attachBridge, failSubmits: 1, storage: { rebound_ac_autosend_draft_v1: '0' },
+          adapter: env => ({ attachFiles: async () => { staged += 1; return { attached: 1, via: 'x' }; }, hasComposerAttachment: () => staged > 0 && !env.sent.length }),
+        });
+        e.ctl.configure({ enabled: true });
+        await advance(20000);
+        return expect({ 'files attached': [staged, 1], sent: [e.sent.length, 1] });
+      });
+
+      // --- M11: a removed panel is silent ---
+      await test('M11 a removed panel sends nothing', async () => {
+        const e = mount({ failSubmits: 1 });
+        e.ctl.configure({ enabled: true });
+        await advance(700);
+        const before = e.submits;
+        window.__reboundAutoContinueUnmount();
+        await advance(20000);
+        return expect({ 'first try refused': [before, 1], 'tries after removal': [e.submits - before, 0] });
+      });
+
+      // --- M12 / M14: flood notices ---
+      const FLOOD = 'Messages too frequent. Please try again later.';
+      await test('M12 "Retry now" does not count the notice still on screen as a second one', async () => {
+        const e = mount({ storage: { 'rebound_ac_shield_profile_v1:fake': 'balanced' }, turns: [FLOOD], adapter: () => ({ detectErrorText: () => FLOOD }) });
+        e.ctl.configure({ enabled: true });
+        await advance(1000);
+        e.openDrawer();
+        const btn = e.button('Retry now');
+        if (btn) btn.click();
+        await advance(500);
+        return expect({ button: [Boolean(btn), true], on: [e.state().enabled, true], 'safe mode': [e.state().safeMode, false] });
+      });
+      await test('M14 Safe mode points at the Retry button once the flood pause is over', async () => {
+        let clicks = 0;
+        const retry = h('button', {}, 'Retry');
+        retry.addEventListener('click', () => { clicks += 1; });
+        const e = mount({ turns: [FLOOD], adapter: () => ({ detectErrorText: () => FLOOD, findRetryButton: () => retry }) });
+        e.body.appendChild(retry);
+        e.ctl.configure({ safeMode: true, enabled: true });
+        await advance(3600000);
+        return expect({ status: [e.state().status, 'safe_pending'], 'names the button': [/Retry/.test(e.state().statusReason), true], 'clicked by itself': [clicks, 0] });
+      });
+
+      // --- M13: one approval request per tool call ---
+      await test('M13 a tool waiting for approval is announced once and the panel stays closed', async () => {
+        const e = mount({ turns: [CALL('write_file')], adapter: toolAdapter, bridge: toolReply, storage: { 'rebound_chat_mode_v1:fake': 'manual' } });
+        e.ctl.configure({ enabled: true });
+        await advance(1500);
+        const opened = !e.drawer().hidden;
+        e.button('\u00d7').click();
+        await advance(20000);
+        const reopened = !e.drawer().hidden;
+        const status = e.state().statusReason;
+        const lines = e.logLines().filter(t => /MCP approval needed/.test(t)).length;
+        const btn = e.button('Approve & Run');
+        if (btn) btn.click();
+        await advance(8000);
+        return expect({ opened: [opened, true], 'opened again by itself': [reopened, false], 'log lines': [lines, 1], status: [/approval needed/.test(status), true], 'still runs once approved': [e.executions().length, 1] });
+      });
+
+      // --- M20: a thought that talks about the results tag is not a drift ---
+      await test('M20 a thought quoting the results tag does not stop the answer', async () => {
+        const kind = t => CAS.detectThoughtDrift(t, { threadArmed: true, connectedProjects: 1, primaryProject: 'demo' }).kind;
+        const c = CALL('git_status');
+        return expect({
+          quoted: [kind(`I will emit one ${c} block and stop. I must never invent <rebound_results> myself, the tool returns it.`), ''],
+          'quoted with its end': [kind(`I will emit one ${c} block. The answer comes as <rebound_results> ... </rebound_results> from the tool, so I wait.`), ''],
+          invented: [kind(`I call the tool now.\n${c}\n<rebound_results>\n<result index="1" tool="git_status" status="ok">clean</result>\n</rebound_results>\nGood.`), 'hallucinated_results'],
+          'invented, still being written': [kind(`I call the tool now, and it says this:\n${c}\n<rebound_results>\n<result index="1" tool="git_status"`), 'hallucinated_results'],
+        });
+      });
+
+      // --- M21 / start instruction: only in a blank thread, only once ---
+      const HANDOFF = 'rebound_chat_handoff_v1:https://fake.test';
+      const handoff = () => ({ [HANDOFF]: JSON.stringify({ createdAt: nowMs, prompt: 'RESUME THE WORK', autoSubmit: true }) });
+      await test('M21 a handoff is never sent into an existing conversation', async () => {
+        const e = mount({ url: 'https://fake.test/c/old', chatAgent: true, turns: [], users: [], adapter: toolAdapter, storage: handoff() });
+        await advance(1200);
+        e.users = [e.turn('old question')];
+        e.turns = [e.turn('Old answer. [REBOUND_DONE]')];
+        await advance(20000);
+        return expect({ sent: [e.sent.length, 0], on: [e.state().enabled, false], 'kept for the new chat': [HANDOFF in e.local.data, true] });
+      });
+      await test('M21 a handoff whose send is refused is kept, and said', async () => {
+        const e = mount({ url: 'https://fake.test/', chatAgent: true, turns: [], users: [], adapter: toolAdapter, storage: handoff(), failSubmits: 99 });
+        await advance(20000);
+        return expect({ sent: [e.sent.length, 0], kept: [HANDOFF in e.local.data, true], 'said in the log': [/not sent/i.test(e.logText()), true] });
+      });
+      await test('M21 normal use: a handoff is sent once in the new chat and Auto follows the thread it creates', async () => {
+        const e = mount({ url: 'https://fake.test/', chatAgent: true, turns: [], users: [], adapter: toolAdapter, storage: handoff() });
+        await advance(2000);
+        const sent = e.sent.slice();
+        e.go('https://fake.test/app/new');
+        e.users = [e.turn('RESUME THE WORK')];
+        await advance(3000);
+        return expect({ sent: [sent, ['RESUME THE WORK']], consumed: [HANDOFF in e.local.data, false], on: [e.state().enabled, true] });
+      });
+      const seed = () => ({ __reboundPendingSeedPayload: { prompt: 'START THE WORK', autoSubmit: true } });
+      await test('SEED the start instruction is sent once, not again at each reload', async () => {
+        const first = mount({ url: 'https://fake.test/', chatAgent: true, turns: [], users: [], adapter: toolAdapter, window: seed() });
+        await advance(8000);
+        window.__reboundAutoContinueUnmount();
+        const again = mount({ url: 'https://fake.test/c/new', chatAgent: true, adapter: toolAdapter, window: seed(), session: first.session.data });
+        await advance(8000);
+        window.__reboundAutoContinueUnmount();
+        const home = mount({ url: 'https://fake.test/', chatAgent: true, turns: [], users: [], adapter: toolAdapter, window: seed(), session: first.session.data });
+        await advance(8000);
+        return expect({ 'first load': [first.sent, ['START THE WORK']], 'after a reload': [again.sent.filter(t => t.includes('START')).length, 0], 'after a new chat in the same tab': [home.sent.length, 0] });
+      });
+      await test('SEED a sign-in page does not use up the start instruction', async () => {
+        const login = mount({ url: 'https://fake.test/sign_in', chatAgent: true, turns: [], users: [], adapter: () => ({ supportsToolBridge: true, findComposer: () => null }), window: seed() });
+        await advance(20000);
+        window.__reboundAutoContinueUnmount();
+        const after = mount({ url: 'https://fake.test/', chatAgent: true, turns: [], users: [], adapter: toolAdapter, window: seed(), session: login.session.data });
+        await advance(8000);
+        return expect({ 'on the sign-in page': [login.sent.length, 0], 'marked as delivered': [Object.keys(login.session.data).some(k => k.startsWith('rebound_seed_delivered_')), false], 'after signing in': [after.sent, ['START THE WORK']] });
+      });
+
+      // --- M22: the rest of a continued answer is read ---
+      await test('M22 tool calls written after a "Continue" are seen', async () => {
+        const el = h('div', { class: 'ds-assistant-message' }, h('p', {}, `${CALL('read_file')}\n<rebound_call>{"project":"demo","tool":"write_file"`));
+        const doc = page(h('main', {}, el));
+        Object.assign(doc, { createElement: t => new El(t), getElementById: () => ({}) });
+        const real = ACS.ADAPTERS.get('deepseek');
+        const fake = Object.assign({}, real, { findUserTurns: () => [], findModelTurns: () => [el], isGenerating: () => false });
+        const tools = () => P.extractToolCalls(fake.extractTurnText(el)).filter(c => c.valid).map(c => c.tool);
+        const savedP = global.ReboundProtocol;
+        window.ReboundProtocol = P;
+        global.ReboundProtocol = P;
+        try {
+          CAS.enhanceChatDom(doc, fake, {});
+          const p = el.querySelector('p');
+          p.textContent = CALL('read_file');
+          CAS.enhanceChatDom(doc, fake, {});
+          const one = tools();
+          p.textContent = `${CALL('read_file')}\n${CALL('write_file')}`;
+          CAS.enhanceChatDom(doc, fake, {});
+          return expect({ before: [one, ['read_file']], after: [tools(), ['read_file', 'write_file']] });
+        } finally { global.ReboundProtocol = savedP; }
+      });
+
+      // --- M23: the userscript has no trusted keyboard ---
+      await test('M23 userscript: a Lexical field is filled by a paste event, as without a debugger', async () => {
+        const events = [];
+        const field = h('div', { contenteditable: 'true', role: 'textbox', 'data-lexical-editor': 'true' });
+        field.dispatchEvent = ev => { events.push(ev.type); if (ev.type === 'paste') field.textContent = ev.clipboardData.text; return true; };
+        const send = h('button', { 'aria-label': 'Send message' }, 'Send');
+        const doc = page(h('main', {}, h('form', {}, field, send)));
+        Object.assign(doc, { activeElement: field, execCommand: () => false, createElement: t => new El(t), getElementById: () => null, dispatchEvent: () => true });
+        send.addEventListener('click', () => { events.push('click'); field.textContent = ''; });
+        window.__reboundUserscriptMode = true;
+        window.__reboundCdpSend = async m => { events.push(m.type); return { ok: false, reason: 'extension_only' }; };
+        setGlobal('InputEvent', global.CustomEvent);
+        setGlobal('DataTransfer', class { setData(t, v) { this.text = v; } });
+        setGlobal('ClipboardEvent', class { constructor(t, i) { this.type = t; Object.assign(this, i); } });
+        const fake = Object.assign({}, ACS.ADAPTERS.get('gemini'), { findComposer: () => field, findSendButton: () => send, isGenerating: () => false, hasComposerAttachment: () => false, findUserTurns: () => [], findModelTurns: () => [] });
+        let res = null;
+        fake.submitPrompt(doc, 'Hello', { allowNonEmpty: true, allowStaleOnly: true }).then(r => { res = r; }, err => { events.push(String(err)); });
+        await advance(10000);
+        return expect({ paste: [events.includes('paste'), true], 'refused order tried': [events.includes('CDP_INSERT_TEXT'), false], sent: [Boolean(res && res.ok), true] });
+      });
+
+
+      // --- B2 / B3: one closing message per session ---
+      const HIGH = { matched: true, pct: 95, rawText: 'You have used 95% of your limit' };
+      const isClosing = t => /^Auto session wrap-up/.test(t);
+      await test('B2 a queued message after the closing one does not trigger a second closing', async () => {
+        let busy = false;
+        const e = mount({ adapter: () => ({ isGenerating: () => busy, detectUsageWarning: () => HIGH }) });
+        e.ctl.configure({ enabled: true });
+        await advance(8000);
+        const first = e.sent.filter(isClosing).length;
+        busy = true;
+        await advance(2000);
+        e.composer.value = 'Also add tests';
+        e.key();
+        busy = false;
+        for (let i = 0; i < 100 && e.sent.length < 2; i += 1) await advance(100);
+        e.composer.value = '';
+        const queued = e.sent.slice(1).filter(t => t.startsWith('Also add tests')).length;
+        e.turns.push(e.turn('Tests are being added, I will continue with the last one next.'));
+        await advance(20000);
+        return expect({ 'closing sent': [first, 1], 'queued message sent': [queued, 1], 'closings in total': [e.sent.filter(isClosing).length, 1] });
+      });
+      for (const how of ['key', 'button']) {
+        await test(`B3 Safe mode: a closing message sent by hand (${how}) is not prepared again`, async () => {
+          const send = h('button', { 'aria-label': 'Send' }, 'Send');
+          const e = mount({ adapter: () => ({ detectUsageWarning: () => HIGH, findSendButton: () => send }) });
+          e.body.appendChild(send);
+          e.ctl.configure({ safeMode: true, enabled: true });
+          await advance(8000);
+          const draft = e.composer.value;
+          if (how === 'key') e.key(); else e.fire('click', { target: send });
+          e.composer.value = '';
+          e.turns.push(e.turn('State saved, I will continue with the notes next.'));
+          await advance(20000);
+          return expect({ 'closing prepared': [isClosing(draft), true], 'prepared again': [isClosing(e.composer.value), false], on: [e.state().enabled, false] });
+        });
+      }
+
+      // --- B4: the panel is redrawn after a checkbox is ticked ---
+      await test('B4 the panel is redrawn after a checkbox click, not while text is typed', async () => {
+        const e = mount({});
+        e.openDrawer();
+        const inDrawer = pred => e.drawer().find(pred);
+        const box = inDrawer(x => x.tagName === 'INPUT' && x.type === 'checkbox');
+        e.shadow.activeElement = box;
+        box.checked = true;
+        (box.listeners.change || []).forEach(f => f());
+        const after = { on: e.state().enabled, stop: Boolean(inDrawer(x => x.textContent === 'STOP')) };
+        const field = inDrawer(x => x.tagName === 'TEXTAREA' || (x.tagName === 'INPUT' && x.type !== 'checkbox'));
+        e.shadow.activeElement = field;
+        await advance(3000);
+        return expect({ on: [after.on, true], 'STOP shown': [after.stop, true], 'a text field exists': [Boolean(field), true], 'typed field left alone': [Boolean(field) && e.drawer().contains(field), true] });
+      });
+
+      // --- B5: /pack is a command ---
+      for (const how of ['key', 'button']) {
+        await test(`B5 /pack is handled by the panel, not sent as a message (${how})`, async () => {
+          const send = h('button', { 'aria-label': 'Send' }, 'Send');
+          const e = mount({ chatAgent: true, adapter: () => ({ supportsToolBridge: true, findSendButton: () => send }) });
+          e.body.appendChild(send);
+          await advance(300);
+          e.composer.value = '/pack fix the bug';
+          const ev = how === 'key' ? e.key() : e.fire('click', { target: send });
+          await advance(3000);
+          return expect({ intercepted: [ev.prevented, true], sent: [e.sent.length, 0] });
+        });
+      }
+    } finally {
+      Date.now = realNow;
+      Object.assign(ACS.DEFAULT_CONFIG, savedConfig);
+      ACS.ADAPTERS.delete('fake');
+      for (const [k, desc] of savedGlobals) { if (desc) Object.defineProperty(global, k, desc); else delete global[k]; }
+      if (global.setTimeout !== realSetTimeout) global.setTimeout = realSetTimeout;
+    }
+  }
+  await autocontinueSafetyTests();
+
   console.log(results.join('\n'));
   process.exit(results.some(r => r.startsWith('FAIL')) ? 1 : 0);
 })().catch(err => {
@@ -7071,3 +8007,844 @@ function freePort() {
   console.error('ERROR:', err);
   process.exit(2);
 });
+
+// Runs the real content.js / background.js in a fake page or fake chrome on a virtual clock, and checks that an
+// action never runs twice, in another conversation or in another project, and that a user draft is never touched.
+async function contentSafetyTests() {
+  const vm = require('vm');
+  const src = name => fs.readFileSync(path.join(EXT_DIR, name), 'utf8');
+  const CALL = '<rebound_call>{"tool":"write_file","arguments":{"path":"a.txt","content":"x"}}</rebound_call>';
+  const CONV = 'https://aistudio.google.com/prompts/';
+
+  const check = async (name, fn) => {
+    try {
+      const bad = await fn();
+      ok(name, !bad, typeof bad === 'string' ? bad : JSON.stringify(bad));
+    } catch (err) {
+      ok(name, false, String((err && err.stack) || err).split('\n').slice(0, 3).join(' | '));
+    }
+  };
+
+  function makeClock() {
+    let now = 1.8e12;
+    let seq = 0;
+    let queue = [];
+    const flush = async () => { for (let i = 0; i < 4; i++) await new Promise(r => setImmediate(r)); };
+    const add = (f, ms, every) => { queue.push({ id: ++seq, at: now + Math.max(0, ms || 0), f, every }); return seq; };
+    const clear = id => { queue = queue.filter(t => t.id !== id); };
+    return {
+      count: () => queue.length,
+      globals: {
+        setTimeout: (f, ms) => add(f, ms, 0),
+        setInterval: (f, ms) => add(f, ms, Math.max(1, ms || 1)),
+        clearTimeout: clear,
+        clearInterval: clear,
+        Date: class extends Date {
+          constructor(...a) { if (a.length) super(...a); else super(now); }
+          static now() { return now; }
+        },
+      },
+      async run(ms) {
+        const end = now + ms;
+        for (;;) {
+          await flush();
+          queue.sort((a, b) => a.at - b.at || a.id - b.id);
+          if (!queue.length || queue[0].at > end) break;
+          const t = queue.shift();
+          now = Math.max(now, t.at);
+          if (t.every) queue.push(Object.assign(t, { at: now + t.every }));
+          t.f();
+        }
+        now = end;
+      },
+    };
+  }
+
+  function mkEl(tag, props) {
+    const listeners = {};
+    const attrs = {};
+    let text = '';
+    const el = {
+      tagName: String(tag).toUpperCase(), children: [], dataset: {}, style: {}, listeners, value: '', className: '',
+      isConnected: true, nodeType: 1, hidden: false, isContentEditable: false,
+      classList: { add() {}, remove() {}, toggle() {}, contains: c => String(el.className).split(' ').includes(c) },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute: k => (k in attrs ? attrs[k] : null),
+      addEventListener(t, f) { (listeners[t] || (listeners[t] = [])).push(f); },
+      removeEventListener(t, f) { listeners[t] = (listeners[t] || []).filter(x => x !== f); },
+      append(...n) { el.children.push(...n); },
+      appendChild(n) { el.children.push(n); n.isConnected = true; return n; },
+      replaceChildren(...n) { el.children = n; },
+      remove() { el.isConnected = false; },
+      attachShadow() { const s = mkEl('shadow'); s.adoptedStyleSheets = []; el.shadow = s; return s; },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      closest: () => null,
+      contains: n => n === el,
+      getClientRects: () => [1],
+      getBoundingClientRect: () => ({ width: 300, height: 40, top: 600, bottom: 640, left: 0, right: 300 }),
+      setSelectionRange() {},
+      add(n) { el.children.push(n); },
+      scrollIntoView() {},
+      focus() {},
+      click() { el.dispatchEvent({ type: 'click', target: el, stopPropagation() {}, preventDefault() {} }); },
+      dispatchEvent(e) { (listeners[e.type] || []).slice().forEach(f => f(e)); return true; },
+      cloneNode() { const c = mkEl(tag); c.textContent = el.textContent; return c; },
+      get textContent() { return text || el.children.map(c => (c && c.textContent) || '').join(''); },
+      set textContent(v) { text = String(v); },
+      get childElementCount() { return el.children.length; },
+    };
+    return Object.assign(el, props || {});
+  }
+
+  // Every button drawn in the Rebound panel, by its text.
+  const allEls = el => [el, ...(el.children || []).flatMap(c => (c && c.tagName ? allEls(c) : []))];
+
+  function bootPage(opts) {
+    const o = opts || {};
+    const clock = makeClock();
+    // users: user turns; turns: model turns; generating: the page shows its Stop button.
+    const page = { users: [], turns: o.turns || [], generating: false, sent: [], rpc: [], errors: [], observers: [], intervals: 0 };
+    const composer = mkEl('textarea');
+    const runBtn = mkEl('button', { className: 'run-button' });
+    const stopBtn = mkEl('button', { className: 'stoppable' });
+    runBtn.click = () => {
+      if (!composer.value) return;
+      page.sent.push(composer.value);
+      composer.value = '';
+      if (page.onSend) page.onSend();
+    };
+    runBtn.closest = sel => (sel.includes('ms-run-button') && !sel.includes('header') ? runBtn : null);
+    const doc = mkEl('document', { readyState: 'complete', title: '', documentElement: mkEl('html'), body: mkEl('body') });
+    doc.createElement = tag => mkEl(tag, { isConnected: false });
+    doc.createTextNode = t => ({ textContent: t });
+    doc.getElementById = () => null;
+    doc.querySelectorAll = sel => {
+      const extra = page.query && page.query(sel);
+      if (extra) return extra;
+      if (sel.startsWith('ms-chat-turn[data-turn-role="Model"]')) return page.turns;
+      if (sel === 'ms-prompt-input-wrapper textarea') return [composer];
+      if (sel === 'ms-run-button button') return page.generating ? [] : [runBtn];
+      if (sel === 'ms-run-button button.stoppable') return page.generating ? [stopBtn] : [];
+      return [];
+    };
+    doc.querySelector = sel => {
+      if (sel.startsWith('ms-chat-turn,')) return page.users[0] || page.turns[0] || null;
+      return doc.querySelectorAll(sel)[0] || null;
+    };
+    const store = () => {
+      const m = {};
+      return { getItem: k => (k in m ? m[k] : null), setItem: (k, v) => { m[k] = String(v); }, removeItem: k => { delete m[k]; } };
+    };
+    page.state = {
+      projects: [{ id: 'p', name: 'P', enabled: true, connected: true, toolCount: 1 }],
+      settings: Object.assign({ mode: 'full_auto', turnDelayMs: 0, autoInject: false }, o.settings),
+      transport: o.transport || 'ext',
+    };
+    const answer = async msg => {
+      page.rpc.push(msg);
+      if (msg.type === 'EXECUTE_CALLS') {
+        return o.exec ? o.exec(msg) : { ok: true, results: msg.calls.map(c => ({ ok: true, tool: c.tool, text: 'RESULT' })) };
+      }
+      if (msg.type === 'SLEEP_MS') return { ok: true };
+      return { ok: true, state: page.state };
+    };
+    const chrome = {
+      runtime: {
+        lastError: null,
+        get id() { return page.chromeError || o.noRuntimeId ? undefined : 'ext'; }, // Chrome clears it for the old copy
+        getURL: x => x,
+        sendMessage(msg, cb) { if (page.chromeError) throw new Error(page.chromeError); answer(msg).then(cb); },
+      },
+    };
+    const ctx = Object.assign({
+      console: { log() {}, warn() {}, error: (...a) => page.errors.push(a.map(x => (x && x.stack) || String(x)).join(' ')) },
+      URL, document: doc, location: { href: o.url || `${CONV}AAA` }, sessionStorage: store(), localStorage: store(), chrome,
+      navigator: { platform: 'Win32', userAgent: 'x', clipboard: { writeText: async t => { page.clipboard = t; } } },
+      MutationObserver: class { constructor(f) { this.f = f; } observe() { page.observers.push(this); } disconnect() { page.observers = page.observers.filter(x => x !== this); } },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      Event: class { constructor(t, i) { this.type = t; Object.assign(this, i); } },
+      HTMLTextAreaElement: function () {}, HTMLInputElement: function () {},
+      Option: function (t, v) { return mkEl('option', { value: v }); },
+      innerWidth: 1280, innerHeight: 720, listeners: {},
+      requestAnimationFrame: f => clock.globals.setTimeout(f, 16),
+    }, clock.globals, o.globals);
+    ctx.addEventListener = (t, f) => { (ctx.listeners[t] || (ctx.listeners[t] = [])).push(f); };
+    ctx.removeEventListener = (t, f) => { ctx.listeners[t] = (ctx.listeners[t] || []).filter(x => x !== f); };
+    ctx.InputEvent = ctx.KeyboardEvent = ctx.CustomEvent = ctx.MouseEvent = ctx.PointerEvent = ctx.Event;
+    ctx.window = ctx.self = ctx.globalThis = ctx;
+    if (o.userscript) {
+      ctx.__reboundUserscriptMode = true;
+      ctx.__reboundCdpSend = answer;
+    }
+    vm.createContext(ctx);
+    vm.runInContext(src('protocol.js'), ctx);
+    if (o.realPower) vm.runInContext(src('power.js'), ctx);
+    else if (o.power) ctx.ReboundAiStudioPower = o.power;
+    vm.runInContext(src('content.js'), ctx);
+    const h = {
+      ctx, doc, page, composer, runBtn, stopBtn, clock,
+      run: ms => clock.run(ms),
+      turn: (text, props) => { const t = mkEl('ms-chat-turn', props); t.textContent = text; return t; },
+      // One page change, as the browser reports it.
+      mutate: async () => { page.observers.forEach(x => x.f([{ target: doc.body }])); await clock.run(1); },
+      executed: () => page.rpc.filter(m => m.type === 'EXECUTE_CALLS'),
+      key: ev => (doc.listeners.keydown || []).slice().forEach(f => f(Object.assign({ isTrusted: true, target: composer }, ev))),
+      click: target => (doc.listeners.click || []).slice().forEach(f => f({ isTrusted: true, target })),
+      host: () => [doc, doc.body, doc.documentElement].flatMap(e => e.children).find(c => c.id === 'rebound-aistudio-host'),
+      // The answer is written under our eyes: Stop button first, then the text, then the Run button again.
+      generate: async (text, props) => {
+        page.generating = true;
+        await h.mutate();
+        await clock.run(400);
+        const t = h.turn(text.slice(0, 12), props);
+        page.turns = [...page.turns, t];
+        await h.mutate();
+        await clock.run(400);
+        t.textContent = text;
+        await h.mutate();
+        await clock.run(200);
+        page.generating = false;
+        await h.mutate();
+        return t;
+      },
+    };
+    return h;
+  }
+
+  await check('H1 content.js runs from load to its first GET_STATE without error, and keeps running', async () => {
+    const h = bootPage({ realPower: true });
+    await h.run(2000);
+    const states = h.page.rpc.filter(m => m.type === 'GET_STATE').length;
+    if (h.page.errors.length || !states || !h.page.observers.length || !h.ctx.__reboundAutoContinueControl) {
+      return { errors: h.page.errors, states, observers: h.page.observers.length };
+    }
+  });
+  const hold = () => { const g = {}; g.wait = new Promise(r => { g.release = r; }); return g; };
+  const RESULTS = { ok: true, results: [{ ok: true, tool: 'write_file', text: 'RESULT' }] };
+  const buttons = h => allEls(h.host().shadow).filter(e => e.tagName === 'BUTTON');
+  const button = (h, text) => buttons(h).find(b => b.textContent === text);
+  const pillOf = h => allEls(h.host().shadow).find(e => e.className === 'pill');
+
+  await check('normal use: a call written under our eyes runs once and its result is sent once (saved chat, new chat saved on the way, fast answer)', async () => {
+    const out = [];
+    for (const mode of ['saved', 'new', 'new_saved_while_running', 'fast', 'after_history']) {
+      const isNew = mode.startsWith('new');
+      const gate = hold();
+      const h = bootPage({ url: CONV + (isNew ? 'new_chat' : 'AAA'), exec: async () => { await gate.wait; return RESULTS; } });
+      await h.run(500);
+      if (mode === 'after_history') {
+        h.page.users = [h.turn('old question')];
+        h.page.turns = [h.turn(CALL)];
+        await h.mutate();
+        await h.run(3000);
+      }
+      if (!h.page.users.length) h.page.users = [h.turn('please write a.txt')];
+      if (mode === 'new') {
+        h.page.generating = true;
+        await h.mutate();
+        await h.run(300);
+        h.ctx.location.href = `${CONV}NEW1`;
+      }
+      if (mode === 'fast') {
+        h.page.generating = true;
+        await h.mutate();
+        await h.run(300);
+        h.page.turns = [h.turn(CALL)];
+        h.page.generating = false;
+        await h.mutate();
+      } else {
+        await h.generate(CALL);
+      }
+      await h.run(1000);
+      if (mode === 'new_saved_while_running') h.ctx.location.href = `${CONV}NEW1`;
+      await h.run(500);
+      gate.release();
+      await h.run(8000);
+      const sent = h.page.sent.filter(s => s.includes('RESULT')).length;
+      if (h.executed().length !== 1 || sent !== 1 || h.page.sent.length !== 1) out.push({ mode, executed: h.executed().length, sent: h.page.sent });
+    }
+    if (out.length) return out;
+  });
+
+  await check('H5 results of a tool started in one conversation are never sent in another one', async () => {
+    const out = [];
+    for (const from of ['AAA', 'new_chat']) {
+      const gate = hold();
+      const h = bootPage({ url: CONV + from, exec: async () => { await gate.wait; return RESULTS; } });
+      await h.run(500);
+      h.page.users = [h.turn('question A')];
+      await h.generate(CALL);
+      await h.run(1000);
+      const started = h.executed().length;
+      h.ctx.location.href = `${CONV}BBB`;
+      h.page.users = [h.turn('question B')];
+      h.page.turns = [h.turn('another conversation')];
+      gate.release();
+      await h.run(6000);
+      if (started !== 1 || h.page.sent.length || h.composer.value) out.push({ from, started, sent: h.page.sent, composer: h.composer.value });
+    }
+    if (out.length) return out;
+  });
+
+  await check('H5 an old conversation opened from a new chat is not taken for that chat being saved: its last call does not run', async () => {
+    const out = [];
+    for (const busy of [false, true]) {
+      const h = bootPage({ url: `${CONV}new_chat` });
+      await h.run(500);
+      if (busy) {
+        h.page.users = [h.turn('question A')];
+        await h.generate('A plain answer.');
+        await h.run(2000);
+      }
+      h.ctx.location.href = `${CONV}OLD`;
+      await h.mutate();
+      await h.run(300); // the page changes its address before it draws the other conversation
+      h.page.users = [h.turn('old question')];
+      h.page.turns = [h.turn(CALL)];
+      await h.mutate();
+      await h.run(6000);
+      if (h.executed().length || h.page.sent.length) out.push({ busy, executed: h.executed().length, sent: h.page.sent });
+    }
+    if (out.length) return out;
+  });
+
+  await check('H7 a draft in the chat box is neither replaced nor sent; the results leave once it is gone', async () => {
+    const h = bootPage();
+    await h.run(500);
+    h.composer.value = 'MY DRAFT';
+    await h.generate(CALL);
+    await h.run(6000);
+    const held = { sent: h.page.sent.slice(), draft: h.composer.value };
+    h.composer.value = '';
+    await h.run(6000);
+    if (held.sent.length || held.draft !== 'MY DRAFT' || h.page.sent.length !== 1 || !h.page.sent[0].includes('RESULT') || h.executed().length !== 1) {
+      return { held, sent: h.page.sent, executed: h.executed().length };
+    }
+  });
+
+  await check('H7 text typed while Rebound waits for the Run button is not sent with the results', async () => {
+    const h = bootPage();
+    await h.run(500);
+    h.runBtn.disabled = true;
+    await h.generate(CALL);
+    await h.run(700);
+    const written = h.composer.value.includes('RESULT');
+    h.composer.value += ' MY WORDS';
+    h.runBtn.disabled = false;
+    await h.run(4000);
+    if (!written || h.page.sent.length || !h.composer.value.includes('MY WORDS')) return { written, sent: h.page.sent, composer: h.composer.value };
+  });
+
+  await check('H8 a call that was already in the conversation does not run again when its history loads late (text and native calls)', async () => {
+    const out = [];
+    const native = [{ tool: 'write_file', project: '', valid: true, native: true, arguments: { path: 'a.txt' } }];
+    for (const mode of ['late', 'late_twice', 'native_late', 'native_on_time']) {
+      const isNative = mode.startsWith('native');
+      const old = isNative ? { native } : {};
+      const seed = mkEl('ms-chat-turn', old);
+      seed.textContent = 'write_file {"path":"a.txt"}';
+      const h = bootPage({
+        turns: mode === 'native_on_time' ? [seed] : [],
+        power: { findNativeFunctionCallWidgets: t => t.native || [] },
+      });
+      await h.run(500);
+      if (mode === 'late_twice') {
+        h.page.turns = [h.turn('')];
+        await h.mutate();
+        await h.run(2000);
+      }
+      if (mode !== 'native_on_time') h.page.turns = [isNative ? seed : h.turn(CALL)];
+      await h.mutate();
+      await h.run(8000);
+      if (h.executed().length || h.page.sent.length) out.push({ mode, executed: h.executed().length });
+    }
+    if (out.length) return out;
+  });
+
+  await check('H9 after STOP, a line break or a key typed elsewhere does not restart the stopped call, and a real message resumes with new calls only', async () => {
+    const h = bootPage();
+    await h.run(500);
+    h.page.generating = true;
+    await h.mutate();
+    await h.run(300);
+    h.page.turns = [h.turn(CALL)];
+    h.click(h.stopBtn);
+    h.page.generating = false;
+    await h.mutate();
+    await h.run(1000);
+    const seen = [];
+    h.key({ key: 'Enter', shiftKey: true });
+    await h.mutate();
+    await h.run(2500);
+    seen.push(h.executed().length);
+    h.key({ key: 'Enter', isComposing: true });
+    h.key({ key: 'Enter', target: mkEl('input') });
+    await h.mutate();
+    await h.run(2500);
+    seen.push(h.executed().length);
+    h.key({ key: 'Enter' });
+    await h.mutate();
+    await h.run(2500);
+    seen.push(h.executed().length);
+    await h.generate(CALL.replace('a.txt', 'b.txt'));
+    await h.run(3000);
+    seen.push(h.executed().length);
+    if (seen.join() !== '0,0,0,1' || h.executed()[0].calls[0].arguments.path !== 'b.txt') return seen;
+  });
+
+  await check('H11 in the page, a call followed by an explanation waits for approval instead of running', async () => {
+    const h = bootPage();
+    await h.run(500);
+    await h.generate(`Never run this:\n${CALL.replace('write_file', 'delete_path')}\nThat would delete everything, do not do it.`);
+    await h.run(3000);
+    const auto = h.executed().length;
+    const bRun = button(h, 'Run & reply');
+    if (bRun) bRun.click();
+    await h.run(3000);
+    if (auto || !bRun || h.executed().length !== 1 || h.executed()[0].userApproved !== true) return { auto, card: Boolean(bRun), after: h.executed().length };
+  });
+
+  await check('M5 EXECUTE_CALLS names its conversation: other conversation = other id, reload = same id, new chat keeps its id once saved', async () => {
+    const idFor = async (url, saveAs) => {
+      const h = bootPage({ url });
+      await h.run(500);
+      h.page.users = [h.turn('question')];
+      await h.generate(CALL);
+      await h.run(2000);
+      if (saveAs) {
+        h.ctx.location.href = saveAs;
+        await h.generate(CALL.replace('a.txt', 'b.txt'));
+        await h.run(2000);
+      }
+      return h.executed().map(m => m.conversationId);
+    };
+    const a = await idFor(`${CONV}AAA?model=x`);
+    const a2 = await idFor(`${CONV}AAA`);
+    const b = await idFor(`${CONV}BBB`);
+    const n = await idFor(`${CONV}new_chat`, `${CONV}NEW1`);
+    const n2 = await idFor(`${CONV}new_chat`);
+    if (a[0] !== '/prompts/AAA' || a2[0] !== a[0] || b[0] !== '/prompts/BBB' || !n[0] || n[0] === n2[0] || /new_chat/.test(n[0]) || n.length !== 2 || n[0] !== n[1]) {
+      return { a, a2, b, n, n2 };
+    }
+  });
+
+  await check('M5 "New chat" clicked on an unsaved chat (same address) starts another conversation', async () => {
+    const gate = hold();
+    let calls = 0;
+    const h = bootPage({ url: `${CONV}new_chat`, exec: async () => { calls += 1; if (calls === 1) await gate.wait; return RESULTS; } });
+    await h.run(500);
+    h.page.users = [h.turn('question one')];
+    await h.generate(CALL);
+    await h.run(1000);
+    h.page.users = [];
+    h.page.turns = [];
+    await h.mutate();
+    gate.release();
+    await h.run(4000);
+    const leaked = h.page.sent.slice();
+    h.page.users = [h.turn('question two')];
+    await h.generate(CALL);
+    await h.run(3000);
+    const ids = h.executed().map(m => m.conversationId);
+    if (leaked.length || ids.length !== 2 || ids[0] === ids[1]) return { leaked, ids };
+  });
+
+  await check('M15 results are not counted as sent while an answer is being written: they leave when it ends', async () => {
+    const gate = hold();
+    const h = bootPage({ exec: async () => { await gate.wait; return RESULTS; } });
+    await h.run(500);
+    await h.generate(CALL);
+    await h.run(1000);
+    h.page.generating = true; // the user sent another message meanwhile
+    await h.mutate();
+    gate.release();
+    await h.run(3000);
+    const during = { sent: h.page.sent.length, composer: h.composer.value };
+    h.page.turns = [...h.page.turns, h.turn('Noted.')];
+    h.page.generating = false;
+    await h.mutate();
+    await h.run(4000);
+    if (during.sent || during.composer || h.page.sent.length !== 1 || !h.page.sent[0].includes('RESULT') || h.executed().length !== 1) {
+      return { during, sent: h.page.sent };
+    }
+  });
+
+  await check('M15 results held back leave with the next tool results when the next answer calls a tool', async () => {
+    let n = 0;
+    const h = bootPage({ exec: async () => { n += 1; return { ok: true, results: [{ ok: true, tool: 'write_file', text: `RESULT${n}` }] }; } });
+    await h.run(500);
+    h.composer.value = 'MY DRAFT';
+    await h.generate(CALL);
+    await h.run(2000);
+    h.composer.value = ''; // sent by the user
+    await h.generate(CALL.replace('a.txt', 'b.txt'));
+    await h.run(5000);
+    if (h.page.sent.length !== 1 || !/RESULT1[\s\S]*RESULT2/.test(h.page.sent[0]) || h.executed().length !== 2) return { sent: h.page.sent, executed: h.executed().length };
+  });
+
+  await check('M16 the pill STOP cancels a message being prepared (Run button or attachment wait) and shows the pause', async () => {
+    const out = [];
+    for (const mode of ['run_button', 'attachment']) {
+      const h = bootPage({
+        exec: async () => Object.assign({}, RESULTS, mode === 'attachment' ? { images: [{ mimeType: 'image/png', data: 'QUJD' }] } : {}),
+        globals: {
+          atob, Uint8Array,
+          File: function (parts, name, i) { this.name = name; this.type = i.type; },
+          DataTransfer: function () { this.items = { add() {} }; },
+          ClipboardEvent: function (t) { this.type = t; },
+        },
+      });
+      await h.run(500);
+      h.composer.addEventListener('paste', () => h.page.observers.forEach(x => x.f([{ target: h.composer, addedNodes: [mkEl('img')] }])));
+      h.runBtn.disabled = true;
+      await h.generate(CALL);
+      await h.run(700);
+      const stop = button(h, 'STOP');
+      if (stop) stop.click();
+      const label = pillOf(h).textContent;
+      h.runBtn.disabled = false;
+      await h.run(6000);
+      if (!stop || h.page.sent.length || h.composer.value || !/PAUSE/.test(label)) out.push({ mode, stop: Boolean(stop), sent: h.page.sent, composer: h.composer.value, label });
+    }
+    if (out.length) return out;
+  });
+
+  await check('M17 the mode chosen for this tab goes with the calls; without a tab choice the global mode decides', async () => {
+    const h = bootPage({ settings: { mode: 'manual' } });
+    await h.run(500);
+    h.ctx.__reboundAutoContinueControl.configure({ enabled: true });
+    await h.generate(CALL);
+    await h.run(2000);
+    const h2 = bootPage();
+    await h2.run(500);
+    await h2.generate(CALL);
+    await h2.run(2000);
+    const got = [h.executed()[0], h2.executed()[0]].map(m => (m ? m.modeOverride || 'none' : 'not run'));
+    if (got.join() !== 'full_auto,none') return got;
+  });
+
+  await check('M18 automatic instruction injection opens the panel 6 times at most when the project changes', async () => {
+    const h = bootPage({ settings: { autoInject: true } });
+    const panelText = mkEl('textarea');
+    const toggle = mkEl('button');
+    let opened = 0;
+    let open = true;
+    toggle.click = () => { opened += 1; };
+    h.page.query = sel => {
+      if (sel === 'ms-system-instructions textarea') return open ? [panelText] : [];
+      if (sel === 'button[aria-label*="System instructions" i]') return [toggle];
+      return null;
+    };
+    await h.run(5000);
+    const injected = panelText.value.includes('REBOUND_MCP_START');
+    open = false;
+    h.page.state = Object.assign({}, h.page.state, { projects: [{ id: 'q', name: 'Q', enabled: true, connected: true, toolCount: 1 }] });
+    (h.ctx.listeners.focus || []).forEach(f => f());
+    await h.run(90000);
+    if (!injected || opened < 1 || opened > 6) return { injected, opened };
+  });
+
+  await check('B6 the automatic resume after MAX_TOKENS counts as a turn and stops at the turn limit', async () => {
+    let telemetry = null;
+    const h = bootPage({ settings: { maxConsecutiveTurns: 2 }, power: { installPassiveNetworkTelemetry: f => { telemetry = f; } } });
+    await h.run(500);
+    for (let i = 0; i < 5; i++) {
+      telemetry({ finishReason: 'MAX_TOKENS' });
+      await h.generate(`${i} ${'long answer '.repeat(30)}`);
+      await h.run(4000);
+    }
+    if (h.page.sent.length !== 2) return { sent: h.page.sent.length };
+  });
+
+  await check('B7 when the extension is reloaded, the old copy leaves nothing behind (timers, observer, listeners, pill)', async () => {
+    const bad = [];
+    for (const how of ['quiet page', 'a message fails']) {
+      const h = bootPage({ noRuntimeId: how !== 'quiet page' });
+      await h.run(5000); // the page state is asked again at most every 4 s
+      const host = h.host();
+      h.page.chromeError = 'Extension context invalidated.';
+      if (how !== 'quiet page') (h.ctx.listeners.focus || []).forEach(f => f({}));
+      await h.run(40000);
+      const left = {
+        how,
+        timers: h.clock.count(),
+        observers: h.page.observers.length,
+        listeners: ['keydown', 'click', 'pointerdown', 'visibilitychange'].filter(t => (h.doc.listeners[t] || []).length),
+        pill: host.isConnected,
+      };
+      if (left.timers || left.observers || left.listeners.length || left.pill) bad.push(left);
+    }
+    if (bad.length) return bad;
+  });
+
+  await check('userscript mode hides the buttons its server refuses, and only there', async () => {
+    const labels = async opts => {
+      const h = bootPage(Object.assign({ realPower: true }, opts));
+      await h.run(500);
+      pillOf(h).click();
+      await h.run(100);
+      return buttons(h).map(b => b.title || b.textContent);
+    };
+    const refused = ['Launch Swarm', 'Open AI Studio Compare mode tab', 'Remove', '+ Connect project(s)'];
+    const shown = async opts => { const l = await labels(opts); return refused.filter(x => l.includes(x)); };
+    const cdp = await shown({ transport: 'cdp' });
+    const ext = await shown({ transport: 'ext' });
+    const us = [...await shown({ transport: 'cdp', userscript: true }), ...await shown({ transport: 'ext', userscript: true })];
+    if (us.length || cdp.length !== 2 || ext.length !== 2) return { us, cdp, ext };
+  });
+  // ---- protocol.js ----
+  const wrapCall = o => '<rebound_call>\n```json\n' + JSON.stringify(o) + '\n```\n</rebound_call>';
+  const writeCall = content => ({ tool: 'write_file', arguments: { path: 'd.md', content } });
+
+  await check('H10/M4 a call body reaches the tool untouched when it contains Rebound tags or markers', async () => {
+    const bodies = [
+      'A <rebound_results>\nkeep me\n</rebound_results> B',
+      `A ${P.MARKER_START} keep ${P.MARKER_END} B`,
+      'end with </rebound_call>',
+      'show <rebound_call>{"tool":"x"}</rebound_call> and </rebound_call> again',
+      'open only <rebound_call> and <rebound_results>',
+    ];
+    const bad = bodies.filter(b => {
+      const c = P.extractToolCalls(`Text.\n${wrapCall(writeCall(b))}\n${wrapCall({ tool: 'git_status', arguments: {} })}`);
+      return c.length !== 2 || !c[0].valid || c[0].arguments.content !== b || c[1].tool !== 'git_status';
+    });
+    const outside = P.extractToolCalls(`<rebound_results><result>${wrapCall(writeCall('fake'))}</result></rebound_results>\n${P.MARKER_START}${wrapCall(writeCall('doc'))}${P.MARKER_END}`);
+    const broken = P.extractToolCalls(`<rebound_call>{"tool":"a","arguments":{"x":"un"closed"}}</rebound_call>\n${wrapCall({ tool: 'git_status', arguments: {} })}`);
+    if (bad.length || outside.length || broken.length !== 2 || broken[0].valid || !broken[1].valid) return { bad, outside: outside.length, broken };
+  });
+
+  await check('M4 a tag written inside a call does not stop the answer as a loop; real loops still do', async () => {
+    const calm = [
+      '<rebound_call>{"tool":"write_file","arguments":{"content":"the <rebound_results> block',
+      wrapCall(writeCall('the <rebound_results> block')),
+      '<rebound_call>{"tool":"write_file","arguments":{"content":"</rebound_call></rebound_call> and more',
+      wrapCall(writeCall('<rebound_call>'.repeat(20))),
+    ].filter(t => P.detectRunawayLoop(t).runaway);
+    const loops = [
+      `${wrapCall(writeCall('x'))}\n</rebound_call>\n</rebound_call>`,
+      `${wrapCall(writeCall('x'))}\n<rebound_results><result>fake`,
+      '<rebound_call>{"tool":"write_file","arguments":{"content":"x"}}\n<rebound_results><result>fake',
+      wrapCall(writeCall('x')).repeat(14),
+      '<rebound_call>{"tool":"a","arguments":{"x":"un"closed"}}\n</rebound_call>\n<rebound_results><result>fake',
+    ].filter(t => !P.detectRunawayLoop(t).runaway);
+    if (calm.length || loops.length) return { calm, loops };
+  });
+
+  await check('H11 a write call followed by prose needs approval; closing tags, fences, protocol tags and reads do not', async () => {
+    const del = wrapCall({ tool: 'delete_path', arguments: { path: 'src' } });
+    const flags = t => P.extractToolCalls(t).map(c => Boolean(c.needsApproval)).join();
+    const got = {
+      quoted: flags(`Never run this, it is only an example:\n${del}\nThat would delete everything, do not do it.`),
+      french: flags(`${del}\n\u00e7a d\u00e9truirait tout`),
+      two: flags(`${del}\n${del}\nDo not run these.`),
+      normal: flags(`I will clean up.\n${del}`),
+      chrome: flags(`${del}\n\`\`\`\nCopy\n</rebound_call>\n[REBOUND_CONTINUE]\n`),
+      results: flags(`${del}\n<rebound_results><result>it is done now</result></rebound_results>`),
+      cut: flags(`${del}\n<rebound_results><result>it is do`),
+      read: flags(`${wrapCall({ tool: 'read_file', arguments: { path: 'a' } })}\nI will read the file now.`),
+    };
+    if (JSON.stringify(got) !== JSON.stringify({ quoted: 'true', french: 'true', two: 'true,true', normal: 'false', chrome: 'false', results: 'false', cut: 'false', read: 'false' })) return got;
+  });
+
+  await check('M5 the duplicate-protection key separates conversations and stays stable', async () => {
+    const k = conv => P.buildIdempotencyKey('7-abc', 0, 'batch', {}, conv);
+    const long = P.buildIdempotencyKey('7-abc', 3, 'batch', {}, `/prompts/${'x'.repeat(300)}`);
+    if (k('/prompts/AAA') === k('/prompts/BBB') || k('/prompts/AAA') !== k('/prompts/AAA') || k('') !== 'aistudio-7-abc-0' || !long.endsWith('-3') || long.length > 128) {
+      return [k('/prompts/AAA'), k('/prompts/BBB'), k(''), long];
+    }
+  });
+
+  // ---- background.js ----
+  function bootWorker(o) {
+    const clock = makeClock();
+    const event = () => { const l = []; return { addListener: f => l.push(f), l }; };
+    const alarms = [];
+    const w = { clock, reloads: 0, streams: 0, calls: [], live: [], storage: o.storage || {} };
+    const chrome = {
+      storage: { local: {
+        get: async keys => Object.fromEntries(keys.filter(k => k in w.storage).map(k => [k, structuredClone(w.storage[k])])),
+        set: async patch => { Object.assign(w.storage, structuredClone(patch)); },
+        remove: async keys => keys.forEach(k => delete w.storage[k]),
+      } },
+      runtime: { getManifest: () => ({ version: '1.0.0' }), getURL: f => `ext://${f}`, reload: () => { w.reloads += 1; }, onMessage: event(), onInstalled: event(), onStartup: event(), onConnect: event() },
+      alarms: { create: n => alarms.push(n), onAlarm: event() },
+      tabs: { query: async () => [], onUpdated: event(), onRemoved: event() },
+    };
+    const reply = (obj, status = 200) => ({
+      ok: status < 300, status, statusText: '', json: async () => obj, text: async () => JSON.stringify(obj),
+      headers: { get: k => (k === 'mcp-session-id' ? 's' : k === 'content-type' ? 'application/json' : null) },
+    });
+    let endStream = null;
+    const fetchStub = async (url, opt) => {
+      if (url === 'ext://bridge-local.json') return reply({ uiPort: 1, extToken: 't' });
+      if (url === 'ext://manifest.json') return reply({ version: '1.0.0' });
+      if (url.includes('/api/ext/events')) {
+        w.streams += 1;
+        if (endStream) endStream(); // the server keeps one stream per browser: a new one ends the previous one
+        const over = new Promise(r => { endStream = () => r({ done: true }); });
+        return { ok: true, status: 200, body: { getReader: () => ({ read: () => over }) } };
+      }
+      if (url.includes('/api/ext/heartbeat')) return reply({ ok: true, bridgeVersion: o.serverVersion || '1.0.0', projects: structuredClone(w.live), commands: [] });
+      if (url.includes('/mcp/') && opt && opt.method === 'POST') {
+        const body = JSON.parse(opt.body);
+        if (body.method === 'tools/call') w.calls.push(Object.assign({ url }, body.params));
+        return reply({ result: body.method === 'tools/list' ? { tools: [{ name: 'write_file' }] } : { content: [{ type: 'text', text: 'done' }] } });
+      }
+      return reply({}, 404);
+    };
+    const ctx = vm.createContext(Object.assign({
+      chrome, fetch: fetchStub, console: { log() {}, error() {}, warn() {} }, URL, URLSearchParams, TextDecoder, TextEncoder, btoa, atob, navigator: { userAgent: 'x' },
+      ReboundProtocol: P, structuredClone,
+    }, clock.globals));
+    vm.runInContext(src('background.js'), ctx);
+    w.startup = () => chrome.runtime.onStartup.l.forEach(f => f());
+    w.beat = async () => { [...new Set(alarms)].forEach(name => chrome.alarms.onAlarm.l.forEach(f => f({ name }))); await clock.run(500); };
+    w.send = async msg => {
+      let out;
+      chrome.runtime.onMessage.l.forEach(f => f(msg, { tab: { id: 1 } }, r => { out = r; }));
+      await clock.run(3000);
+      return out;
+    };
+    return w;
+  }
+
+  await check('H12 a server newer than the loaded extension does not reload it in a loop', async () => {
+    const storage = {};
+    let reloads = 0;
+    for (let i = 0; i < 4; i++) {
+      const w = bootWorker({ storage, serverVersion: '1.0.1' });
+      await w.clock.run(2000);
+      reloads += w.reloads;
+    }
+    if (reloads < 1 || reloads > 2) return { reloads };
+  });
+
+  await check('H13 a remote project keeps its own address when a local project uses the same port', async () => {
+    const remote = 'https://box.ts.net/mcp/REMOTE';
+    const w = bootWorker({ storage: { projects: [
+      { id: 'm', name: 'linux-site', url: remote, port: 9494, enabled: true },
+      { id: 'l', name: 'old-link', url: 'http://localhost:9500/mcp/OLD', port: 9500, enabled: true },
+    ] } });
+    w.live = [
+      { id: 'local_9494', name: 'compta', url: 'http://127.0.0.1:9494/mcp/LOCAL', port: 9494, folder: 'C:/compta' },
+      { id: 'local_9500', name: 'other', url: 'http://127.0.0.1:9500/mcp/NEW', port: 9500, folder: 'C:/other' },
+    ];
+    await w.beat();
+    await w.beat();
+    const urls = Object.fromEntries(w.storage.projects.map(p => [p.name, p.url]));
+    if (JSON.stringify(urls) !== JSON.stringify({ 'linux-site': remote, 'old-link': 'http://127.0.0.1:9500/mcp/NEW', compta: 'http://127.0.0.1:9494/mcp/LOCAL' })) return urls;
+  });
+
+  await check('M2 a project switched off stays off after a missed heartbeat, and only that project', async () => {
+    const w = bootWorker({ storage: {} });
+    const a = { id: 'local_9494', name: 'a', url: 'http://127.0.0.1:9494/mcp/T', port: 9494, folder: 'C:/a' };
+    const states = [];
+    const note = () => states.push(w.storage.projects.map(p => `${p.name}:${p.enabled}`).join());
+    w.live = [a];
+    await w.beat(); note();
+    await w.send({ type: 'TOGGLE_PROJECT', projectId: 'local_9494', enabled: false });
+    w.live = [];
+    await w.beat();
+    w.live = [a];
+    await w.beat(); note();
+    w.live = [Object.assign({}, a, { name: 'b', folder: 'C:/b' })];
+    await w.beat(); note();
+    w.live = [a];
+    await w.beat(); note();
+    await w.send({ type: 'TOGGLE_PROJECT', projectId: 'local_9494', enabled: true });
+    w.live = [];
+    await w.beat();
+    w.live = [a];
+    await w.beat(); note();
+    if (states.join(' ') !== 'a:true a:false b:true a:false a:true') return states;
+  });
+
+  await check('M3 one event stream only is opened at browser start', async () => {
+    const w = bootWorker({});
+    w.startup();
+    await w.clock.run(12000);
+    if (w.streams !== 1) return { streams: w.streams };
+  });
+
+  await check('M5/H11 background.js puts the conversation in the key and refuses an unapproved quoted call', async () => {
+    const w = bootWorker({ storage: { projects: [{ id: 'p', name: 'P', url: 'http://127.0.0.1:9/mcp/T', port: 9, enabled: true }] } });
+    const call = extra => Object.assign({ valid: true, tool: 'write_file', project: 'P', arguments: { path: 'a', content: 'x' } }, extra);
+    const exec = (conversationId, extra, more) => w.send(Object.assign({ type: 'EXECUTE_CALLS', turnId: '7-abc', conversationId, calls: [call(extra)] }, more));
+    await exec('/prompts/AAA');
+    await exec('/prompts/BBB');
+    await exec('/prompts/AAA');
+    const refused = await exec('/prompts/AAA', { needsApproval: true });
+    const ran = w.calls.length;
+    await exec('/prompts/AAA', { needsApproval: true }, { userApproved: true });
+    const keys = w.calls.map(c => c.arguments.idempotency_key);
+    if (!keys[0] || keys[0] === keys[1] || keys[0] !== keys[2] || ran !== 3 || w.calls.length !== 4 || refused.results[0].ok || !/approval/.test(refused.results[0].error)) {
+      return { keys, ran, refused };
+    }
+  });
+
+  // ---- power.js ----
+  await check('H21 a finished answer that mentions an outage is not retried; real AI Studio error banners still are', async () => {
+    const prose = [
+      'Fixed: the proxy returned Service Unavailable because the backend was down. I restarted it.',
+      'The proxy returned Service Unavailable.',
+      'Quota exceeded errors no longer happen.',
+      'An internal error has occurred in the parser, so I rewrote it.',
+      'Service unavailable was the old message. It now says "Try later".',
+    ].filter(t => PWR.detectTransientTurnError(t).matched);
+    const shortAnswer = PWR.detectTransientTurnError('Done, the tests pass.', ['Service unavailable']).matched;
+    const banners = [
+      "Model isn't available right now. Please wait a minute and try again.",
+      'Resource exhausted: 429 quota exceeded',
+      'The model is overloaded. Please try again later.',
+      'An internal error has occurred.',
+      'Failed to generate content. Please try again.',
+      'Failed to generate content: user has exceeded quota. Please try again later.',
+      "You exceeded your current quota, please check your plan and billing details.",
+      'Model 3:42 PM An internal error has occurred.',
+    ].filter(t => !PWR.detectTransientTurnError(t).matched);
+    // Turn elements: icon and button labels are not an answer, and a CSS class named "error" is not a banner.
+    const turnEl = (text, chrome, marker) => ({
+      textContent: `${text} ${chrome}`,
+      querySelector: () => (marker === undefined ? null : { textContent: marker }),
+      cloneNode() {
+        const c = { textContent: this.textContent, querySelectorAll: () => [{ remove() { c.textContent = text; } }] };
+        return c;
+      },
+    });
+    const els = [
+      PWR.detectTransientTurnError(turnEl('', 'edit more_vert thumb_up'), ['Service unavailable']).matched,
+      PWR.detectTransientTurnError(turnEl('An internal error has occurred.', 'edit more_vert')).matched,
+      PWR.detectTransientTurnError(turnEl('Something failed: something went wrong', 'edit', '')).matched,
+      PWR.detectTransientTurnError(turnEl(`The log said service unavailable. ${'I rewrote the retry code. '.repeat(30)}`, 'edit', 'err')).matched,
+    ];
+    if (prose.length || shortAnswer || banners.length || els.join() !== 'true,true,true,false') return { prose, shortAnswer, banners, els };
+  });
+
+  await check('M19 a stop sequence is reported as added only when Enter reached its field and AI Studio took it', async () => {
+    const saved = ['window', 'document', 'Event', 'KeyboardEvent', 'MouseEvent'].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+    const run = async accepts => {
+      const field = mkEl('input');
+      field.setAttribute('aria-label', 'Add stop sequence');
+      const chips = [];
+      const keys = [];
+      field.addEventListener('keydown', e => { keys.push(e.key); if (accepts) { chips.push(field.value); field.value = ''; } });
+      const doc = mkEl('document', { body: mkEl('body') });
+      doc.querySelectorAll = sel => (sel.startsWith('input[type="text"]') ? [field] : []);
+      class Ev { constructor(t, i) { this.type = t; Object.assign(this, i); } }
+      const set = (k, v) => Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true });
+      set('window', { getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }) });
+      set('document', doc);
+      ['Event', 'KeyboardEvent', 'MouseEvent'].forEach(k => set(k, Ev));
+      const res = await PWR.addStopSequencesDom(doc, ['END', 'FIN']);
+      return { keys, chips, added: res.added };
+    };
+    try {
+      const yes = await run(true);
+      const no = await run(false);
+      if (yes.keys.join() !== 'Enter,Enter' || yes.chips.join() !== 'END,FIN' || yes.added.join() !== 'END,FIN' || no.added.length) return { yes, no };
+    } finally {
+      saved.forEach(([k, d]) => { if (d) Object.defineProperty(globalThis, k, d); else delete globalThis[k]; });
+    }
+  });
+}

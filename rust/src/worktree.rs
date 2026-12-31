@@ -7,15 +7,14 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::config::{display_path, easy_mcp_home};
-use crate::security::sha256_hex;
+use crate::config::{current_rules_for_project, display_path};
+use crate::security::{run_host_git, sha256_hex};
 
 pub const WORKTREES_DIR_NAME: &str = ".rebound-worktrees";
 
@@ -48,40 +47,9 @@ pub struct WorktreeManager {
     entries: HashMap<String, SessionWorktree>,
 }
 
-fn run_git_plain(repo: &Path, args: &[&str]) -> Result<String> {
-    let mut cmd = Command::new("git");
-    let no_hooks = easy_mcp_home().join("sans-hooks");
-    let _ = fs::create_dir_all(&no_hooks);
-    let no_hooks_arg = format!("core.hooksPath={}", no_hooks.display());
-    cmd.current_dir(repo).args([
-        "--no-pager",
-        "-c",
-        "core.pager=cat",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        &no_hooks_arg,
-        "-c",
-        "commit.gpgsign=false",
-    ]);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let out = cmd.args(args).output().context("failed to execute git")?;
-    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let err = String::from_utf8_lossy(&out.stderr);
-    if !err.trim().is_empty() {
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        text.push_str(err.trim_end());
-    }
-    if !out.status.success() {
-        bail!("git {} failed: {}", args.join(" "), text.trim());
-    }
-    Ok(text.trim_end().to_string())
+/// Runs git in `cwd`, the repository `base_root` or one of its worktrees, under the rules of `base_root`.
+fn run_git_plain(base_root: &Path, cwd: &Path, args: &[&str]) -> Result<String> {
+    run_host_git(cwd, args, current_rules_for_project(base_root).allow_unsafe_host_git)
 }
 
 pub fn sandbox_dir_for(base_sandbox_dir: &str, slug: &str) -> String {
@@ -198,28 +166,83 @@ fn rewrite_worktree_gitfile_relative(base_root: &Path, worktree_path: &Path) -> 
     Ok(())
 }
 
-fn worktree_is_dirty(wt_path: &Path) -> bool {
-    run_git_plain(wt_path, &["status", "--porcelain"])
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(true)
+/// Folders that a tool rebuilds by itself: losing them with the worktree costs nothing.
+fn is_rebuildable(path: &str) -> bool {
+    path.trim_end_matches('/').split('/').any(|seg| {
+        matches!(
+            seg,
+            "node_modules" | "target" | "__pycache__" | "venv" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache"
+                | ".next" | ".nuxt" | ".turbo" | ".gradle" | ".tox" | ".parcel-cache" | ".svelte-kit" | ".DS_Store"
+        ) || seg.starts_with(".venv")
+    })
 }
 
-fn branch_commits_ahead(base_root: &Path, branch: &str) -> u64 {
-    let range = format!("HEAD..{branch}");
-    run_git_plain(base_root, &["rev-list", "--count", &range])
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0)
+/// Files that exist nowhere else: uncommitted changes, and files git ignores that no tool rebuilds.
+fn unsaved_files(base_root: &Path, wt_path: &Path) -> Result<Option<&'static str>> {
+    let status = run_git_plain(base_root, wt_path, &["status", "--porcelain", "--ignored", "-z"])?;
+    let mut ignored = false;
+    for entry in status.split('\0').filter(|e| !e.trim().is_empty()) {
+        match entry.strip_prefix("!! ") {
+            Some(path) => ignored |= !is_rebuildable(path),
+            None => return Ok(Some("uncommitted changes")),
+        }
+    }
+    Ok(ignored.then_some("files ignored by git"))
 }
 
-fn branch_exists(base_root: &Path, branch: &str) -> bool {
+fn branch_commits_ahead(base_root: &Path, branch: &str) -> Result<u64> {
+    if !branch_exists(base_root, branch)? {
+        return Ok(0);
+    }
+    let range = format!("HEAD..refs/heads/{branch}");
+    run_git_plain(base_root, base_root, &["rev-list", "--count", &range])?.trim().parse().context("unexpected git answer")
+}
+
+/// Commits the worktree is on that no branch or tag holds (detached `HEAD`).
+fn loose_commits(base_root: &Path, wt_path: &Path) -> Result<u64> {
+    let args = ["rev-list", "--count", "HEAD", "--not", "--branches", "--tags", "--remotes"];
+    run_git_plain(base_root, wt_path, &args)?.trim().parse().context("unexpected git answer")
+}
+
+fn branch_exists(base_root: &Path, branch: &str) -> Result<bool> {
     let ref_name = format!("refs/heads/{branch}");
-    run_git_plain(base_root, &["show-ref", "--verify", "--quiet", &ref_name]).is_ok()
+    let found = run_git_plain(base_root, base_root, &["for-each-ref", "--format=%(refname)", &ref_name])?;
+    Ok(found.lines().any(|l| l == ref_name))
 }
 
-fn repo_has_head(base_root: &Path) -> bool {
-    base_root.join(".git").is_dir()
-        && run_git_plain(base_root, &["rev-parse", "--verify", "HEAD"]).is_ok()
+fn repo_has_head(base_root: &Path) -> Result<bool> {
+    if !base_root.join(".git").is_dir() {
+        return Ok(false);
+    }
+    // A repository git refuses is an error to show; one without a commit yet simply has no HEAD.
+    run_git_plain(base_root, base_root, &["rev-parse", "--git-dir"])?;
+    Ok(run_git_plain(base_root, base_root, &["rev-parse", "--verify", "HEAD"]).is_ok())
+}
+
+/// Why removing this worktree would lose work; empty when nothing would. In doubt, there is a reason to keep it.
+fn reason_to_keep(entry: &SessionWorktree) -> String {
+    let base = &entry.base_root;
+    let mut reasons = Vec::new();
+    let mut commits = 0;
+    if entry.worktree_path.is_dir() {
+        match unsaved_files(base, &entry.worktree_path) {
+            Ok(Some(what)) => reasons.push(what.to_string()),
+            Ok(None) => {}
+            Err(e) => reasons.push(format!("git cannot tell what it holds: {e:#}")),
+        }
+        match loose_commits(base, &entry.worktree_path) {
+            Ok(n) => commits += n,
+            Err(e) => reasons.push(format!("git cannot count its commits: {e:#}")),
+        }
+    }
+    match branch_commits_ahead(base, &entry.branch) {
+        Ok(n) => commits += n,
+        Err(e) => reasons.push(format!("git cannot compare its branch: {e:#}")),
+    }
+    if commits > 0 {
+        reasons.push(format!("{commits} commit(s) ahead of HEAD"));
+    }
+    reasons.join(" and ")
 }
 
 impl WorktreeManager {
@@ -240,23 +263,24 @@ impl WorktreeManager {
         }
         let canon_base = fs::canonicalize(base_root).unwrap_or_else(|_| base_root.to_path_buf());
         // Always honor an explicit per-session worktree entered via manage_worktree, even if global isolation is off.
-        if let Some(existing) = self.entries.get(session_id) {
-            if existing.base_root == canon_base && existing.worktree_path.is_dir() {
+        if let Some(existing) = self.entries.get(session_id).filter(|e| e.base_root == canon_base) {
+            if existing.worktree_path.is_dir() {
                 return Ok(Some(existing.clone()));
             }
+            // Never fall back to the main copy in silence: the session believes it is isolated.
+            if !self.enabled || existing.slug != session_slug(session_id) {
+                bail!(
+                    "The worktree '{}' of this session is gone ({}). Call manage_worktree(action=\"enter\", name=\"{}\") to recreate it, or manage_worktree(action=\"leave\") to work in the main copy.",
+                    existing.slug,
+                    display_path(&existing.worktree_path),
+                    existing.slug
+                );
+            }
         }
-        if !self.enabled {
+        if !self.enabled || !repo_has_head(&canon_base)? {
             return Ok(None);
         }
-        self.create_or_attach_worktree(&canon_base, session_id, None)
-            .map(Some)
-            .or_else(|e| {
-                if !repo_has_head(&canon_base) {
-                    Ok(None)
-                } else {
-                    Err(e)
-                }
-            })
+        self.create_or_attach_worktree(&canon_base, session_id, None).map(Some)
     }
 
     /// Explicitly enters (creates or reattaches by name) an isolated Git worktree for `session_id`,
@@ -280,7 +304,7 @@ impl WorktreeManager {
         session_id: &str,
         explicit_name: Option<&str>,
     ) -> Result<SessionWorktree> {
-        if !repo_has_head(canon_base) {
+        if !repo_has_head(canon_base)? {
             bail!("Project root is not a Git repository with an existing HEAD commit.");
         }
         let _ = ensure_git_info_exclude(canon_base);
@@ -299,29 +323,34 @@ impl WorktreeManager {
 
         if wt_path.join(".git").is_file() {
             // Reattach to existing managed worktree (e.g. after stateless client reconnect)
-            if let Ok(cur_branch) = run_git_plain(&wt_path, &["rev-parse", "--abbrev-ref", "HEAD"]) {
+            if let Ok(cur_branch) = run_git_plain(canon_base, &wt_path, &["rev-parse", "--abbrev-ref", "HEAD"]) {
                 if !cur_branch.is_empty() && cur_branch != "HEAD" {
                     branch = cur_branch;
                 }
             }
         } else {
+            let suffix = Utc::now().format("%H%M%S").to_string();
             if wt_path.exists() {
-                let _ = fs::remove_dir_all(&wt_path);
+                // Not a worktree: someone's files, set aside rather than erased.
+                let kept = container_dir.join(format!("{slug}-kept-{suffix}"));
+                fs::rename(&wt_path, &kept)
+                    .with_context(|| format!("{} is in the way and cannot be renamed", display_path(&wt_path)))?;
             }
             let wt_str = display_path(&wt_path);
-            if branch_exists(canon_base, &branch) {
-                if run_git_plain(canon_base, &["worktree", "add", "--force", &wt_str, &branch])
+            if branch_exists(canon_base, &branch)? {
+                if run_git_plain(canon_base, canon_base, &["worktree", "add", "--force", &wt_str, &branch])
                     .is_err()
                 {
-                    let suffix = Utc::now().format("%H%M%S").to_string();
                     branch = format!("{branch}-{suffix}");
                     run_git_plain(
+                        canon_base,
                         canon_base,
                         &["worktree", "add", "-b", &branch, &wt_str, "HEAD"],
                     )?;
                 }
             } else {
                 run_git_plain(
+                    canon_base,
                     canon_base,
                     &["worktree", "add", "-b", &branch, &wt_str, "HEAD"],
                 )?;
@@ -377,8 +406,8 @@ impl WorktreeManager {
             .filter(|e| e.base_root == canon_base)
             .map(|e| {
                 let exists = e.worktree_path.is_dir();
-                let dirty = exists && worktree_is_dirty(&e.worktree_path);
-                let ahead = branch_commits_ahead(&e.base_root, &e.branch);
+                let dirty = exists && !matches!(unsaved_files(&e.base_root, &e.worktree_path), Ok(None));
+                let ahead = branch_commits_ahead(&e.base_root, &e.branch).unwrap_or(0);
                 json!({
                     "sessionId": e.session_id,
                     "slug": e.slug,
@@ -404,45 +433,43 @@ impl WorktreeManager {
         let Some(entry) = self.entries.get(session_id).cloned() else {
             return Ok(None);
         };
-        let exists = entry.worktree_path.is_dir();
-        let dirty = exists && worktree_is_dirty(&entry.worktree_path);
-        let ahead = branch_commits_ahead(&entry.base_root, &entry.branch);
-
-        if !force && (dirty || ahead > 0) {
-            let reason = match (dirty, ahead > 0) {
-                (true, true) => format!("uncommitted changes and {ahead} commit(s) ahead of HEAD"),
-                (true, false) => "uncommitted changes".to_string(),
-                (false, true) => format!("{ahead} commit(s) ahead of HEAD"),
-                (false, false) => String::new(),
-            };
-            return Ok(Some(CleanupOutcome {
-                session_id: entry.session_id,
-                slug: entry.slug,
-                branch: entry.branch,
-                path: display_path(&entry.worktree_path),
-                removed: false,
-                branch_deleted: false,
-                preserved_reason: reason,
-            }));
+        let kept = |reason: String| CleanupOutcome {
+            session_id: entry.session_id.clone(),
+            slug: entry.slug.clone(),
+            branch: entry.branch.clone(),
+            path: display_path(&entry.worktree_path),
+            removed: false,
+            branch_deleted: false,
+            preserved_reason: reason,
+        };
+        let shared = self
+            .entries
+            .values()
+            .any(|e| e.session_id != entry.session_id && e.worktree_path == entry.worktree_path);
+        if shared {
+            self.entries.remove(session_id);
+            return Ok(Some(kept("still used by another session".to_string())));
+        }
+        let reason = reason_to_keep(&entry);
+        if !force && !reason.is_empty() {
+            return Ok(Some(kept(reason)));
         }
 
-        if exists {
+        let base = &entry.base_root;
+        if entry.worktree_path.is_dir() {
             let wt_str = display_path(&entry.worktree_path);
-            if run_git_plain(&entry.base_root, &["worktree", "remove", "--force", &wt_str]).is_err()
-            {
+            if run_git_plain(base, base, &["worktree", "remove", "--force", &wt_str]).is_err() {
                 let _ = fs::remove_dir_all(&entry.worktree_path);
-                let _ = run_git_plain(&entry.base_root, &["worktree", "prune"]);
+                let _ = run_git_plain(base, base, &["worktree", "prune"]);
             }
         } else {
-            let _ = run_git_plain(&entry.base_root, &["worktree", "prune"]);
+            let _ = run_git_plain(base, base, &["worktree", "prune"]);
         }
 
-        let should_delete_branch = delete_branch || (!dirty && ahead == 0);
-        let branch_deleted = if should_delete_branch && branch_exists(&entry.base_root, &entry.branch) {
-            run_git_plain(&entry.base_root, &["branch", "-D", &entry.branch]).is_ok()
-        } else {
-            false
-        };
+        // Only a branch made here goes away with its worktree: one the user checked out in it stays.
+        let should_delete_branch = delete_branch || (reason.is_empty() && entry.branch.starts_with("rebound/"));
+        let branch_deleted =
+            should_delete_branch && run_git_plain(base, base, &["branch", "-D", &entry.branch]).is_ok();
 
         // Remove the parent `.rebound-worktrees` folder if now empty
         let container_dir = entry.base_root.join(WORKTREES_DIR_NAME);
@@ -490,12 +517,12 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        run_git_plain(&dir, &["init"]).unwrap();
-        run_git_plain(&dir, &["config", "user.name", "Test"]).unwrap();
-        run_git_plain(&dir, &["config", "user.email", "test@example.com"]).unwrap();
+        run_git_plain(&dir, &dir, &["init"]).unwrap();
+        run_git_plain(&dir, &dir, &["config", "user.name", "Test"]).unwrap();
+        run_git_plain(&dir, &dir, &["config", "user.email", "test@example.com"]).unwrap();
         fs::write(dir.join("app.txt"), "base\n").unwrap();
-        run_git_plain(&dir, &["add", "."]).unwrap();
-        run_git_plain(&dir, &["commit", "-m", "initial"]).unwrap();
+        run_git_plain(&dir, &dir, &["add", "."]).unwrap();
+        run_git_plain(&dir, &dir, &["commit", "-m", "initial"]).unwrap();
         dir
     }
 
@@ -529,9 +556,9 @@ mod tests {
         assert_eq!(fs::read_to_string(wt_b.worktree_path.join("app.txt")).unwrap(), "from-B\n");
 
         // Git operations work inside relative-gitdir worktrees
-        run_git_plain(&wt_a.worktree_path, &["add", "app.txt"]).unwrap();
-        run_git_plain(&wt_a.worktree_path, &["commit", "-m", "commit A"]).unwrap();
-        assert_eq!(branch_commits_ahead(&repo, &wt_a.branch), 1);
+        run_git_plain(&wt_a.worktree_path, &wt_a.worktree_path, &["add", "app.txt"]).unwrap();
+        run_git_plain(&wt_a.worktree_path, &wt_a.worktree_path, &["commit", "-m", "commit A"]).unwrap();
+        assert_eq!(branch_commits_ahead(&repo, &wt_a.branch).unwrap(), 1);
 
         // Non-force cleanup preserves committed A and dirty B
         let res_a = mgr.cleanup_session("sess-alpha", false, false).unwrap().unwrap();

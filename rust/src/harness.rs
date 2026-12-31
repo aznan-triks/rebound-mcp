@@ -2,7 +2,6 @@
 //! atomic multi-file unified diff (`apply_patch`), and typed parameter validation for `run_task`.
 
 use std::collections::{HashMap, VecDeque};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -158,9 +157,10 @@ impl PlanStore {
     pub fn load_for_project(project_root: &Path) -> Self {
         let path = crate::history::hist_dir(project_root).join("plans.json");
         let mut plans = HashMap::new();
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(loaded) = serde_json::from_str::<HashMap<String, SessionPlan>>(&raw) {
-                plans = loaded;
+        if let Ok(raw) = crate::config::read_json_text(&path) {
+            match serde_json::from_str::<HashMap<String, SessionPlan>>(&raw) {
+                Ok(loaded) => plans = loaded,
+                Err(_) => crate::config::set_aside_damaged(&path),
             }
         }
         Self {
@@ -785,14 +785,20 @@ fn match_old_at(file_lines: &[String], pos: usize, expected: &[&str]) -> bool {
 }
 
 pub fn apply_hunks_to_text(original: &str, hunks: &[DiffHunk], label: &str) -> Result<String> {
-    let uses_crlf = original.contains("\r\n");
     let had_trailing_nl = original.ends_with('\n');
-    let norm = original.replace("\r\n", "\n");
-    let mut lines: Vec<String> = if norm.is_empty() {
-        Vec::new()
-    } else {
-        norm.lines().map(|s| s.to_string()).collect()
-    };
+    // Each line keeps its own ending, so a file that mixes them only changes where the patch does.
+    let mut lines: Vec<String> = Vec::new();
+    let mut ends: Vec<&str> = Vec::new();
+    for raw in original.split_inclusive('\n') {
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        let text = line.strip_suffix('\r').unwrap_or(line);
+        lines.push(text.to_string());
+        ends.push(if raw.ends_with("\r\n") { "\r\n" } else { "\n" });
+    }
+    if !had_trailing_nl && ends.len() > 1 {
+        // The last line has no ending of its own yet: should the patch add one, it follows the line above.
+        ends[lines.len() - 1] = ends[lines.len() - 2];
+    }
 
     let mut line_offset: isize = 0;
 
@@ -816,6 +822,8 @@ pub fn apply_hunks_to_text(original: &str, hunks: &[DiffHunk], label: &str) -> R
             } else {
                 ((hunk.old_start as isize - 1 + line_offset).max(0) as usize).min(lines.len())
             };
+            let end = ends.get(insert_at.saturating_sub(1)).copied().unwrap_or("\n");
+            ends.splice(insert_at..insert_at, vec![end; replacement.len()]);
             lines.splice(insert_at..insert_at, replacement.clone());
             line_offset += replacement.len() as isize;
             continue;
@@ -854,21 +862,36 @@ pub fn apply_hunks_to_text(original: &str, hunks: &[DiffHunk], label: &str) -> R
 
         let old_len = expected_old.len();
         let new_len = replacement.len();
+        let mut new_ends = Vec::with_capacity(new_len);
+        let mut old_line = pos;
+        for (op, _) in &hunk.lines {
+            match op {
+                ' ' => {
+                    new_ends.push(ends[old_line]);
+                    old_line += 1;
+                }
+                '-' => old_line += 1,
+                '+' => new_ends.push(ends[if old_line > pos { old_line - 1 } else { pos }]),
+                _ => {}
+            }
+        }
+        ends.splice(pos..pos + old_len, new_ends);
         lines.splice(pos..pos + old_len, replacement);
         line_offset += new_len as isize - old_len as isize;
     }
 
-    let sep = if uses_crlf { "\r\n" } else { "\n" };
-    let mut joined = lines.join(sep);
-    if !lines.is_empty() && (had_trailing_nl || original.is_empty()) {
-        joined.push_str(sep);
+    if !had_trailing_nl && !original.is_empty() {
+        if let Some(last) = ends.last_mut() {
+            *last = "";
+        }
     }
-    Ok(joined)
+    Ok(lines.iter().zip(&ends).flat_map(|(line, end)| [line.as_str(), end]).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use crate::config::TaskParamSpec;
     use serde_json::json;
 

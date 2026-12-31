@@ -140,16 +140,14 @@ pub(super) async fn handle_ui_update_stage(state: &UiState) -> Response {
 }
 
 pub(super) async fn stop_running_permanents_for_update(state: &UiState) -> Vec<String> {
-    let running_ports: std::collections::HashSet<u16> = state
-        .list_instances()
-        .into_iter()
-        .map(|r| r.port)
-        .collect();
+    let running = state.list_instances();
     let mut stopped_ids = Vec::new();
     for inst in load_permanent_instances() {
-        if running_ports.contains(&inst.port) {
+        if running.iter().any(|r| runs_here(r, &inst)) {
             stopped_ids.push(inst.id.clone());
-            let _ = stop_permanent_by_port(state, inst.port, &inst.slug).await;
+            if let Err(e) = stop_permanent(state, &inst, &inst.slug).await {
+                append_supervisor_log(&format!("Update: {e}"));
+            }
         }
     }
     stopped_ids

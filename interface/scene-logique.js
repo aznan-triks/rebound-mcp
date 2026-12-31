@@ -270,6 +270,18 @@
       debut: e.debut || 0, fin: e.fin || 0, plus: 0, moins: 0, etat: 'r'
     };
   }
+  // A file read again: new content always comes with its own window, never under the line numbers of the previous one.
+  function majEntreeLecture(entree, e) {
+    if (entree.etat === 'r') {
+      const { lignesHtml, winDebut, winFin, totalLignes, hasPrev, hasMore } = entreeLecture(e) || {};
+      if (lignesHtml) Object.assign(entree, { lignesHtml, winDebut, winFin, totalLignes, hasPrev, hasMore });
+      if (e.contenu !== undefined) entree.apres = e.contenu;
+    }
+    if (e.debut) {
+      entree.debut = e.debut;
+      entree.fin = e.fin || 0;
+    }
+  }
   // Approximate characters held by one timeline entry.
   function poidsEntree(x) {
     if (!x) return 0;
@@ -318,6 +330,6 @@
     return changements.filter(c => c.id >= id && !c.annule).map(c => c.id).sort((a, b) => b - a);
   }
 
-  const api = { peutPorterContenu, entreeLecture, allegerFrise, pasSuivant, annulablesDepuis, diffLignes, fenetre, surligner, echappe, choisirEntree, reperes, choisirFilm, opType, opText, diffIntraLigne, marquerPlagesHtml, enrichirOpsDiffIntra, peutAnimer, dureeCurseur, SEUILS_RATTRAPAGE };
+  const api = { peutPorterContenu, entreeLecture, majEntreeLecture, allegerFrise, pasSuivant, annulablesDepuis, diffLignes, fenetre, surligner, echappe, choisirEntree, reperes, choisirFilm, opType, opText, diffIntraLigne, marquerPlagesHtml, enrichirOpsDiffIntra, peutAnimer, dureeCurseur, SEUILS_RATTRAPAGE };
   if (typeof module !== 'undefined') module.exports = api; else racine.SceneLogique = api;
 })(this);

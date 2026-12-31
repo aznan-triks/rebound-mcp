@@ -279,7 +279,17 @@ enum SandboxAction {
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    if let Some(Commands::Serve { token, .. }) = &mut cli.command {
+        if let Ok(t) = std::env::var("EASY_MCP_TOKEN") {
+            if token.is_none() && !t.trim().is_empty() {
+                *token = Some(t);
+            }
+            // Commands started by the server must not inherit the token.
+            // SAFETY: first statement of `main`, no other thread exists yet.
+            unsafe { std::env::remove_var("EASY_MCP_TOKEN") };
+        }
+    }
     if let Some(prev_pid) = cli.wait_pid {
         updater::wait_for_pid_exit(prev_pid, std::time::Duration::from_secs(12));
     }

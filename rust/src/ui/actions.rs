@@ -71,11 +71,13 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
         "garder" => {
             let until = Local::now() + chrono::Duration::hours(1);
             let data = json!({ "garderJusqua": until.format("%Y-%m-%dT%H:%M:%S").to_string() });
-            let _ = write_atomic(
+            if let Err(e) = write_atomic(
                 &supervisor_state_file(),
                 serde_json::to_string(&data).unwrap().as_bytes(),
                 false,
-            );
+            ) {
+                return save_failed(e);
+            }
             Json(json!({
                 "ok": true,
                 "message": state.t("srv.act.kept", &[("time", until.format("%H:%M").to_string())])
@@ -84,17 +86,19 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
         }
         "lien" => {
             let port = b.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
-            let Some(inst) = state.pick_exact_or_first(port) else {
+            let Some(inst) = state.pick_instance(port) else {
                 return Json(json!({ "ok": false, "message": state.t("srv.err.mcp_not_running", &[]) })).into_response();
             };
             let matching_perm = load_permanent_instances()
                 .into_iter()
-                .find(|p| p.port == inst.port);
+                .find(|p| runs_here(&inst, p));
             let slug = matching_perm.as_ref().map(|p| p.slug.as_str());
             let tok = matching_perm.as_ref().map(|p| p.token.as_str());
             match resolve_verified_mcp_link(state, &inst, slug, tok).await {
                 Ok((link, _)) => {
-                    copy_to_clipboard(&link);
+                    if !copy_to_clipboard(&link) {
+                        return Json(json!({ "ok": false, "message": state.t("nat.rs.clip_err", &[]) })).into_response();
+                    }
                     Json(json!({ "ok": true, "message": state.t("srv.act.link_copied", &[]) })).into_response()
                 }
                 Err(reason) => Json(json!({ "ok": false, "message": reason })).into_response(),
@@ -108,16 +112,16 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
             if inst.sandbox {
                 return Json(json!({ "ok": false, "message": state.t("srv.err.use_stop_sandbox", &[]) })).into_response();
             }
-            match state.call_mcp_admin("shutdown", Some(json!({})), inst.port).await {
-                Ok(_) => {
+            match shutdown_and_wait(state, &inst).await {
+                Ok(()) => {
                     // Clean up Tailscale Funnel path if this port belongs to a permanent project.
-                    if let Some(perm) = load_permanent_instances().into_iter().find(|p| p.port == inst.port) {
+                    if let Some(perm) = load_permanent_instances().into_iter().find(|p| runs_here(&inst, p)) {
                         let slug_owned = perm.slug;
                         tokio::task::spawn_blocking(move || remove_funnel_path(&slug_owned));
                     }
                     Json(json!({ "ok": true, "message": state.t("srv.act.instance_stopped", &[("port", inst.port.to_string())]) })).into_response()
                 }
-                Err(e) => Json(json!({ "ok": false, "message": e.to_string() })).into_response(),
+                Err(e) => Json(json!({ "ok": false, "message": e })).into_response(),
             }
         }
         "simple" => {
@@ -174,10 +178,13 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                         cmd.creation_flags(0x0800_0000);
                     }
                     crate::debug_log::info("ui.action", format!("simple start port={port} dir={dir} exe={}", exe.display()));
-                    if let Err(e) = cmd.spawn() {
-                        let msg = format!("spawn failed ({}): {e}", exe.display());
-                        crate::debug_log::error("ui.action", &msg);
-                        return Json(json!({ "ok": false, "message": msg })).into_response();
+                    match cmd.spawn() {
+                        Ok(child) => crate::platform::reap(Ok(child)),
+                        Err(e) => {
+                            let msg = format!("spawn failed ({}): {e}", exe.display());
+                            crate::debug_log::error("ui.action", &msg);
+                            return Json(json!({ "ok": false, "message": msg })).into_response();
+                        }
                     }
                     add_recent_project(dir);
                     Json(json!({ "ok": true, "message": state.t("srv.act.simple_started", &[("dir", dir.to_string())]) })).into_response()
@@ -189,7 +196,6 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
             }
         }
         "ajouter-permanente" => {
-            static PERM_MUTATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
             let raw_dir = b.get("dossier").and_then(|v| v.as_str()).unwrap_or("").trim().trim_matches('"');
             let dir_expanded = crate::config::expand_env_vars(raw_dir);
             let dir = dir_expanded.as_str();
@@ -209,7 +215,7 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
             let raw_slug = b.get("slug").and_then(|v| v.as_str()).unwrap_or("").trim();
             let autostart = b.get("autostart").and_then(|v| v.as_bool()).unwrap_or(true);
             let (inst, slug, port) = {
-                let _guard = PERM_MUTATION_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+                let _guard = PERM_LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 let mut list = load_permanent_instances();
                 if list.iter().any(|i| i.folder.eq_ignore_ascii_case(&canon)) {
                     return Json(json!({
@@ -271,7 +277,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
             let Some(inst) = list.into_iter().find(|i| i.id == id) else {
                 return Json(json!({ "ok": false, "message": state.t("srv.err.perm_not_found", &[]) })).into_response();
             };
-            let _ = stop_permanent_by_port(state, inst.port, &inst.slug).await;
+            if let Err(e) = stop_permanent(state, &inst, &inst.slug).await {
+                return Json(json!({ "ok": false, "message": e })).into_response();
+            }
             Json(json!({ "ok": true, "message": state.t("srv.act.perm_stopped", &[("slug", inst.slug)]) })).into_response()
         }
         "redemarrer-permanente" => {
@@ -283,8 +291,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
             if !Path::new(&inst.folder).is_dir() {
                 return Json(json!({ "ok": false, "message": state.t("srv.err.folder_missing", &[]) })).into_response();
             }
-            let _ = stop_permanent_by_port(state, inst.port, &inst.slug).await;
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            if let Err(e) = stop_permanent(state, &inst, &inst.slug).await {
+                return Json(json!({ "ok": false, "message": e })).into_response();
+            }
             match start_permanent_instance(state, &inst).await {
                 Ok(()) => Json(json!({ "ok": true, "message": state.t("srv.act.perm_restarted", &[("slug", inst.slug)]) })).into_response(),
                 Err(err) => Json(json!({ "ok": false, "message": err })).into_response(),
@@ -296,29 +305,35 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
             if raw_slug.is_empty() {
                 return Json(json!({ "ok": false, "message": state.t("srv.err.slug_empty", &[]) })).into_response();
             }
-            let mut list = load_permanent_instances();
-            let Some(pos) = list.iter().position(|i| i.id == id) else {
-                return Json(json!({ "ok": false, "message": state.t("srv.err.perm_not_found", &[]) })).into_response();
-            };
             let new_slug = slugify_folder(raw_slug);
-            if list.iter().enumerate().any(|(idx, i)| idx != pos && i.slug.eq_ignore_ascii_case(&new_slug)) {
-                return Json(json!({ "ok": false, "message": state.t("srv.err.slug_taken", &[("slug", new_slug)]) })).into_response();
-            }
-            let old_slug = list[pos].slug.clone();
-            if old_slug == new_slug {
-                return Json(json!({ "ok": true, "slug": new_slug, "restarted": false, "message": state.t("srv.act.perm_renamed", &[("slug", list[pos].slug.clone())]) })).into_response();
-            }
-            list[pos].slug = new_slug.clone();
-            let updated = list[pos].clone();
-            if let Err(e) = save_permanent_instances(&list) {
-                return Json(json!({ "ok": false, "message": e.to_string() })).into_response();
-            }
+            let (old_slug, updated) = {
+                let _guard = PERM_LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let mut list = load_permanent_instances();
+                let Some(pos) = list.iter().position(|i| i.id == id) else {
+                    return Json(json!({ "ok": false, "message": state.t("srv.err.perm_not_found", &[]) })).into_response();
+                };
+                if list.iter().enumerate().any(|(idx, i)| idx != pos && i.slug.eq_ignore_ascii_case(&new_slug)) {
+                    return Json(json!({ "ok": false, "message": state.t("srv.err.slug_taken", &[("slug", new_slug)]) })).into_response();
+                }
+                let old_slug = list[pos].slug.clone();
+                if old_slug == new_slug {
+                    return Json(json!({ "ok": true, "slug": new_slug, "restarted": false, "message": state.t("srv.act.perm_renamed", &[("slug", old_slug)]) })).into_response();
+                }
+                list[pos].slug = new_slug.clone();
+                let updated = list[pos].clone();
+                if let Err(e) = save_permanent_instances(&list) {
+                    return Json(json!({ "ok": false, "message": e.to_string() })).into_response();
+                }
+                (old_slug, updated)
+            };
             let was_running = state.list_instances().iter().any(|r| r.port == updated.port);
             let mut restarted = false;
             if was_running {
-                let _ = stop_permanent_by_port(state, updated.port, &old_slug).await;
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                if let Err(err) = start_permanent_instance(state, &updated).await {
+                let relaunched = match stop_permanent(state, &updated, &old_slug).await {
+                    Ok(_) => start_permanent_instance(state, &updated).await,
+                    Err(e) => Err(e),
+                };
+                if let Err(err) = relaunched {
                     return Json(json!({ "ok": false, "slug": new_slug, "restarted": false, "message": err })).into_response();
                 }
                 restarted = true;
@@ -337,16 +352,22 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                 .get("supprimerConfig")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let mut list = load_permanent_instances();
-            let Some(pos) = list.iter().position(|i| i.id == id) else {
+            let Some(inst) = load_permanent_instances().into_iter().find(|i| i.id == id) else {
                 return Json(json!({ "ok": false, "message": state.t("srv.err.perm_not_found", &[]) })).into_response();
             };
-            let inst = list.remove(pos);
-            let _ = stop_permanent_by_port(state, inst.port, &inst.slug).await;
+            // Stays listed when it cannot be stopped: a hidden server would keep answering with its token.
+            if let Err(e) = stop_permanent(state, &inst, &inst.slug).await {
+                return Json(json!({ "ok": false, "message": e })).into_response();
+            }
             let _ = fs::remove_file(crate::config::activity_file(inst.port));
             let _ = fs::remove_file(crate::config::admin_file(inst.port));
-            if let Err(e) = save_permanent_instances(&list) {
-                return Json(json!({ "ok": false, "message": e.to_string() })).into_response();
+            {
+                let _guard = PERM_LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let mut list = load_permanent_instances();
+                list.retain(|i| i.id != inst.id);
+                if let Err(e) = save_permanent_instances(&list) {
+                    return Json(json!({ "ok": false, "message": e.to_string() })).into_response();
+                }
             }
             if purge_cfg {
                 if let Err(e) = crate::config::purge_project_config(Path::new(&inst.folder)) {
@@ -372,8 +393,8 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                 if prefs.get("selectedPort").and_then(|v| v.as_u64()) == Some(inst.port as u64) {
                     patch.insert("selectedPort".into(), Value::Null);
                 }
-                if !patch.is_empty() {
-                    state.set_ui_prefs_batch(patch);
+                if let Err(e) = state.set_ui_prefs_batch(patch) {
+                    return save_failed(e);
                 }
                 return Json(json!({
                     "ok": true,
@@ -391,6 +412,7 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
         }
         "basculer-autostart" => {
             let id = b.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let _guard = PERM_LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let mut list = load_permanent_instances();
             let Some(inst) = list.iter_mut().find(|i| i.id == id) else {
                 return Json(json!({ "ok": false, "message": state.t("srv.err.perm_not_found", &[]) })).into_response();
@@ -405,12 +427,11 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
         }
         "demarrer-toutes-permanentes" => {
             state.invalidate_instances_cache();
-            let running_ports: std::collections::HashSet<u16> =
-                state.list_instances().into_iter().map(|r| r.port).collect();
+            let running = state.list_instances();
             let mut started = 0usize;
             let mut errors: Vec<String> = Vec::new();
             for inst in load_permanent_instances() {
-                if running_ports.contains(&inst.port) || !Path::new(&inst.folder).is_dir() {
+                if running.iter().any(|r| runs_here(r, &inst)) || !Path::new(&inst.folder).is_dir() {
                     continue;
                 }
                 match start_permanent_instance(state, &inst).await {
@@ -435,12 +456,17 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
         }
         "arreter-toutes-permanentes" => {
             let mut stopped = 0usize;
+            let mut errors = Vec::new();
             for inst in load_permanent_instances() {
-                if stop_permanent_by_port(state, inst.port, &inst.slug).await {
-                    stopped += 1;
+                match stop_permanent(state, &inst, &inst.slug).await {
+                    Ok(true) => stopped += 1,
+                    Ok(false) => {}
+                    Err(e) => errors.push(e),
                 }
             }
-            Json(json!({ "ok": true, "message": state.t("srv.act.perm_all_stopped", &[("count", stopped.to_string())]) })).into_response()
+            let done = state.t("srv.act.perm_all_stopped", &[("count", stopped.to_string())]);
+            let message = std::iter::once(done).chain(errors.iter().cloned()).collect::<Vec<_>>().join(" ; ");
+            Json(json!({ "ok": errors.is_empty(), "message": message })).into_response()
         }
         "lien-permanente" => {
             let id = b.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -448,7 +474,7 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
             let Some(inst) = list.into_iter().find(|i| i.id == id) else {
                 return Json(json!({ "ok": false, "message": state.t("srv.err.perm_not_found", &[]) })).into_response();
             };
-            let Some(running_rec) = state.list_instances().into_iter().find(|r| r.port == inst.port) else {
+            let Some(running_rec) = state.list_instances().into_iter().find(|r| runs_here(r, &inst)) else {
                 return Json(json!({
                     "ok": false,
                     "message": state.t("srv.err.link_project_stopped", &[("slug", inst.slug)])
@@ -457,7 +483,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
             };
             match resolve_verified_mcp_link(state, &running_rec, Some(&inst.slug), Some(&inst.token)).await {
                 Ok((link, _)) => {
-                    copy_to_clipboard(&link);
+                    if !copy_to_clipboard(&link) {
+                        return Json(json!({ "ok": false, "message": state.t("nat.rs.clip_err", &[]) })).into_response();
+                    }
                     Json(json!({ "ok": true, "message": state.t("srv.act.perm_link_copied", &[("slug", inst.slug)]) })).into_response()
                 }
                 Err(reason) => Json(json!({ "ok": false, "message": reason })).into_response(),
@@ -675,7 +703,7 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
             let port = b.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
             let rel = b.get("chemin").and_then(|v| v.as_str()).unwrap_or("").trim();
             let root = state
-                .pick_exact_or_first(port)
+                .pick_instance(port)
                 .map(|r| r.project)
                 .unwrap_or_default();
             if root.is_empty() || rel.is_empty() {
@@ -695,8 +723,7 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
         }
         "reparer-tunnel" => {
             let target_id = b.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let running_ports: std::collections::HashSet<u16> =
-                state.list_instances().into_iter().map(|r| r.port).collect();
+            let running = state.list_instances();
             let mut repaired = 0usize;
             if std::env::var("EASY_MCP_NO_TS_BOUNCE").is_err() && has_any_active_funnel(state) {
                 if let Ok(Some(dns)) = ensure_tailscale_running(Duration::from_secs(10)).await {
@@ -708,14 +735,14 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                 if !target_id.is_empty() && inst.id != target_id {
                     continue;
                 }
-                if !running_ports.contains(&inst.port) {
+                if !running.iter().any(|r| runs_here(r, &inst)) {
                     continue;
                 }
                 let mode = effective_tunnel_mode_for_folder(&inst.folder);
                 if mode == "funnel" && cycle_funnel_path(inst.port, &inst.slug).await {
                     repaired += 1;
                     if !host.is_empty() {
-                        sync_served_public_url(state, inst.port, &format!("https://{host}/{}", inst.slug)).await;
+                        sync_served_public_url(state, inst.port, &crate::tunnel::funnel_public_url(&host, &inst.slug)).await;
                     }
                 } else if mode == "cloudflare" && !target_id.is_empty() {
                     repaired += refresh_cloudflare_instances_filtered(state, Some(inst.port)).await;
@@ -836,7 +863,7 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                 return Json(json!({ "ok": false, "message": "Empty program" })).into_response();
             }
             let mut cmd = crate::jobs::build_program_command(&program, &args);
-            cmd.stdin(Stdio::null());
+            cmd.stdin(Stdio::null()).kill_on_drop(true);
             if let Some(p) = project {
                 if Path::new(p).is_dir() {
                     cmd.current_dir(p);
@@ -877,7 +904,7 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                 "policy": policy,
             });
             if let Some(proj) = project {
-                let _ = crate::config::update_project_overrides(Path::new(proj), |m| {
+                if let Err(e) = crate::config::update_project_overrides(Path::new(proj), |m| {
                     let rules_val = m.entry("rules").or_insert_with(|| json!({}));
                     if let Some(rmap) = rules_val.as_object_mut() {
                         if let Some(tasks) = rmap.entry("tasks").or_insert_with(|| json!([])).as_array_mut() {
@@ -885,7 +912,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                             tasks.push(new_task);
                         }
                     }
-                });
+                }) {
+                    return save_failed(e);
+                }
             } else {
                 let mut cfg = load_config();
                 let rules_val = cfg.entry("rules").or_insert_with(|| json!({}));
@@ -900,7 +929,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                 if let Some(r) = cfg.get("rules") {
                     patch.insert("rules".into(), r.clone());
                 }
-                let _ = crate::config::save_config_patch(patch);
+                if let Err(e) = crate::config::save_config_patch(patch) {
+                    return save_failed(e);
+                }
             }
             Json(json!({ "ok": true, "recharger": true, "message": state.t("srv.act.task_added", &[("name", name)]) })).into_response()
         }
@@ -908,7 +939,7 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
             let name = b.get("tache").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
             let project = b.get("project").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
             if let Some(proj) = project {
-                let _ = crate::config::update_project_overrides(Path::new(proj), |m| {
+                if let Err(e) = crate::config::update_project_overrides(Path::new(proj), |m| {
                     let mut remove_tasks = false;
                     if let Some(tasks) = m.get_mut("rules").and_then(|r| r.get_mut("tasks")).and_then(|t| t.as_array_mut()) {
                         tasks.retain(|t| t.get("name").and_then(|x| x.as_str()) != Some(&name));
@@ -919,7 +950,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                             rmap.remove("tasks");
                         }
                     }
-                });
+                }) {
+                    return save_failed(e);
+                }
             } else {
                 let mut cfg = load_config();
                 if let Some(tasks) = cfg.get_mut("rules").and_then(|r| r.get_mut("tasks")).and_then(|t| t.as_array_mut()) {
@@ -929,7 +962,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                 if let Some(r) = cfg.get("rules") {
                     patch.insert("rules".into(), r.clone());
                 }
-                let _ = crate::config::save_config_patch(patch);
+                if let Err(e) = crate::config::save_config_patch(patch) {
+                    return save_failed(e);
+                }
             }
             Json(json!({ "ok": true, "recharger": true, "message": state.t("srv.act.task_removed", &[("name", name)]) })).into_response()
         }
@@ -980,7 +1015,7 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
             }
             let count = to_save.len();
             if let Some(proj) = project {
-                let _ = crate::config::update_project_overrides(Path::new(proj), |m| {
+                if let Err(e) = crate::config::update_project_overrides(Path::new(proj), |m| {
                     let ms = m.entry("mcpServers".to_string()).or_insert_with(|| Value::Object(Map::new()));
                     if !ms.is_object() {
                         *ms = Value::Object(Map::new());
@@ -990,7 +1025,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                             map.insert(name, val);
                         }
                     }
-                });
+                }) {
+                    return save_failed(e);
+                }
             } else {
                 let mut cfg = load_config();
                 let ms = cfg.entry("mcpServers".to_string()).or_insert_with(|| Value::Object(Map::new()));
@@ -1006,7 +1043,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                 if let Some(m) = cfg.get("mcpServers") {
                     patch.insert("mcpServers".into(), m.clone());
                 }
-                let _ = crate::config::save_config_patch(patch);
+                if let Err(e) = crate::config::save_config_patch(patch) {
+                    return save_failed(e);
+                }
             }
             Json(json!({
                 "ok": true,
@@ -1046,7 +1085,7 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                 }
             }
             if let Some(proj) = project {
-                let _ = crate::config::update_project_overrides(Path::new(proj), |m| {
+                if let Err(e) = crate::config::update_project_overrides(Path::new(proj), |m| {
                     let ms = m.entry("mcpServers".to_string()).or_insert_with(|| Value::Object(Map::new()));
                     if !ms.is_object() {
                         *ms = Value::Object(Map::new());
@@ -1056,7 +1095,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                             map.insert(name, val);
                         }
                     }
-                });
+                }) {
+                    return save_failed(e);
+                }
             } else {
                 let mut cfg = load_config();
                 let ms = cfg.entry("mcpServers".to_string()).or_insert_with(|| Value::Object(Map::new()));
@@ -1072,7 +1113,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                 if let Some(m) = cfg.get("mcpServers") {
                     patch.insert("mcpServers".into(), m.clone());
                 }
-                let _ = crate::config::save_config_patch(patch);
+                if let Err(e) = crate::config::save_config_patch(patch) {
+                    return save_failed(e);
+                }
             }
             Json(json!({
                 "ok": true,
@@ -1098,7 +1141,7 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
             let val = serde_json::to_value(&srv_cfg).unwrap_or_else(|_| json!({}));
             if let Some(proj) = project {
                 let nm = id.clone();
-                let _ = crate::config::update_project_overrides(Path::new(proj), |m| {
+                if let Err(e) = crate::config::update_project_overrides(Path::new(proj), |m| {
                     let ms = m.entry("mcpServers".to_string()).or_insert_with(|| Value::Object(Map::new()));
                     if !ms.is_object() {
                         *ms = Value::Object(Map::new());
@@ -1106,7 +1149,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                     if let Some(map) = ms.as_object_mut() {
                         map.insert(nm, val);
                     }
-                });
+                }) {
+                    return save_failed(e);
+                }
             } else {
                 let mut cfg = load_config();
                 let ms = cfg.entry("mcpServers".to_string()).or_insert_with(|| Value::Object(Map::new()));
@@ -1120,7 +1165,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                 if let Some(m) = cfg.get("mcpServers") {
                     patch.insert("mcpServers".into(), m.clone());
                 }
-                let _ = crate::config::save_config_patch(patch);
+                if let Err(e) = crate::config::save_config_patch(patch) {
+                    return save_failed(e);
+                }
             }
             Json(json!({
                 "ok": true,
@@ -1227,7 +1274,7 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
             let val = serde_json::to_value(&srv_cfg).unwrap_or_else(|_| json!({}));
             if let Some(proj) = project {
                 let nm = name.clone();
-                let _ = crate::config::update_project_overrides(Path::new(proj), |m| {
+                if let Err(e) = crate::config::update_project_overrides(Path::new(proj), |m| {
                     let ms = m.entry("mcpServers".to_string()).or_insert_with(|| Value::Object(Map::new()));
                     if !ms.is_object() {
                         *ms = Value::Object(Map::new());
@@ -1235,7 +1282,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                     if let Some(map) = ms.as_object_mut() {
                         map.insert(nm, val);
                     }
-                });
+                }) {
+                    return save_failed(e);
+                }
             } else {
                 let mut cfg = load_config();
                 let ms = cfg.entry("mcpServers".to_string()).or_insert_with(|| Value::Object(Map::new()));
@@ -1249,7 +1298,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                 if let Some(m) = cfg.get("mcpServers") {
                     patch.insert("mcpServers".into(), m.clone());
                 }
-                let _ = crate::config::save_config_patch(patch);
+                if let Err(e) = crate::config::save_config_patch(patch) {
+                    return save_failed(e);
+                }
             }
             Json(json!({ "ok": true, "recharger": true, "message": state.t("srv.act.mcp_saved", &[("name", name)]) })).into_response()
         }
@@ -1284,7 +1335,7 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
             };
             if let Some(proj) = project {
                 let nm = name.clone();
-                let _ = crate::config::update_project_overrides(Path::new(proj), |m| {
+                if let Err(e) = crate::config::update_project_overrides(Path::new(proj), |m| {
                     let ms = m.entry("mcpServers".to_string()).or_insert_with(|| Value::Object(Map::new()));
                     if !ms.is_object() {
                         *ms = Value::Object(Map::new());
@@ -1298,7 +1349,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                             apply_fields(obj);
                         }
                     }
-                });
+                }) {
+                    return save_failed(e);
+                }
             } else {
                 let mut cfg = load_config();
                 if let Some(obj) = cfg
@@ -1311,7 +1364,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                     if let Some(m) = cfg.get("mcpServers") {
                         patch.insert("mcpServers".into(), m.clone());
                     }
-                    let _ = crate::config::save_config_patch(patch);
+                    if let Err(e) = crate::config::save_config_patch(patch) {
+                        return save_failed(e);
+                    }
                 } else {
                     return Json(json!({ "ok": false, "message": state.t("srv.err.mcp_not_found", &[("name", name)]) })).into_response();
                 }
@@ -1323,11 +1378,13 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
             let project = b.get("project").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
             if let Some(proj) = project {
                 let nm = name.clone();
-                let _ = crate::config::update_project_overrides(Path::new(proj), |m| {
+                if let Err(e) = crate::config::update_project_overrides(Path::new(proj), |m| {
                     if let Some(map) = m.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {
                         map.remove(&nm);
                     }
-                });
+                }) {
+                    return save_failed(e);
+                }
             } else {
                 let mut cfg = load_config();
                 if let Some(map) = cfg.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {
@@ -1337,7 +1394,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                 if let Some(m) = cfg.get("mcpServers") {
                     patch.insert("mcpServers".into(), m.clone());
                 }
-                let _ = crate::config::save_config_patch(patch);
+                if let Err(e) = crate::config::save_config_patch(patch) {
+                    return save_failed(e);
+                }
             }
             Json(json!({ "ok": true, "recharger": true, "message": state.t("srv.act.mcp_removed", &[("name", name)]) })).into_response()
         }
@@ -1402,7 +1461,7 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
             let val = serde_json::to_value(&lsp_cfg).unwrap_or_else(|_| json!({}));
             if let Some(proj) = project {
                 let nm = name.clone();
-                let _ = crate::config::update_project_overrides(Path::new(proj), |m| {
+                if let Err(e) = crate::config::update_project_overrides(Path::new(proj), |m| {
                     let ls = m.entry("lspServers".to_string()).or_insert_with(|| Value::Object(Map::new()));
                     if !ls.is_object() {
                         *ls = Value::Object(Map::new());
@@ -1410,7 +1469,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                     if let Some(map) = ls.as_object_mut() {
                         map.insert(nm, val);
                     }
-                });
+                }) {
+                    return save_failed(e);
+                }
             } else {
                 let mut cfg = load_config();
                 let ls = cfg.entry("lspServers".to_string()).or_insert_with(|| Value::Object(Map::new()));
@@ -1424,7 +1485,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                 if let Some(m) = cfg.get("lspServers") {
                     patch.insert("lspServers".into(), m.clone());
                 }
-                let _ = crate::config::save_config_patch(patch);
+                if let Err(e) = crate::config::save_config_patch(patch) {
+                    return save_failed(e);
+                }
             }
             Json(json!({ "ok": true, "recharger": true, "message": state.t("srv.act.lsp_saved", &[("name", name)]) })).into_response()
         }
@@ -1501,7 +1564,7 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
             let val = serde_json::to_value(&lsp_cfg).unwrap_or_else(|_| json!({}));
             if let Some(proj) = project {
                 let nm = name.clone();
-                let _ = crate::config::update_project_overrides(Path::new(proj), |m| {
+                if let Err(e) = crate::config::update_project_overrides(Path::new(proj), |m| {
                     let ls = m.entry("lspServers".to_string()).or_insert_with(|| Value::Object(Map::new()));
                     if !ls.is_object() {
                         *ls = Value::Object(Map::new());
@@ -1509,7 +1572,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                     if let Some(map) = ls.as_object_mut() {
                         map.insert(nm, val);
                     }
-                });
+                }) {
+                    return save_failed(e);
+                }
             } else {
                 let mut cfg = load_config();
                 let ls = cfg.entry("lspServers".to_string()).or_insert_with(|| Value::Object(Map::new()));
@@ -1523,7 +1588,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                 if let Some(m) = cfg.get("lspServers") {
                     patch.insert("lspServers".into(), m.clone());
                 }
-                let _ = crate::config::save_config_patch(patch);
+                if let Err(e) = crate::config::save_config_patch(patch) {
+                    return save_failed(e);
+                }
             }
             Json(json!({ "ok": true, "recharger": true, "message": state.t("srv.act.lsp_saved", &[("name", name)]) })).into_response()
         }
@@ -1559,7 +1626,7 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
             };
             if let Some(proj) = project {
                 let nm = name.clone();
-                let _ = crate::config::update_project_overrides(Path::new(proj), |m| {
+                if let Err(e) = crate::config::update_project_overrides(Path::new(proj), |m| {
                     let ls = m.entry("lspServers".to_string()).or_insert_with(|| Value::Object(Map::new()));
                     if !ls.is_object() {
                         *ls = Value::Object(Map::new());
@@ -1573,7 +1640,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                             apply_fields(obj);
                         }
                     }
-                });
+                }) {
+                    return save_failed(e);
+                }
             } else {
                 let mut cfg = load_config();
                 if let Some(obj) = cfg
@@ -1586,7 +1655,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                     if let Some(m) = cfg.get("lspServers") {
                         patch.insert("lspServers".into(), m.clone());
                     }
-                    let _ = crate::config::save_config_patch(patch);
+                    if let Err(e) = crate::config::save_config_patch(patch) {
+                        return save_failed(e);
+                    }
                 } else {
                     return Json(json!({ "ok": false, "message": state.t("srv.err.lsp_not_found", &[("name", name)]) })).into_response();
                 }
@@ -1598,11 +1669,13 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
             let project = b.get("project").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
             if let Some(proj) = project {
                 let nm = name.clone();
-                let _ = crate::config::update_project_overrides(Path::new(proj), |m| {
+                if let Err(e) = crate::config::update_project_overrides(Path::new(proj), |m| {
                     if let Some(map) = m.get_mut("lspServers").and_then(|v| v.as_object_mut()) {
                         map.remove(&nm);
                     }
-                });
+                }) {
+                    return save_failed(e);
+                }
             } else {
                 let mut cfg = load_config();
                 if let Some(map) = cfg.get_mut("lspServers").and_then(|v| v.as_object_mut()) {
@@ -1612,7 +1685,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                 if let Some(m) = cfg.get("lspServers") {
                     patch.insert("lspServers".into(), m.clone());
                 }
-                let _ = crate::config::save_config_patch(patch);
+                if let Err(e) = crate::config::save_config_patch(patch) {
+                    return save_failed(e);
+                }
             }
             Json(json!({ "ok": true, "recharger": true, "message": state.t("srv.act.lsp_removed", &[("name", name)]) })).into_response()
         }
@@ -1836,7 +1911,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                     return Json(json!({ "ok": false, "message": e.to_string() })).into_response();
                 }
             } else if cfg_p.is_file() {
-                let _ = write_atomic(&cfg_p, b"{}\n", false);
+                if let Err(e) = write_atomic(&cfg_p, b"{}\n", false) {
+                    return save_failed(e);
+                }
             }
             if let Some(ref bytes) = snap.bac_bytes {
                 if let Some(parent) = bac_p.parent() {
@@ -1846,7 +1923,9 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                     return Json(json!({ "ok": false, "message": e.to_string() })).into_response();
                 }
             } else if bac_p.is_file() {
-                let _ = write_atomic(&bac_p, b"{}\n", false);
+                if let Err(e) = write_atomic(&bac_p, b"{}\n", false) {
+                    return save_failed(e);
+                }
             }
             crate::config::invalidate_config_caches();
             notify_native_ui(NativeUiCommand::SyncTray);

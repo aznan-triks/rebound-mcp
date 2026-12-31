@@ -506,3 +506,24 @@ fn account_risk_alerts_keep_their_own_title_in_both_languages() {
         }
     }
 }
+
+#[test]
+fn funnel_backoff_survives_cleanup_for_the_gateway_and_running_projects() {
+    let mut tracker = FunnelRepairTracker::default();
+    let now = Instant::now();
+    for key in [super::funnel_health::GATEWAY_PROBE_KEY, "id-1", "slug-1", "stopped"] {
+        tracker.record_failure(key, now);
+    }
+    tracker.retain_active(&["id-1".to_string(), "slug-1".to_string()].into());
+    let mut kept: Vec<&str> = tracker.entries.keys().map(String::as_str).collect();
+    kept.sort_unstable();
+    assert_eq!(kept, [super::funnel_health::GATEWAY_PROBE_KEY, "id-1", "slug-1"]);
+}
+
+#[test]
+fn importing_settings_keeps_the_tokens_of_this_machine() {
+    let current = json!({ "token": "a", "adminToken": "b", "ui": { "readOnlyToken": "c", "theme": "x" } });
+    let mut next = json!({ "token": "***", "ui": { "theme": "y" } }).as_object().unwrap().clone();
+    super::backup_widgets::keep_sensitive_fields(current.as_object().unwrap(), &mut next);
+    assert_eq!(Value::Object(next), json!({ "token": "a", "adminToken": "b", "ui": { "readOnlyToken": "c", "theme": "y" } }));
+}

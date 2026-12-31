@@ -19,7 +19,7 @@ pub async fn shutdown_all_services() {
             .json(&json!({}))
             .send()
             .await;
-        if let Some(perm) = perms.iter().find(|p| p.port == inst.port) {
+        if let Some(perm) = perms.iter().find(|p| runs_here(inst, p)) {
             let slug = perm.slug.clone();
             let _ = tokio::task::spawn_blocking(move || remove_funnel_path(&slug)).await;
         }
@@ -27,11 +27,11 @@ pub async fn shutdown_all_services() {
 
     // 1b. Also clean up any orphaned permanent MCP processes missing their admin-*.json.
     for perm in &perms {
-        if instances.iter().any(|i| i.port == perm.port) {
+        if instances.iter().any(|i| runs_here(i, perm)) {
             continue;
         }
         if let Some(pid) = crate::platform::listening_pid(perm.port) {
-            if crate::platform::is_rebound_mcp_process(pid) {
+            if crate::platform::is_rebound_mcp_process(pid) && crate::platform::process_has_arg(pid, &perm.folder) {
                 let _ = tokio::task::spawn_blocking(move || crate::platform::kill_process_tree(pid)).await;
                 let _ = fs::remove_file(crate::config::admin_file(perm.port));
                 let slug = perm.slug.clone();
@@ -405,32 +405,19 @@ pub fn tray_status_summary() -> (usize, Vec<String>) {
 
 /// Starts all stopped permanent projects from the system tray (best-effort, no UI state needed).
 pub async fn start_all_permanent_from_tray() {
-    let running_ports: std::collections::HashSet<u16> =
-        list_running_instances().into_iter().map(|r| r.port).collect();
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
+    let running = list_running_instances();
     for inst in load_permanent_instances() {
-        if running_ports.contains(&inst.port) || !Path::new(&inst.folder).is_dir() {
+        if running.iter().any(|r| runs_here(r, &inst)) || !Path::new(&inst.folder).is_dir() {
             continue;
         }
         let tun = effective_tunnel_mode_for_folder(&inst.folder);
-        let mut cmd = std::process::Command::new(&exe);
-        cmd.args([
-            "serve",
-            &inst.folder,
-            "--port",
-            &inst.port.to_string(),
-            "--token",
-            &inst.token,
-            "--no-open",
-        ]);
-        if tun == "cloudflare" {
-            cmd.args(["--tunnel", "cloudflare"]);
-        } else {
-            cmd.args(["--tunnel", "none"]);
+        match spawn_permanent_child(&inst) {
+            Ok(child) => crate::platform::reap(Ok(child)),
+            Err(e) => {
+                append_supervisor_log(&format!("Tray start of {} failed: {e}", inst.slug));
+                continue;
+            }
         }
-        let _ = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
         if tun == "funnel" {
             let port = inst.port;
             let slug = inst.slug.clone();
@@ -450,9 +437,13 @@ pub async fn stop_all_permanent_from_tray() {
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
     for inst in load_permanent_instances() {
-        if let Some(rec) = running.iter().find(|r| r.port == inst.port) {
+        if let Some(rec) = running.iter().find(|r| runs_here(r, &inst)) {
             let url = format!("http://127.0.0.1:{}/api/shutdown", rec.port);
-            let _ = client.post(&url).header("X-Easy-Mcp-Admin", &rec.admin).send().await;
+            let asked = client.post(&url).header("X-Easy-Mcp-Admin", &rec.admin).send().await;
+            if !finish_shutdown(rec, asked.is_ok_and(|r| r.status().is_success())).await {
+                append_supervisor_log(&format!("Tray stop: {} is still running on port {}", inst.slug, rec.port));
+                continue;
+            }
             let slug = inst.slug.clone();
             tokio::task::spawn_blocking(move || remove_funnel_path(&slug));
         }

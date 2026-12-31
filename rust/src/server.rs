@@ -42,7 +42,7 @@ use crate::sessions_archive::{
 };
 use crate::tools::{
     execute_tool, studio_exec_command, studio_exec_stdin, studio_file_op, studio_job_status,
-    studio_write_file, tool_definitions, undo_change_with_scene, ToolContext,
+    studio_write_file, tool_definitions, undo_change_with_scene, StartupFlags, ToolContext,
 };
 use crate::tunnel::{start_tunnel, stop_tunnel, TunnelState};
 
@@ -64,15 +64,6 @@ pub struct ServerOptions {
     pub trust_mode: Option<String>,
 }
 
-#[derive(Clone, Copy)]
-struct StartupFlags {
-    read_only: bool,
-    enable_shell: bool,
-    skip_jail: bool,
-    allow_private_network: bool,
-    worktree_isolation: bool,
-}
-
 #[derive(Clone)]
 struct AppState {
     port: u16,
@@ -81,7 +72,6 @@ struct AppState {
     url_slug: Option<String>,
     started_at: Instant,
     started_iso: String,
-    startup_flags: StartupFlags,
     tool_ctx: ToolContext,
     hub: Arc<Mutex<SessionHub>>,
     tunnel: Arc<Mutex<TunnelState>>,
@@ -93,64 +83,20 @@ struct AppState {
 }
 
 impl AppState {
-    fn reload_effective_project_settings(&self, project_root: &std::path::Path) {
-        let cfg = crate::config::effective_config_for_project(project_root);
-        let mut disable_shell = !self.startup_flags.enable_shell
-            && std::env::var("EASY_MCP_ENABLE_SHELL").ok().as_deref() != Some("1");
-        let mut read_only = self.startup_flags.read_only
-            || std::env::var("EASY_MCP_READ_ONLY").ok().as_deref() == Some("1");
-        let mut skip_jail = self.startup_flags.skip_jail
-            || std::env::var("EASY_MCP_SKIP_JAIL").ok().as_deref() == Some("1");
-        let mut allow_private_network = self.startup_flags.allow_private_network
-            || std::env::var("EASY_MCP_ALLOW_PRIVATE_NET").ok().as_deref() == Some("1");
-        let mut worktree_isolation = self.startup_flags.worktree_isolation
-            || std::env::var("EASY_MCP_WORKTREE_ISOLATION").ok().as_deref() == Some("1");
-
-        if !self.startup_flags.enable_shell && std::env::var("EASY_MCP_ENABLE_SHELL").is_err() {
-            if let Some(b) = cfg.get("disableShell").and_then(|v| v.as_bool()) {
-                disable_shell = b;
-            }
+    /// Leaves nothing behind: jobs and language servers would outlive this process on Windows.
+    async fn stop_everything(&self) {
+        let ctx = &self.tool_ctx;
+        ctx.jobs.lock().unwrap().kill_all();
+        ctx.lsp.shutdown_all().await;
+        if ctx.sandbox.is_some() {
+            let root = ctx.project_root.read().unwrap().clone();
+            crate::hooks::record_changed_hooks(&root, &crate::config::current_rules_for_project(&root));
         }
-        if !self.startup_flags.read_only && std::env::var("EASY_MCP_READ_ONLY").is_err() {
-            if let Some(b) = cfg.get("readOnly").and_then(|v| v.as_bool()) {
-                read_only = b;
-            }
-        }
-        if !self.startup_flags.skip_jail && std::env::var("EASY_MCP_SKIP_JAIL").is_err() {
-            if let Some(b) = cfg.get("skipJail").and_then(|v| v.as_bool()) {
-                skip_jail = b;
-            }
-        }
-        if !self.startup_flags.allow_private_network
-            && std::env::var("EASY_MCP_ALLOW_PRIVATE_NET").is_err()
-        {
-            if let Some(b) = cfg.get("allowPrivateNetwork").and_then(|v| v.as_bool()) {
-                allow_private_network = b;
-            }
-        }
-        if !self.startup_flags.worktree_isolation
-            && std::env::var("EASY_MCP_WORKTREE_ISOLATION").is_err()
-        {
-            worktree_isolation = crate::config::effective_worktree_isolation(&cfg);
-        }
-        if self.tool_ctx.sandbox.is_some() {
-            disable_shell = false;
-        }
-        let budget_ms = std::env::var("EASY_MCP_BUDGET_MS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .or_else(|| cfg.get("budgetAppelMs").and_then(|v| v.as_u64()))
-            .unwrap_or(15_000)
-            .clamp(3_000, 60_000);
-
-        *self.tool_ctx.read_only.write().unwrap() = read_only;
-        *self.tool_ctx.disable_shell.write().unwrap() = disable_shell;
-        *self.tool_ctx.skip_jail.write().unwrap() = skip_jail;
-        *self.tool_ctx.allow_private_network.write().unwrap() = allow_private_network;
-        *self.tool_ctx.auto_approve_override.write().unwrap() = None;
-        *self.tool_ctx.budget_ms.write().unwrap() = budget_ms;
-        self.tool_ctx.worktrees.lock().unwrap().enabled = worktree_isolation;
+        let _ = ctx.worktrees.lock().unwrap().cleanup_all(false, false);
+        stop_tunnel(&self.tunnel);
+        let _ = fs::remove_file(admin_file(self.port));
     }
+
     fn write_activity(&self) {
         let running = self.tool_ctx.jobs.lock().unwrap().running_count();
         let last_call = self.hub.lock().unwrap().last_call_at.clone();
@@ -261,7 +207,14 @@ impl AppState {
         let local_mcp_url = format!("http://127.0.0.1:{}/mcp/{}", self.port, self.token);
         let local_sse_url = format!("http://127.0.0.1:{}/sse/{}", self.port, self.token);
 
-        let changes: Vec<Value> = match load_changes(&root) {
+        let history = load_changes(&root);
+        let active_change_ids: Vec<u64> = history
+            .iter()
+            .flatten()
+            .filter(|c| !c.undone && (session_filter.is_empty() || c.session_id == session_filter))
+            .map(|c| c.id)
+            .collect();
+        let changes: Vec<Value> = match history {
             Ok(list) => list
                 .into_iter()
                 .rev()
@@ -383,6 +336,7 @@ impl AppState {
             "recentCalls": recent_calls,
             "activeCalls": active_calls,
             "changes": changes,
+            "activeChangeIds": active_change_ids,
         })
     }
 }
@@ -617,8 +571,9 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
         url_slug: url_slug.clone(),
         started_at: Instant::now(),
         started_iso: Utc::now().to_rfc3339(),
-        startup_flags,
         tool_ctx: ToolContext {
+            startup_flags,
+            settings_unread: Arc::new(AtomicBool::new(crate::config::settings_problem(&project_canon).is_some())),
             project_root: project_arc,
             read_only: Arc::new(RwLock::new(read_only)),
             disable_shell: Arc::new(RwLock::new(disable_shell)),
@@ -664,6 +619,10 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
         recent_projects: Arc::new(RwLock::new(recents)),
         shutting_down: Arc::new(AtomicBool::new(false)),
     };
+
+    if state.tool_ctx.sandbox.is_some() {
+        crate::hooks::trust_current_hooks(&project_canon, &crate::config::current_rules_for_project(&project_canon));
+    }
 
     let listener = TcpListener::bind(("127.0.0.1", opts.port))
         .await
@@ -812,18 +771,12 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
                 let label = display_path(&proj);
                 let _ = auto_checkpoint_session(&proj, &label, &events, &sessions, "shutdown");
             }
-            shutdown_state.tool_ctx.lsp.shutdown_all().await;
-            let _ = shutdown_state.tool_ctx.worktrees.lock().unwrap().cleanup_all(false, false);
-            stop_tunnel(&shutdown_state.tunnel);
-            let _ = fs::remove_file(admin_file(shutdown_state.port));
+            shutdown_state.stop_everything().await;
         })
         .await?;
 
     state.shutting_down.store(true, Ordering::SeqCst);
-    state.tool_ctx.lsp.shutdown_all().await;
-    let _ = state.tool_ctx.worktrees.lock().unwrap().cleanup_all(false, false);
-    stop_tunnel(&state.tunnel);
-    let _ = fs::remove_file(admin_file(state.port));
+    state.stop_everything().await;
     Ok(())
 }
 
@@ -1537,6 +1490,7 @@ async fn handle_admin(
                 .decide(id, decision, note, &proj_root);
             match updated {
                 Some(req) => {
+                    let mut saved: Result<()> = Ok(());
                     if req.status == "approved_always" {
                         if req.kind == "task" && !req.program.is_empty() {
                             let eff = crate::config::effective_config_for_project(&proj_root);
@@ -1560,7 +1514,7 @@ async fn handle_admin(
                                 "policy": "auto"
                             });
                             let task_name = req.target.clone();
-                            let _ = crate::config::update_project_overrides(&proj_root, |m| {
+                            saved = crate::config::update_project_overrides(&proj_root, |m| {
                                 let rules_val = m.entry("rules").or_insert_with(|| json!({}));
                                 if !rules_val.is_object() {
                                     *rules_val = json!({});
@@ -1594,7 +1548,7 @@ async fn handle_admin(
                                 })
                             });
                             if next_ro.len() != before_len {
-                                let _ = crate::config::update_project_overrides(&proj_root, |m| {
+                                saved = crate::config::update_project_overrides(&proj_root, |m| {
                                     crate::config::set_nested_value(
                                         m,
                                         "rules.readOnlyFiles",
@@ -1625,7 +1579,7 @@ async fn handle_admin(
                                 }
                                 map.insert(alias, json!(canon));
                             }
-                            let _ = crate::config::update_project_overrides(&proj_root, |m| {
+                            saved = crate::config::update_project_overrides(&proj_root, |m| {
                                 m.insert("lecture".to_string(), Value::Object(map));
                             });
                         } else if req.kind == "ext_tool" && !req.target.is_empty() {
@@ -1644,7 +1598,7 @@ async fn handle_admin(
                                     auto_list.push(json!(tool_name));
                                 }
                                 let srv_key = srv_name.to_string();
-                                let _ = crate::config::update_project_overrides(&proj_root, |m| {
+                                saved = crate::config::update_project_overrides(&proj_root, |m| {
                                     let ms = m
                                         .entry("mcpServers".to_string())
                                         .or_insert_with(|| Value::Object(Map::new()));
@@ -1676,7 +1630,7 @@ async fn handle_admin(
                             if let Some(srv_cfg) = approved_cfg {
                                 if let Ok(val) = serde_json::to_value(&srv_cfg) {
                                     let target_name = req.target.clone();
-                                    let _ = crate::config::update_project_overrides(&proj_root, |m| {
+                                    saved = crate::config::update_project_overrides(&proj_root, |m| {
                                         let ms = m
                                             .entry("mcpServers".to_string())
                                             .or_insert_with(|| Value::Object(Map::new()));
@@ -1691,7 +1645,15 @@ async fn handle_admin(
                             }
                         }
                     }
-                    Json(json!({ "success": true, "request": req })).into_response()
+                    match saved {
+                        Ok(()) => Json(json!({ "success": true, "request": req })).into_response(),
+                        Err(e) => Json(json!({
+                            "success": false,
+                            "request": req,
+                            "error": format!("Approved until this server stops, but not saved for later: {e:#}"),
+                        }))
+                        .into_response(),
+                    }
                 }
                 None => (StatusCode::NOT_FOUND, Json(json!({ "error": "Request not found" }))).into_response(),
             }
@@ -1821,12 +1783,13 @@ async fn handle_admin(
             let bm = state.tool_ctx.current_budget_ms();
             let wt = state.tool_ctx.worktrees.lock().unwrap().enabled;
             let proj_root = state.tool_ctx.project_root.read().unwrap().clone();
+            let mut saved: Result<()> = Ok(());
             if persist && !to_persist.is_empty() {
                 let is_global = b.get("scope").and_then(|x| x.as_str()) == Some("global");
                 if is_global {
-                    let _ = save_config_patch(to_persist);
+                    saved = save_config_patch(to_persist);
                 } else {
-                    let _ = crate::config::update_project_overrides(&proj_root, |m| {
+                    saved = crate::config::update_project_overrides(&proj_root, |m| {
                         for (k, v) in to_persist {
                             if k.contains('.') {
                                 crate::config::set_nested_value(m, &k, v);
@@ -1850,8 +1813,10 @@ async fn handle_admin(
             } else {
                 0
             };
+            let error = saved.err().map(|e| format!("Applied until this server stops, but not saved: {e:#}"));
             Json(json!({
-                "success": true,
+                "success": error.is_none(),
+                "error": error,
                 "readOnly": ro,
                 "disableShell": ds,
                 "skipJail": sj,
@@ -1899,11 +1864,7 @@ async fn handle_admin(
                     let _ = auto_checkpoint_session(&old_proj, &label, &events, &sessions, "switch");
                 }
             }
-            *state.tool_ctx.project_root.write().unwrap() = canon.clone();
-            state.reload_effective_project_settings(&canon);
-            state.tool_ctx.scene.lock().unwrap().switch_project(&canon);
-            state.tool_ctx.plans.lock().unwrap().switch_project(&canon);
-            state.hub.lock().unwrap().reset_context_injection_cache();
+            state.tool_ctx.switch_project(&canon);
             let recents = add_recent_project(&canon.to_string_lossy());
             *state.recent_projects.write().unwrap() = recents;
             state.write_admin_file();
@@ -1918,13 +1879,14 @@ async fn handle_admin(
             stop_tunnel(&state.tunnel);
             let persist = b.get("persist").and_then(|v| v.as_bool()).unwrap_or(true);
             let proj_root = state.tool_ctx.project_root.read().unwrap().clone();
+            let mut saved: Result<()> = Ok(());
             if persist {
                 if b.get("scope").and_then(|x| x.as_str()) == Some("global") {
                     let mut patch = Map::new();
                     patch.insert("tunnel".into(), json!(mode));
-                    let _ = save_config_patch(patch);
+                    saved = save_config_patch(patch);
                 } else {
-                    let _ = crate::config::update_project_overrides(&proj_root, |m| {
+                    saved = crate::config::update_project_overrides(&proj_root, |m| {
                         m.insert("tunnel".into(), json!(mode));
                     });
                 }
@@ -1942,7 +1904,8 @@ async fn handle_admin(
             let err = res
                 .err()
                 .map(|e| e.to_string())
-                .or_else(|| if tun.error.is_empty() { None } else { Some(tun.error.clone()) });
+                .or_else(|| if tun.error.is_empty() { None } else { Some(tun.error.clone()) })
+                .or_else(|| saved.err().map(|e| format!("The tunnel mode was not saved: {e:#}")));
             Json(json!({
                 "success": err.is_none(),
                 "tunnelMode": tun.mode,
@@ -2139,16 +2102,9 @@ async fn handle_admin(
                 let label = display_path(&proj);
                 let _ = auto_checkpoint_session(&proj, &label, &events, &sessions, "shutdown");
             }
-            let port = state.port;
-            let tun = state.tunnel.clone();
-            let lsp = Arc::clone(&state.tool_ctx.lsp);
-            let worktrees = Arc::clone(&state.tool_ctx.worktrees);
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                lsp.shutdown_all().await;
-                let _ = worktrees.lock().unwrap().cleanup_all(false, false);
-                stop_tunnel(&tun);
-                let _ = fs::remove_file(admin_file(port));
+                state.stop_everything().await;
                 std::process::exit(0);
             });
             Json(json!({ "success": true })).into_response()

@@ -150,8 +150,10 @@ pub(super) fn strip_ansi_codes(s: &str) -> String {
                     i += 1;
                 }
                 continue;
-            } else if i + 1 < bytes.len() {
-                i += 2;
+            } else {
+                // The escape and the character after it, whatever its length.
+                i += 1;
+                i += s[i..].chars().next().map_or(0, char::len_utf8);
                 continue;
             }
         }

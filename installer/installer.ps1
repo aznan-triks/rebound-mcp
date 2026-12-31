@@ -104,6 +104,15 @@ function Echec($t, [switch]$Bloquant) {
   try { Stop-Transcript | Out-Null } catch {}
   Read-Host "`n  $(Get-Texte 'inst.press_enter_close')"; exit 1
 }
+# Reads a settings file as UTF-8 (Windows PowerShell assumes ANSI). A damaged file stops the install: it is never replaced.
+function Lire-Json($chemin) {
+  if (-not (Test-Path -LiteralPath $chemin)) { return [pscustomobject]@{} }
+  $texte = Get-Content -LiteralPath $chemin -Raw -Encoding UTF8
+  if (-not "$texte".Trim()) { return [pscustomobject]@{} }
+  try { return (ConvertFrom-Json $texte) } catch {
+    [void](Echec (Get-Texte 'err.registry_json' @{ err = "$chemin ($($_.Exception.Message))" }) -Bloquant)
+  }
+}
 function Fait($nom) { (Test-Path -LiteralPath $EtatFichier) -and ((Get-Content -LiteralPath $EtatFichier -ErrorAction SilentlyContinue) -contains $nom) }
 function Marquer($nom) {
   if (-not $Verifier) {
@@ -699,14 +708,14 @@ if (-not $Verifier) {
       Copy-Item -LiteralPath (Join-Path $cfgDir 'config.exemple.json') -Destination $cfgFichier -Force
     }
     if (Test-Path -LiteralPath $cfgFichier) {
-      $Cfg = Get-Content -LiteralPath $cfgFichier -Raw | ConvertFrom-Json
+      $Cfg = Lire-Json $cfgFichier
       $Cfg | Add-Member -Force moteur $ChosenEngine
       $Cfg | Add-Member -Force binaireConteneur $CustomCli
       [IO.File]::WriteAllText($cfgFichier, ($Cfg | ConvertTo-Json -Depth 10) + "`n", [Text.UTF8Encoding]::new($false))
     }
   } else {
     $sbStandalone = Join-Path $ChosenConfigDir 'sandbox.json'
-    $sbObj = if (Test-Path -LiteralPath $sbStandalone) { try { Get-Content -LiteralPath $sbStandalone -Raw | ConvertFrom-Json } catch { [pscustomobject]@{} } } else { [pscustomobject]@{} }
+    $sbObj = Lire-Json $sbStandalone
     $sbObj | Add-Member -Force moteur $ChosenEngine
     $sbObj | Add-Member -Force binaireConteneur $CustomCli
     [IO.File]::WriteAllText($sbStandalone, ($sbObj | ConvertTo-Json -Depth 10) + "`n", [Text.UTF8Encoding]::new($false))
@@ -714,7 +723,7 @@ if (-not $Verifier) {
 
   # Save chosen tunnel & golden comfort defaults into chosen config directory
   $easyPath = Join-Path $easyDir 'config.json'
-  $easyObj = if (Test-Path -LiteralPath $easyPath) { try { Get-Content -LiteralPath $easyPath -Raw | ConvertFrom-Json } catch { [pscustomobject]@{} } } else { [pscustomobject]@{} }
+  $easyObj = Lire-Json $easyPath
   $easyObj | Add-Member -Force tunnel $ChosenTunnel
   if (-not $easyObj.PSObject.Properties['trustMode'] -or -not $easyObj.trustMode) {
     $easyObj | Add-Member -Force trustMode 'undoable'
@@ -732,7 +741,7 @@ if ($skipRepoCopy) {
   if (-not (Test-Path -LiteralPath $cfgFichier)) {
     if ($Verifier) { Attention (Get-Texte 'inst.s6.fail') } else { [void](Echec (Get-Texte 'inst.s6.fail')) }
   } else {
-    $Cfg = Get-Content -LiteralPath $cfgFichier -Raw | ConvertFrom-Json
+    $Cfg = Lire-Json $cfgFichier
     $Port = if ($Cfg.port) { $Cfg.port } else { 9494 }
     $Travail = [Environment]::ExpandEnvironmentVariables($Cfg.dossierTravail)
     if (-not $Verifier -and $Travail) { New-Item -ItemType Directory -Force -Path $Travail -ErrorAction SilentlyContinue | Out-Null }
@@ -769,18 +778,18 @@ if ($ChosenTunnel -eq 'cloudflare') {
     }
     if (-not (Fait 'funnel') -and -not $Verifier) {
       $env:Path = "$(Split-Path $Tailscale);$env:Path"
-      $t = Sortie-Avec-Delai $Tailscale @('funnel', '--bg', "$Port") 20
+      $t = Sortie-Avec-Delai $Tailscale @('funnel', '--bg', '--set-path=/rebound-probe', "$Port") 20
       if ($t -match 'not enabled' -and $t -match '(https://login\.tailscale\.com/\S+)') {
         Start-Process $Matches[1]
         Geste (Get-Texte 'inst.s7.funnel_gesture')
         Entree
-        $t = Sortie-Avec-Delai $Tailscale @('funnel', '--bg', "$Port") 20
+        $t = Sortie-Avec-Delai $Tailscale @('funnel', '--bg', '--set-path=/rebound-probe', "$Port") 20
       }
       if ($t -notmatch 'https://\S+\.ts\.net') {
         Write-Host $t
         [void](Echec (Get-Texte 'inst.s7.funnel_fail'))
       } else {
-        & $Tailscale funnel reset 2>&1 | Out-Null
+        & $Tailscale funnel --https=443 --set-path=/rebound-probe off 2>&1 | Out-Null   # only the probe: other routes belong to the user
         Marquer 'funnel'
         Ok (Get-Texte 'inst.s7.funnel_ok')
       }

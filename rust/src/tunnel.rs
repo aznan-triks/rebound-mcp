@@ -12,17 +12,90 @@ use tokio::process::{Child, Command};
 
 use crate::config::easy_mcp_home;
 
-const FUNNEL_LOCK_STALE_SECS: u64 = 20;
+/// Longer than any legitimate hold: every `tailscale` command below has a limit.
+const FUNNEL_LOCK_STALE_SECS: u64 = 120;
+const TAILSCALE_CMD_LIMIT: Duration = Duration::from_secs(20);
 const FUNNEL_LOCK_WAIT_MS: u64 = 15_000;
 
 fn tailscale_cmd_async() -> Command {
     #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut cmd = Command::new(tailscale_bin());
+    cmd.stdin(Stdio::null()).kill_on_drop(true);
     #[cfg(target_os = "windows")]
     {
         cmd.creation_flags(0x0800_0000);
     }
     cmd
+}
+
+/// Runs the Tailscale CLI with a limit: a stuck daemon must hold neither the Funnel lock nor the repair loop.
+pub async fn tailscale_output<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> std::io::Result<std::process::Output> {
+    tokio::time::timeout(TAILSCALE_CMD_LIMIT, tailscale_cmd_async().args(args).output())
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "tailscale did not answer")))
+}
+
+/// Blocking version of `tailscale_output`; returns what was printed, `None` on failure or time limit.
+fn tailscale_stdout_sync(args: &[&str]) -> Option<String> {
+    use std::io::Read;
+    let mut child = tailscale_cmd_sync()
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = out.read_to_string(&mut text);
+        text
+    });
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return reader.join().ok().filter(|_| status.success()),
+            Ok(None) if start.elapsed() < TAILSCALE_CMD_LIMIT => std::thread::sleep(Duration::from_millis(40)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// HTTPS port chosen for a project (`EASY_MCP_FUNNEL_PORT`, then `portFunnel`), when it is a valid Funnel port.
+fn configured_funnel_port(project_root: Option<&Path>) -> Option<u16> {
+    std::env::var("EASY_MCP_FUNNEL_PORT")
+        .ok()
+        .or_else(|| {
+            let cfg = match project_root {
+                Some(p) => crate::config::effective_config_for_project(p),
+                None => crate::config::load_config(),
+            };
+            cfg.get("portFunnel")
+                .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|n| n.to_string())))
+        })
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|p| FUNNEL_PORTS.contains(p))
+}
+
+/// Path-mounted projects share 443 unless their own settings say otherwise.
+fn funnel_port_for_slug(slug: &str) -> u16 {
+    let clean = slug.trim().trim_matches('/');
+    let project = crate::config::load_permanent_instances().into_iter().find(|i| i.slug == clean);
+    configured_funnel_port(project.as_ref().map(|i| Path::new(i.folder.as_str()))).unwrap_or(443)
+}
+
+/// Public address of a path-mounted project.
+pub fn funnel_public_url(host: &str, slug: &str) -> String {
+    let host = host.trim().trim_end_matches('.');
+    let clean = slug.trim().trim_matches('/');
+    match funnel_port_for_slug(clean) {
+        443 => format!("https://{host}/{clean}"),
+        port => format!("https://{host}:{port}/{clean}"),
+    }
 }
 
 fn tailscale_cmd_sync() -> std::process::Command {
@@ -41,6 +114,7 @@ fn tailscale_cmd_sync() -> std::process::Command {
 struct FunnelLock {
     path: PathBuf,
     acquired: bool,
+    owner: String,
 }
 
 impl FunnelLock {
@@ -54,10 +128,12 @@ impl FunnelLock {
             .open(path)
         {
             Ok(mut f) => {
-                let _ = writeln!(f, "pid={}", std::process::id());
+                let owner = format!("pid={}\nid={}\n", std::process::id(), crate::config::random_hex(8));
+                let _ = f.write_all(owner.as_bytes());
                 Some(Self {
                     path: path.to_path_buf(),
                     acquired: true,
+                    owner,
                 })
             }
             Err(_) => {
@@ -87,6 +163,7 @@ impl FunnelLock {
                 return Self {
                     path,
                     acquired: false,
+                    owner: String::new(),
                 };
             }
             std::thread::sleep(Duration::from_millis(40));
@@ -103,6 +180,7 @@ impl FunnelLock {
                 return Self {
                     path,
                     acquired: false,
+                    owner: String::new(),
                 };
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
@@ -127,7 +205,8 @@ impl FunnelLock {
 
 impl Drop for FunnelLock {
     fn drop(&mut self) {
-        if self.acquired {
+        // Never removes the lock of a process that took over after this one went stale.
+        if self.acquired && fs::read_to_string(&self.path).is_ok_and(|t| t == self.owner) {
             let _ = fs::remove_file(&self.path);
         }
     }
@@ -331,12 +410,7 @@ pub fn stop_tunnel(state: &Arc<Mutex<TunnelState>>) {
         let _lock = FunnelLock::acquire_sync();
         let https_flag = format!("--https={fp}");
         let path_flag = format!("--set-path={path}");
-        let _ = tailscale_cmd_sync()
-            .args(["funnel", &https_flag, &path_flag, "off"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let _ = tailscale_stdout_sync(&["funnel", &https_flag, &path_flag, "off"]);
     }
 }
 
@@ -346,13 +420,16 @@ pub fn remove_funnel_path(slug: &str) {
         return;
     }
     let _lock = FunnelLock::acquire_sync();
-    let path_flag = format!("--set-path=/{clean}");
-    let _ = tailscale_cmd_sync()
-        .args(["funnel", "--https=443", &path_flag, "off"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let mount = format!("/{clean}");
+    // The route lives on whatever HTTPS port it was opened with; 443 only when the status cannot be read.
+    let ports: Vec<u16> = match tailscale_stdout_sync(&["funnel", "status"]) {
+        Some(text) => parse_funnel_routes(&text).into_iter().filter(|(_, m, _)| *m == mount).map(|(p, _, _)| p).collect(),
+        None => vec![443],
+    };
+    let path_flag = format!("--set-path={mount}");
+    for port in ports {
+        let _ = tailscale_stdout_sync(&["funnel", &format!("--https={port}"), &path_flag, "off"]);
+    }
 }
 
 /// Parse `tailscale funnel status` output into `(https_port, mount_path, local_port)` tuples.
@@ -397,13 +474,7 @@ pub fn funnel_route_active(status_text: &str, local_port: u16, slug: Option<&str
 /// Stop only the Funnel route(s) targeting `local_port` so other instances and permanent path-slugs stay live.
 pub async fn stop_funnel_for_local_port(local_port: u16) {
     let _lock = FunnelLock::acquire_async().await;
-    let status_out = tailscale_cmd_async()
-        .args(["funnel", "status"])
-        .output()
-        .await
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
+    let status_out = query_funnel_status_text().await;
     let matching: Vec<(u16, String)> = parse_funnel_routes(&status_out)
         .into_iter()
         .filter(|(_, _, lp)| *lp == local_port)
@@ -419,19 +490,12 @@ pub async fn stop_funnel_for_local_port(local_port: u16) {
             args.push(format!("--set-path={mount}"));
         }
         args.push("off".to_string());
-        let _ = tailscale_cmd_async()
-            .args(&args)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+        let _ = tailscale_output(&args).await;
     }
 }
 
 async fn query_funnel_status_text() -> String {
-    tailscale_cmd_async()
-        .args(["funnel", "status"])
-        .output()
+    tailscale_output(&["funnel", "status"])
         .await
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
@@ -1002,7 +1066,8 @@ pub async fn cycle_funnel_path(local_port: u16, slug: &str) -> bool {
         return false;
     }
     let _lock = FunnelLock::acquire_async().await;
-    let https_flag = "--https=443";
+    let https_flag = format!("--https={}", funnel_port_for_slug(clean));
+    let https_flag = https_flag.as_str();
     let path_flag = format!("--set-path=/{clean}");
     let port_str = local_port.to_string();
     let _ = tokio::time::timeout(
@@ -1060,7 +1125,7 @@ pub async fn probe_public_funnel_route(client: &reqwest::Client, host: &str, slu
     if h.is_empty() || clean.is_empty() {
         return true;
     }
-    let url = format!("https://{h}/{clean}/favicon.ico");
+    let url = format!("{}/favicon.ico", funnel_public_url(h, clean));
     match client
         .head(&url)
         .timeout(Duration::from_secs(5))
@@ -1086,18 +1151,14 @@ pub async fn ensure_funnel_path(local_port: u16, slug: &str) -> bool {
         return false;
     }
     let _lock = FunnelLock::acquire_async().await;
-    let https_flag = "--https=443";
+    let https_flag = format!("--https={}", funnel_port_for_slug(clean));
+    let https_flag = https_flag.as_str();
     let path_flag = format!("--set-path=/{clean}");
     let port_str = local_port.to_string();
     for attempt in 0..2 {
-        let ok = tailscale_cmd_async()
-            .args(["funnel", "--bg", https_flag, &path_flag, &port_str])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
+        let ok = tailscale_output(&["funnel", "--bg", https_flag, &path_flag, &port_str])
             .await
-            .map(|s| s.success())
-            .unwrap_or(false);
+            .is_ok_and(|o| o.status.success());
         if ok {
             let status_out = query_funnel_status_text().await;
             if funnel_route_active(&status_out, local_port, Some(clean)) {
@@ -1255,9 +1316,7 @@ pub async fn check_tailscale_funnel_health() -> TailscaleHealth {
 }
 
 pub async fn tailscale_dns_name() -> Option<String> {
-    tailscale_cmd_async()
-        .args(["status", "--json"])
-        .output()
+    tailscale_output(&["status", "--json"])
         .await
         .ok()
         .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
@@ -1340,18 +1399,7 @@ pub async fn start_tunnel(
             let _ = ensure_tailscale_running(Duration::from_secs(10)).await;
         }
         let _lock = FunnelLock::acquire_async().await;
-        let preferred_port = std::env::var("EASY_MCP_FUNNEL_PORT")
-            .ok()
-            .or_else(|| {
-                let cfg = match project_root {
-                    Some(p) => crate::config::effective_config_for_project(p),
-                    None => crate::config::load_config(),
-                };
-                cfg.get("portFunnel")
-                    .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|n| n.to_string())))
-            })
-            .and_then(|s| s.trim().parse::<u16>().ok())
-            .filter(|p| FUNNEL_PORTS.contains(p));
+        let preferred_port = configured_funnel_port(project_root);
 
         let funnel_port = if clean_slug.is_some() {
             // Path-mounted Funnel instances share port 443 without the 3-port limit.
@@ -1377,7 +1425,7 @@ pub async fn start_tunnel(
 
         let mut funnel_problem = String::new();
         for attempt in 0..2 {
-            let out = tailscale_cmd_async().args(&args).output().await;
+            let out = tailscale_output(&args).await;
             funnel_problem = match out {
                 Ok(o) if o.status.success() => String::new(),
                 Ok(o) => format!(
@@ -1386,6 +1434,7 @@ pub async fn start_tunnel(
                     String::from_utf8_lossy(&o.stdout),
                     String::from_utf8_lossy(&o.stderr)
                 ),
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => e.to_string(),
                 Err(e) => format!("tailscale not found in PATH: {e}"),
             };
             if funnel_problem.is_empty() {
@@ -1582,6 +1631,20 @@ pub fn classify_cloudflared_error_line(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slow_owner_never_removes_the_lock_of_the_next_one() {
+        let path = std::env::temp_dir().join(format!("rebound-funnel-lock-{}", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let slow = FunnelLock::try_create(&path).expect("free lock");
+        assert!(FunnelLock::try_create(&path).is_none(), "one owner at a time");
+        fs::remove_file(&path).unwrap(); // taken for stale by another process
+        let next = FunnelLock::try_create(&path).expect("next owner");
+        drop(slow);
+        assert!(path.exists(), "the next owner keeps its lock");
+        drop(next);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn funnel_port_picks_free_or_reuses_same_local_port() {

@@ -283,6 +283,11 @@ pub fn append_supervisor_log(msg: &str) {
 
 /// Runs the cross-platform headless supervisor loop (auto-shutdown on idle, dead sandbox cleanup).
 pub async fn run_supervisor_loop() -> anyhow::Result<()> {
+    // One supervisor at a time: the window and the startup entry can both run this loop.
+    let lock = fs::File::create(supervisor_log_file().with_extension("lock"))?;
+    while lock.try_lock().is_err() {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    }
     append_supervisor_log("Rust supervisor started");
     let mut warned_at: Option<DateTime<Local>> = None;
     loop {
@@ -354,7 +359,8 @@ pub fn ensure_startup_entry(enabled: bool) -> &'static str {
             if let Ok(exe) = std::env::current_exe() {
                 let raw = exe.to_string_lossy();
                 let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-                let content = format!("@echo off\r\nstart \"\" /B \"{clean}\" supervisor\r\n");
+                // cmd.exe reads the file in the OEM code page: an accent in the path needs UTF-8 first.
+                let content = format!("@echo off\r\nchcp 65001 >nul\r\nstart \"\" /B \"{clean}\" supervisor\r\n");
                 if fs::write(&startup, content).is_ok() {
                     return "added";
                 }

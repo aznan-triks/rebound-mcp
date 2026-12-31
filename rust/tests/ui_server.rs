@@ -429,6 +429,71 @@ async fn ui_server_core_settings_ide_mode_and_permanent_folders() {
         .await;
     assert_eq!(blocked_start["ok"], Value::Bool(false));
     drop(blocker);
+
+    // 9b. Another project's server sits on the port of a stopped one: acting on the stopped one never touches it
+    let neighbour_proj = TempDir::new("rebound-neighbour");
+    let neighbour_port = free_port();
+    let mut neighbour = Command::new(easy_mcp_bin())
+        .args(["serve", &neighbour_proj.path.to_string_lossy(), "--port", &neighbour_port.to_string(), "--no-tunnel", "--no-open"])
+        .env("HOME", &srv.home.path)
+        .env("USERPROFILE", &srv.home.path)
+        .env("LOCALAPPDATA", &srv.home.path)
+        .env("XDG_DATA_HOME", &srv.home.path)
+        .env("EASY_MCP_NO_TS_BOUNCE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let neighbour_admin = srv.home.path.join(format!(".easy-mcp/admin-{neighbour_port}.json"));
+    for _ in 0..200 {
+        if neighbour_admin.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(neighbour_admin.exists(), "neighbour server did not start");
+    fs::write(
+        &perm_json_path,
+        json!([{
+            "id": "stopped1", "slug": "stopped-test", "folder": orphan_dir.path.to_string_lossy(),
+            "port": neighbour_port, "token": "stoppedtok123456", "autostart": false
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let _ = ui.post_json("/api/action", json!({ "nom": "arreter-permanente", "id": "stopped1" })).await;
+    assert!(neighbour.try_wait().unwrap().is_none(), "stopping a project ended its neighbour");
+
+    // 9c. Its own server: "stopped" is only said once the process is really gone
+    fs::write(
+        &perm_json_path,
+        json!([{
+            "id": "running1", "slug": "running-test", "folder": neighbour_proj.path.to_string_lossy(),
+            "port": neighbour_port, "token": "runningtok123456", "autostart": false
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let stopped = ui.post_json("/api/action", json!({ "nom": "arreter-permanente", "id": "running1" })).await;
+    let gone = neighbour.try_wait().unwrap().is_some();
+    let _ = neighbour.kill();
+    let _ = neighbour.wait();
+    assert_eq!(stopped["ok"], Value::Bool(true), "{stopped}");
+    assert!(gone, "answered stopped while the server still runs");
+
+    // 9d. A save that cannot be written says so
+    let _ = fs::remove_file(&perm_json_path);
+    fs::create_dir_all(perm_json_path.join("not-a-file")).unwrap();
+    let unsaved_dir = TempDir::new("rebound-unsaved");
+    let unsaved = ui
+        .post_json(
+            "/api/action",
+            json!({ "nom": "ajouter-permanente", "dossier": unsaved_dir.path.to_string_lossy(), "slug": "unsaved", "demarrer": false }),
+        )
+        .await;
+    fs::remove_dir_all(&perm_json_path).unwrap();
+    assert_eq!(unsaved["ok"], Value::Bool(false), "{unsaved}");
     let _ = fs::remove_file(&perm_json_path);
 
     // 10. Per-project config inheritance, overrides, hot-reload, preset & reset
@@ -481,6 +546,54 @@ async fn ui_server_core_settings_ide_mode_and_permanent_folders() {
             .await["ok"],
         Value::Bool(true)
     );
+}
+
+#[tokio::test]
+async fn undo_all_reaches_every_change_and_a_damaged_config_never_replaces_its_good_copy() {
+    let srv = TestServer::start_with("undo-all", TempDir::new("undo-all-proj"), ServerOptions::default()).await;
+    let ui = TestUiServer::start(&srv.home.path);
+
+    // The dashboard lists the last 8 changes; "undo all" is about all of them.
+    for i in 0..10 {
+        let out = srv.call_tool("write_file", json!({ "path": format!("f{i}.txt"), "content": "x" }), None).await;
+        assert!(out.contains("Wrote"), "{out}");
+    }
+    let info = ui.get_json(&format!("/api/mcp?port={}", srv.port)).await;
+    assert_eq!(info["changementsActifs"], json!(10), "{info}");
+    let undone = ui.post_json("/api/mcp-annuler-tout", json!({ "port": srv.port })).await;
+    assert_eq!((&undone["count"], &undone["total"]), (&json!(10), &json!(10)), "{undone}");
+    assert!((0..10).all(|i| !srv.proj.exists(&format!("f{i}.txt"))));
+
+    // A profile applied to every project says so, with the name the user reads on the button.
+    let preset = ui.post_json("/api/reglages", json!({ "_preset": "dev" })).await;
+    let said = preset["message"].as_str().unwrap_or("");
+    assert!(preset["ok"] == true && !said.contains("\"dev\"") && !said.contains("\u{ab} dev \u{bb}"), "{preset}");
+    let for_one = ui
+        .post_json("/api/reglages", json!({ "_preset": "dev", "_project": srv.proj.path.to_string_lossy() }))
+        .await;
+    assert_ne!(for_one["message"], preset["message"]);
+
+    // The previous settings stay next to the file; damaged ones never take their place.
+    let cfg = srv.home.path.join(".easy-mcp/config.json");
+    let bak = cfg.with_extension("json.bak");
+    assert_eq!(ui.post_json("/api/reglages", json!({ "easy:trustMode": "standard" })).await["ok"], Value::Bool(true));
+    let good = fs::read(&bak).unwrap();
+    fs::write(&cfg, "{ broken").unwrap();
+    for body in [json!({ "easy:trustMode": "full" }), json!({ "_preset": "audit" })] {
+        let refused = ui.post_json("/api/reglages", body).await;
+        assert_eq!(refused["ok"], Value::Bool(false), "{refused}");
+    }
+    assert_eq!(fs::read_to_string(&cfg).unwrap(), "{ broken");
+    assert_eq!(fs::read(&bak).unwrap(), good);
+
+    // Same for a preference: "ok" is only said once it is on disk.
+    let prefs = srv.home.path.join(".easy-mcp/interface.json");
+    let _ = fs::remove_file(&prefs);
+    fs::create_dir_all(prefs.join("in-the-way")).unwrap();
+    for (route, body) in [("/api/langue", json!({ "langue": "en" })), ("/api/favoris", json!({ "favoris": ["C:/x"] })), ("/api/prefs", json!({ "density": "compact" }))] {
+        let refused = ui.post_json(route, body).await;
+        assert_eq!(refused["ok"], Value::Bool(false), "{route}: {refused}");
+    }
 }
 
 #[tokio::test]

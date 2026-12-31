@@ -92,6 +92,8 @@ pub struct ServerOptions {
     pub extra_args: Vec<String>,
     pub extra_env: BTreeMap<String, String>,
     pub wait_admin_file: bool,
+    /// Raw bytes of `config.json`, written before the server starts.
+    pub config: Option<Vec<u8>>,
 }
 
 impl Default for ServerOptions {
@@ -101,6 +103,7 @@ impl Default for ServerOptions {
             extra_args: Vec::new(),
             extra_env: BTreeMap::new(),
             wait_admin_file: true,
+            config: None,
         }
     }
 }
@@ -124,6 +127,9 @@ impl TestServer {
 
         let cfg_home = home.path.join(".easy-mcp");
         let _ = fs::create_dir_all(&cfg_home);
+        if let Some(bytes) = &opts.config {
+            fs::write(cfg_home.join("config.json"), bytes).expect("failed to write config.json");
+        }
         cmd.env_remove("REBOUND_MCP_HOME")
             .env_remove("REBOUND_MCP_DEBUG")
             .env_remove("EASY_MCP_DEBUG")
@@ -270,6 +276,34 @@ impl TestServer {
             .map(|s| s.to_string())
             .unwrap_or_else(|| r.body.to_string())
     }
+
+    /// Opens an MCP session and returns its id.
+    pub async fn session(&self, client: &str) -> String {
+        self.rpc(
+            "initialize",
+            json!({ "protocolVersion": "2025-11-25", "clientInfo": { "name": client } }),
+            None,
+        )
+        .await
+        .session_id
+        .expect("no MCP session id")
+    }
+
+    /// Calls the admin API; `body` = None sends a GET.
+    pub async fn admin(&self, path: &str, body: Option<Value>) -> Value {
+        let url = format!("{}{path}", self.base_url);
+        let req = match body {
+            Some(b) => self.client.post(url).json(&b),
+            None => self.client.get(url),
+        };
+        let resp = req
+            .header("X-Easy-Mcp-Admin", self.admin_secret())
+            .send()
+            .await
+            .expect("admin request failed");
+        extract_json_payload(&resp.text().await.unwrap_or_default())
+    }
+
     pub fn stop_child(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();

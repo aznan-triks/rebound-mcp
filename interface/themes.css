@@ -56,6 +56,11 @@
   --sb-ff-pouce: #565656; --sb-ff-piste: #222222;
 }
 [data-theme="unity-editor"] h1 { font-size: 20px; }
+[data-theme="unity-editor"] .ais-launch-badge,
+[data-theme="unity-editor"] .cl-pill.current,
+[data-theme="unity-editor"] .ed-tab-close:hover,
+[data-theme="unity-editor"] .agent-bulle-verdict.ko,
+[data-theme="unity-editor"] .arbre details.ouvre-live > summary { color: var(--texte); }
 [data-theme="unity-editor"] .carte, [data-theme="unity-editor"] .instance-card, [data-theme="unity-editor"] .perm-card {
   box-shadow: inset 0 1px 0 rgba(255,255,255,.05), 0 1px 4px rgba(0,0,0,.35);
 }
@@ -123,6 +128,8 @@
   --off: #64748b; --ok: #0d9488; --attente: #d97706; --erreur: #e11d48; --pastille-taille: 11px;
   --code-mot: #7c3aed; --code-texte: #047857; --code-nombre: #b45309; --code-commentaire: #64748b;
   --modal-fond: rgba(30, 41, 59, .45); --apercu-fond: #e9eff7;
+  --alerte-texte: #92400e; --alerte-vif: #92400e; --info-texte: #0369a1; --violet-texte: #7e22ce;
+  --danger-texte: #b91c1c; --danger-doux: #b91c1c; --succes-texte: #047857;
   --rate-ms-fg: #9f1239; --rate-ms-bg: rgba(225, 29, 72, .14);
   --sb-taille: 10px; --sb-rayon: 999px; --sb-piste: #eef2f7; --sb-piste-bord: #dce7f0;
   --sb-pouce: #bdd0e5; --sb-pouce-survol: #5a7ff0; --sb-pouce-actif: #2d60ff;

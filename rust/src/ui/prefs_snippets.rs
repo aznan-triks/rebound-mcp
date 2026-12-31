@@ -92,7 +92,9 @@ pub(super) fn handle_ui_prefs(state: &UiState, method: &Method, body: &Bytes) ->
     }
     let b: Map<String, Value> = serde_json::from_slice(body).unwrap_or_default();
     let filtered = filter_ui_prefs(b);
-    state.set_ui_prefs_batch(filtered);
+    if let Err(e) = state.set_ui_prefs_batch(filtered) {
+        return save_failed(e);
+    }
     Json(json!({ "ok": true, "prefs": state.get_ui_prefs() })).into_response()
 }
 
@@ -132,7 +134,9 @@ pub(super) fn handle_ui_favoris(state: &UiState, method: &Method, body: &Bytes) 
             _ => {}
         }
     }
-    state.set_ui_pref("favoris", json!(favs));
+    if let Err(e) = state.set_ui_pref("favoris", json!(favs)) {
+        return save_failed(e);
+    }
     Json(json!({ "ok": true, "favoris": favs })).into_response()
 }
 
@@ -143,14 +147,14 @@ pub(super) async fn handle_ui_snippets(state: &UiState, query: &HashMap<String, 
     let mut local_mcp_url = String::new();
     let mut folder = String::new();
     let mut link_error = String::new();
-    if let Some(inst) = state.pick_exact_or_first(target_port) {
+    if let Some(inst) = state.pick_instance(target_port) {
         folder = inst.project.clone();
         if let Ok(Some(d)) = state.call_mcp_admin("dashboard", None, inst.port).await {
             local_mcp_url = d["localMcpUrl"].as_str().unwrap_or("").trim().to_string();
         }
         let matching_perm = load_permanent_instances()
             .into_iter()
-            .find(|p| p.port == inst.port);
+            .find(|p| runs_here(&inst, p));
         let slug = matching_perm.as_ref().map(|p| p.slug.as_str());
         let tok = matching_perm.as_ref().map(|p| p.token.as_str());
         match resolve_verified_mcp_link(state, &inst, slug, tok).await {
@@ -240,13 +244,14 @@ pub(super) async fn handle_ui_snippets(state: &UiState, query: &HashMap<String, 
         .and_then(|v| v.as_str())
         .unwrap_or("127.0.0.1")
         .to_string();
-    let running_ports: std::collections::HashSet<u16> =
-        live_instances.iter().map(|r| r.port).collect();
     let mut seen_proj_ports: std::collections::HashSet<u16> = std::collections::HashSet::new();
     let mut perm_projects: Vec<Value> = load_permanent_instances()
         .into_iter()
         .map(|p| {
-            seen_proj_ports.insert(p.port);
+            let active = live_instances.iter().find(|r| runs_here(r, &p));
+            if active.is_some() {
+                seen_proj_ports.insert(p.port);
+            }
             let name = Path::new(&p.folder)
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -258,7 +263,7 @@ pub(super) async fn handle_ui_snippets(state: &UiState, query: &HashMap<String, 
                 "name": name,
                 "folder": p.folder,
                 "port": p.port,
-                "active": running_ports.contains(&p.port),
+                "active": active.is_some(),
             })
         })
         .collect();
@@ -356,9 +361,9 @@ pub(super) async fn handle_ui_snippets(state: &UiState, query: &HashMap<String, 
         "os": std::env::consts::OS,
         "readOnlyToken": ro_token,
         "hasReadOnlyToken": !ro_token.is_empty(),
-        "embedOrigins": effective_embed_origins(state),
-        "corsOrigins": effective_cors_origins(state).join(", "),
-        "allowedHosts": effective_allowed_hosts(state).join(", "),
+        "embedOrigins": configured_ui_string_list("embedOrigins").join(" "),
+        "corsOrigins": configured_ui_string_list("corsOrigins").join(", "),
+        "allowedHosts": configured_ui_string_list("allowedHosts").join(", "),
         "embedScriptUrl": format!("{ui_base}/embed.js"),
         "summaryUrl": format!("{ui_base}/api/widgets/summary"),
         "eventsUrl": format!("{ui_base}/api/events"),
@@ -523,7 +528,9 @@ pub(super) fn handle_ui_debug(
             crate::debug_log::set_debug_runtime_enabled(enabled);
             let mut patch = Map::new();
             patch.insert("debug".to_string(), json!(enabled));
-            let _ = crate::config::save_config_patch(patch);
+            if let Err(e) = crate::config::save_config_patch(patch) {
+                return save_failed(e);
+            }
             crate::debug_log::log_event(
                 if enabled { "INFO" } else { "WARN" },
                 "debug",

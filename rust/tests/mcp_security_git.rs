@@ -19,6 +19,7 @@ use common::{norm_path_str, ServerOptions, TempDir, TestServer};
 
 fn run_git(cwd: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
+        .args(["-c", "core.fsmonitor=false"]) // else a watcher process outlives each test repository
         .args(args)
         .current_dir(cwd)
         .output()

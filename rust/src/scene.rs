@@ -103,8 +103,12 @@ impl SceneLog {
             pending_save: Arc::new(Mutex::new(None)),
             tree_cache: None,
         };
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+        if let Ok(raw) = crate::config::read_json_text(&path) {
+            let read = serde_json::from_str::<Value>(&raw);
+            if read.is_err() {
+                crate::config::set_aside_damaged(&path);
+            }
+            if let Ok(val) = read {
                 let mut max_ev_seq = 0u64;
                 if let Some(arr) = val.get("events").and_then(|v| v.as_array()) {
                     let start = arr.len().saturating_sub(SCENE_MAX);
@@ -1333,7 +1337,8 @@ pub fn read_scene_file_window(
         fs::read(abs)
             .ok()
             .filter(|b| !b.contains(&0))
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            // Only text that can be saved back as it was: a lossy copy would replace every accent.
+            .and_then(|b| String::from_utf8(b).ok())
     } else {
         None
     };
@@ -1645,5 +1650,19 @@ mod tests {
         ev_cmd.insert("commande".into(), json!("git status"));
         log.push(ev_cmd);
         assert!(log.get_cached_tree(&root, TREE_CACHE_TTL).is_none());
+    }
+
+    #[test]
+    fn text_that_is_not_utf8_is_shown_but_not_offered_for_editing() {
+        let dir = std::env::temp_dir().join(format!("rebound-scene-latin-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for (name, bytes, editable) in [("old.txt", &b"caf\xE9\n"[..], false), ("new.txt", "caf\u{e9}\n".as_bytes(), true)] {
+            let file = dir.join(name);
+            fs::write(&file, bytes).unwrap();
+            let shown = read_scene_file_window(&dir, &HashMap::new(), &file, 1, 100, true);
+            assert_eq!(shown["ok"], true, "{shown}");
+            assert_eq!(shown["texte"].is_string(), editable, "{shown}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

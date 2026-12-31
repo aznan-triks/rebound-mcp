@@ -927,9 +927,7 @@ pub fn run_init(opts: InitOptions) -> Result<Value> {
     }
     if touched_easy {
         let cfg_p = crate::config::config_file();
-        if cfg_p.is_file() {
-            let _ = fs::copy(&cfg_p, cfg_p.with_extension("json.bak"));
-        }
+        crate::config::keep_backup(&cfg_p);
         let json_txt = serde_json::to_string_pretty(&Value::Object(easy))? + "\n";
         write_atomic(&cfg_p, json_txt.as_bytes(), false)?;
         crate::config::invalidate_config_caches();
@@ -958,9 +956,7 @@ pub fn run_init(opts: InitOptions) -> Result<Value> {
             let st = crate::supervisor::ensure_startup_entry(auto);
             actions.push(format!("autostart={auto} ({st})"));
         }
-        if sb_path.is_file() {
-            let _ = fs::copy(&sb_path, sb_path.with_extension("json.bak"));
-        }
+        crate::config::keep_backup(&sb_path);
         let json_txt = serde_json::to_string_pretty(&Value::Object(sb))? + "\n";
         write_atomic(&sb_path, json_txt.as_bytes(), false)?;
     }
@@ -2142,7 +2138,9 @@ async fn start_inner(folder_override: Option<&str>) -> Result<String> {
     )
 }
 
-pub async fn stop_sandbox(keep_docker: bool) -> Result<()> {
+/// Stops what the sandbox session started. Docker Desktop and WSL also serve the user's other work, so they are
+/// always left running (`_keep_docker` is kept for the callers).
+pub async fn stop_sandbox(_keep_docker: bool) -> Result<()> {
     let cfg = load_sandbox_config()?;
     step("== 1/5 Funnel");
     crate::tunnel::stop_funnel_for_local_port(cfg.port).await;
@@ -2178,7 +2176,6 @@ pub async fn stop_sandbox(keep_docker: bool) -> Result<()> {
         .or_else(|| resolve_container_cli(running_engine, &cfg.custom_cli).ok())
         .unwrap_or_else(docker_bin);
 
-    let mut engine_up = false;
     if running_linux_bwrap {
         step("== 3/5 Native Linux bubblewrap (ephemeral per-command namespaces already exited)");
     } else if running_wsl {
@@ -2188,9 +2185,10 @@ pub async fn stop_sandbox(keep_docker: bool) -> Result<()> {
         step("== 3/5 Direct mode (no container to remove)");
     } else {
         step(&format!("== 3/5 Sandbox and guard ({running_engine})"));
-        engine_up = container_cli_ok(&container_cli_bin).await;
-        if engine_up {
+        if container_cli_ok(&container_cli_bin).await {
             remove_containers(&cfg, &container_cli_bin).await;
+        } else {
+            step(&format!("  {running_engine} does not answer: its containers were left as they are."));
         }
     }
 
@@ -2207,7 +2205,6 @@ pub async fn stop_sandbox(keep_docker: bool) -> Result<()> {
         }
     }
 
-    let mut keep = keep_docker || !running_docker;
     if running_linux_bwrap {
         step("== 5/5 Native bubblewrap cleanup (Docker untouched)");
     } else if running_wsl {
@@ -2216,41 +2213,7 @@ pub async fn stop_sandbox(keep_docker: bool) -> Result<()> {
     } else if !running_docker {
         step(&format!("== 5/5 {running_engine} cleanup (containers removed, host daemon untouched)"));
     } else {
-        step("== 5/5 Docker cleanup");
-        if !keep && engine_up {
-            let names = run_container_cli(&container_cli_bin, &["ps", "--format", "{{.Names}}"]).await.unwrap_or_default();
-            let others: Vec<&str> = names
-                .lines()
-                .map(str::trim)
-                .filter(|n| !n.is_empty() && *n != cfg.work_container && *n != cfg.guard_container)
-                .collect();
-            if !others.is_empty() {
-                keep = true;
-                step(&format!("  Keeping Docker running: other containers are active ({}).", others.join(", ")));
-            }
-        }
-        if !keep {
-            #[cfg(target_os = "windows")]
-            {
-                let _ = Command::new("taskkill")
-                    .args(["/F", "/IM", "Docker Desktop.exe", "/IM", "com.docker.backend.exe", "/IM", "com.docker.build.exe", "/IM", "docker-sandbox.exe"])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .await;
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                let _ = Command::new("wsl.exe").arg("--shutdown").stdout(Stdio::null()).stderr(Stdio::null()).status().await;
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let _ = Command::new(&container_cli_bin).args(["desktop", "stop"]).stdout(Stdio::null()).stderr(Stdio::null()).status().await;
-            }
-            #[cfg(target_os = "linux")]
-            {
-                // On Linux, dockerd is a lightweight system daemon; leave it running.
-                step("  Sandbox containers removed (system dockerd left running).");
-            }
-        }
+        step("== 5/5 Docker cleanup (sandbox containers only, Docker itself is left running)");
     }
     let _ = fs::remove_file(sandbox_state_file());
 
@@ -2263,23 +2226,6 @@ pub async fn stop_sandbox(keep_docker: bool) -> Result<()> {
     let funnel_status = cmd_stdout(&tailscale_bin(), &["funnel", "status"]).await;
     if crate::tunnel::funnel_route_active(&funnel_status, cfg.port, None) {
         problems.push("Funnel still active".into());
-    }
-    #[cfg(target_os = "windows")]
-    if !keep {
-        let mut sys = sysinfo::System::new();
-        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-        let watched = ["docker desktop", "com.docker.backend", "docker-sandbox", "vmmem", "vmmemwsl"];
-        let mut left: Vec<String> = sys
-            .processes()
-            .values()
-            .map(|p| p.name().to_string_lossy().to_lowercase().trim_end_matches(".exe").to_string())
-            .filter(|n| watched.contains(&n.as_str()))
-            .collect();
-        left.sort();
-        left.dedup();
-        if !left.is_empty() {
-            problems.push(format!("still running: {}", left.join(", ")));
-        }
     }
     if !problems.is_empty() {
         bail!("Something is still running: {}.", problems.join("; "));

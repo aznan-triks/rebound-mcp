@@ -83,17 +83,7 @@ pub fn normalize_account_prefix_filter(raw: &str) -> Option<String> {
     None
 }
 
-fn extract_url_account_prefix(url: &str) -> String {
-    let low = url.to_ascii_lowercase();
-    if let Some(idx) = low.find("/u/") {
-        let after = &url[idx + 3..];
-        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if !digits.is_empty() {
-            return format!("/u/{digits}");
-        }
-    }
-    String::new()
-}
+use crate::web_agent_sessions::extract_google_account_prefix as extract_url_account_prefix;
 
 fn browser_matches_filter(tab_browser: &str, filter: &str) -> bool {
     let fq = filter.trim().to_ascii_lowercase();
@@ -120,7 +110,13 @@ fn account_prefix_matches(tab_url: &str, tab_acct: &str, filter: &str) -> bool {
         extract_url_account_prefix(tab_url)
     };
     if want == "/u/0" {
-        actual.is_empty() || actual == "/u/0"
+        // A site without account numbers says nothing about the account.
+        actual == "/u/0"
+            || (actual.is_empty()
+                && url::Url::parse(tab_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(|h| h == "google.com" || h.ends_with(".google.com")))
+                    .unwrap_or(false))
     } else {
         actual == want
     }
@@ -998,6 +994,68 @@ fn ext_client_id_from_target(target_id: &str) -> Option<String> {
     if cid.is_empty() { None } else { Some(cid.to_string()) }
 }
 
+fn not_reached(endpoints: &[CdpEndpoint], browsers: &[ConnectedUploadBrowser]) -> Vec<String> {
+    endpoints
+        .iter()
+        .filter(|ep| !browsers.iter().any(|b| b.ep.port == ep.port))
+        .map(|ep| format!("{} (port {})", ep.browser, ep.port))
+        .collect()
+}
+
+fn refuse_if_unseen(unseen: &[String]) -> Result<()> {
+    if !unseen.is_empty() {
+        bail!(
+            "Cannot tell whether the same page is also open in {}: nothing was sent. Call browser_upload(action='list_tabs') and pass the exact target_id.",
+            unseen.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn upload_dedup_key(t: &CdpTabInfo) -> (String, String) {
+    (
+        normalize_browser_family(&t.browser),
+        t.url.trim().split('#').next().unwrap_or("").trim_end_matches('/').to_ascii_lowercase(),
+    )
+}
+
+/// Matching tabs the extension did not list, and the browsers that could not be asked (one that
+/// has the extension is already covered by it).
+async fn tabs_outside_extension(
+    ext_tabs: &[CdpTabInfo],
+    ext_families: &std::collections::HashSet<String>,
+    opts: &BrowserUploadOptions,
+    step_timeout: Duration,
+) -> (Vec<CdpTabInfo>, Vec<String>) {
+    let mut endpoints = resolve_cdp_endpoints(None).await.unwrap_or_default();
+    if let Some(bf) = opts.browser.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto")) {
+        endpoints.retain(|ep| browser_matches_filter(&ep.browser, bf));
+    }
+    if endpoints.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let browsers = connect_all_upload_endpoints(&endpoints, step_timeout).await.unwrap_or_default();
+    endpoints.retain(|ep| !ext_families.contains(&normalize_browser_family(&ep.browser)));
+    let unreachable = not_reached(&endpoints, &browsers);
+    let mut ext_keys: Vec<(String, String)> = ext_tabs.iter().map(upload_dedup_key).collect();
+    let mut tabs = Vec::new();
+    for b in &browsers {
+        tabs.extend(filter_matching_tabs(&b.tabs, opts).into_iter().filter(|t| !already_listed(&mut ext_keys, t)).cloned());
+    }
+    close_all_upload_browsers(browsers).await;
+    (tabs, unreachable)
+    }
+
+/// Each extension tab hides one CDP tab, not every tab of the same address (another profile).
+fn already_listed(ext_keys: &mut Vec<(String, String)>, tab: &CdpTabInfo) -> bool {
+    let key = upload_dedup_key(tab);
+    let found = ext_keys.iter().position(|k| *k == key);
+    if let Some(i) = found {
+        ext_keys.swap_remove(i);
+    }
+    found.is_some()
+}
+
 async fn try_execute_browser_upload_via_extension(
     opts: &BrowserUploadOptions,
     resolved: &[(String, String)],
@@ -1050,6 +1108,7 @@ async fn try_execute_browser_upload_via_extension(
 
     let mut flat_tabs: Vec<CdpTabInfo> = Vec::new();
     let mut tab_client: Vec<String> = Vec::new();
+    let mut silent_clients: Vec<String> = Vec::new();
     let mut scanned: Vec<Value> = Vec::new();
     for (cid, browser) in &matched_clients {
         let list_res = match send_ui_ext_command(
@@ -1060,7 +1119,10 @@ async fn try_execute_browser_upload_via_extension(
         .await
         {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(_) => {
+                silent_clients.push(browser.clone());
+                continue;
+            }
         };
         let tabs_arr = list_res
             .get("tabs")
@@ -1209,15 +1271,7 @@ async fn try_execute_browser_upload_via_extension(
                 }
                 if !cdp_eps.is_empty() {
                     if let Ok(mut cdp_browsers) = connect_all_upload_endpoints(&cdp_eps, step_timeout).await {
-                        let ext_keys: std::collections::HashSet<(String, String)> = flat_tabs
-                            .iter()
-                            .map(|t| {
-                                (
-                                    normalize_browser_family(&t.browser),
-                                    t.url.trim().split('#').next().unwrap_or("").trim_end_matches('/').to_ascii_lowercase(),
-                                )
-                            })
-                            .collect();
+                        let mut ext_keys: Vec<(String, String)> = flat_tabs.iter().map(upload_dedup_key).collect();
                         let mut cdp_added = false;
                         for b in cdp_browsers.iter_mut() {
                             combined_scanned.push(json!({
@@ -1259,13 +1313,9 @@ async fn try_execute_browser_upload_via_extension(
                                         continue;
                                     }
                                 }
-                                let key = (
-                                    normalize_browser_family(&t.browser),
-                                    t.url.trim().split('#').next().unwrap_or("").trim_end_matches('/').to_ascii_lowercase(),
-                                );
-                                if ext_keys.contains(&key) {
-                                    continue;
-                                }
+                                if already_listed(&mut ext_keys, t) {
+                                                                    continue;
+                                                                }
                                 cdp_added = true;
                                 tabs_json.push(json!({
                                     "targetId": t.target_id,
@@ -1303,17 +1353,19 @@ async fn try_execute_browser_upload_via_extension(
         })).unwrap_or_default()));
     }
 
-    // Upload mode: enforce 16 MB per-file cap for JSON payload (fallback to CDP for huge media).
-    const MAX_EXT_UPLOAD_BYTES: u64 = 16 * 1024 * 1024;
+    // The app takes messages of 16 MiB at most and base64 adds a third (larger files go through CDP).
+    const MAX_EXT_UPLOAD_BYTES: u64 = 11 * 1024 * 1024;
+    let mut total_bytes: u64 = 0;
     let mut payload_files: Vec<Value> = Vec::with_capacity(resolved.len());
     let mut rel_paths: Vec<String> = Vec::with_capacity(resolved.len());
     for (rel, abs) in resolved {
         let Ok(meta) = std::fs::metadata(abs) else {
             return Some(Err(anyhow!("File not found for upload: {rel}")));
         };
-        if meta.len() > MAX_EXT_UPLOAD_BYTES {
+        total_bytes += meta.len();
+        if total_bytes > MAX_EXT_UPLOAD_BYTES {
             return if explicit_ext_tid {
-                Some(Err(anyhow!("File '{rel}' exceeds 16 MB limit for extension upload.")))
+                Some(Err(anyhow!("The files exceed the 11 MB limit of an upload through the extension (at '{rel}'): nothing was sent.")))
             } else {
                 None
             };
@@ -1334,8 +1386,21 @@ async fn try_execute_browser_upload_via_extension(
         rel_paths.push(rel.clone());
     }
 
-    if !explicit_ext_tid && filter_matching_tabs(&flat_tabs, opts).is_empty() {
-        return None;
+    if !explicit_ext_tid {
+        if filter_matching_tabs(&flat_tabs, opts).is_empty() {
+            return None;
+        }
+        // The same page may be open in a browser the extension does not see: count its tabs too.
+        let known: std::collections::HashSet<String> =
+            matched_clients.iter().map(|(_, b)| normalize_browser_family(b)).collect();
+        let mut unseen: Vec<String> =
+            silent_clients.iter().map(|b| format!("{b} (extension not answering)")).collect();
+        let (tabs, unreachable) = tabs_outside_extension(&flat_tabs, &known, opts, step_timeout).await;
+        flat_tabs.extend(tabs);
+        unseen.extend(unreachable);
+        if let Err(e) = refuse_if_unseen(&unseen) {
+            return Some(Err(e));
+        }
     }
     let picked_tab = match select_matching_tab_strict(&flat_tabs, opts) {
         Ok(t) => t.clone(),
@@ -1373,13 +1438,9 @@ async fn try_execute_browser_upload_via_extension(
                 rel_paths.join(", ")
             )))
         }
-        Err(e) => {
-            if explicit_ext_tid {
-                Some(Err(e))
-            } else {
-                None
-            }
-        }
+        // Perhaps already attached: another way could attach the files twice.
+        Err(e) if explicit_ext_tid || crate::aistudio::is_unknown_outcome(&e) => Some(Err(e)),
+        Err(_) => None,
     }
 }
 
@@ -1430,6 +1491,12 @@ pub async fn execute_browser_upload(
         endpoints = filtered;
     }
     let mut browsers = connect_all_upload_endpoints(&endpoints, step_timeout).await?;
+    if opts.action != "list_tabs" && opts.target_id.is_none() && opts.cdp_port.is_none() {
+        if let Err(e) = refuse_if_unseen(&not_reached(&endpoints, &browsers)) {
+            close_all_upload_browsers(browsers).await;
+            return Err(e);
+        }
+    }
 
     let result: Result<String> = async {
         // Flatten tabs across ALL open Chromium browsers & profiles so cross-browser ambiguity is ALWAYS caught.
@@ -1594,6 +1661,51 @@ pub async fn execute_browser_upload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_account_is_read_from_the_whole_address() {
+        let ok = |url: &str, want: &str| account_prefix_matches(url, "", want);
+        assert!(ok("https://colab.research.google.com/drive/1?authuser=2", "/u/2"));
+        assert!(!ok("https://colab.research.google.com/drive/1?authuser=2", "/u/0"));
+        assert!(ok("https://colab.research.google.com/drive/1", "/u/0"));
+        assert!(!ok("https://example.com/upload", "/u/0"), "this site has no such account");
+        assert!(!ok("https://notgoogle.com/", "/u/0"));
+        }
+
+        #[test]
+        fn a_browser_that_cannot_be_asked_blocks_the_choice() {
+            let ep = CdpEndpoint {
+                browser: "Brave".into(),
+                port: 9333,
+                ws_path: String::new(),
+                source: "test".into(),
+                pid: None,
+                profiles: Vec::new(),
+                window_titles: Vec::new(),
+            };
+            let err = refuse_if_unseen(&not_reached(&[ep], &[])).unwrap_err().to_string();
+            assert!(err.contains("Brave (port 9333)") && err.contains("nothing was sent"), "{err}");
+            assert!(refuse_if_unseen(&[]).is_ok());
+        }
+
+        #[test]
+        fn the_same_page_in_two_profiles_is_two_tabs() {
+        let tab = |id: &str| CdpTabInfo {
+            target_id: id.into(),
+            browser_context_id: id.into(),
+            browser: "Chrome".into(),
+            cdp_port: 0,
+            title: "Gemini".into(),
+            url: "https://gemini.google.com/app".into(),
+            account_prefix: String::new(),
+            account_label: String::new(),
+            visible: None,
+            has_focus: None,
+        };
+        let mut ext_keys = vec![upload_dedup_key(&tab("ext:c:1"))];
+        assert!(already_listed(&mut ext_keys, &tab("A")), "the tab the extension already gave");
+        assert!(!already_listed(&mut ext_keys, &tab("B")), "the one of the other profile");
+        }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 

@@ -201,7 +201,19 @@ fn parse_desktop_ini_icon_path(project_root: &Path) -> Option<PathBuf> {
     };
     // Only allow actual image files (skip shell32.dll / exe / non-image files)
     mime_and_ext_for_path(&resolved)?;
-    resolved.is_file().then_some(resolved)
+    is_public_icon(project_root, &resolved).then_some(resolved)
+}
+
+/// The icon is served without a token and its path comes from a project file: outside the project only true icon
+/// formats are allowed, never a photo or a screenshot.
+fn is_public_icon(project_root: &Path, file: &Path) -> bool {
+    let (Ok(root), Ok(real)) = (fs::canonicalize(project_root), fs::canonicalize(file)) else {
+        return false;
+    };
+    let is_icon = real
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("ico") || e.eq_ignore_ascii_case("svg"));
+    real.is_file() && (is_icon || real.starts_with(root))
 }
 
 fn expand_simple_env(input: &str) -> String {
@@ -336,7 +348,7 @@ fn parse_linux_directory_icon_path(project_root: &Path) -> Option<PathBuf> {
         }
     };
     mime_and_ext_for_path(&expanded)?;
-    expanded.is_file().then_some(expanded)
+    is_public_icon(project_root, &expanded).then_some(expanded)
 }
 
 fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
@@ -757,6 +769,24 @@ pub fn mcp_server_icons(project_root: &Path, public_url: &str) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tokenless_icon_route_never_serves_a_photo_from_outside_the_project() {
+        let project = temp_dir("public-in");
+        let outside = temp_dir("public-out");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        for f in [project.join("logo.png"), outside.join("photo.png"), outside.join("app.ico")] {
+            fs::write(f, b"x").unwrap();
+        }
+        assert!(is_public_icon(&project, &project.join("logo.png")));
+        assert!(is_public_icon(&project, &outside.join("app.ico")));
+        assert!(!is_public_icon(&project, &outside.join("photo.png")));
+        let climbing = project.join("..").join(outside.file_name().unwrap()).join("photo.png");
+        assert!(!is_public_icon(&project, &climbing));
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&outside);
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(

@@ -991,9 +991,11 @@
     return dispatchSyntheticPointerClick(el, computeElementPoint(el));
   }
 
-  async function humanPressKey(key, mods) {
+  // target: the field that must receive the key. Without it, the key goes to the page.
+  async function humanPressKey(key, mods, target) {
     const k = String(key || 'Escape');
     const m = mods || {};
+    if (target && typeof target.focus === 'function') target.focus();
     if (humanActor) {
       try {
         const resp = await humanActor({
@@ -1009,7 +1011,7 @@
       } catch { /* fallback */ }
     }
     if (typeof document !== 'undefined' && typeof KeyboardEvent === 'function') {
-      document.dispatchEvent(new KeyboardEvent('keydown', {
+      (target || document).dispatchEvent(new KeyboardEvent('keydown', {
         key: k,
         code: m.code || k,
         ctrlKey: Boolean(m.ctrlKey),
@@ -1391,9 +1393,11 @@
     const added = [];
     for (const seq of list) {
       setNativeInputElValue(inp, seq);
-      await humanPressKey('Enter');
+      await humanPressKey('Enter', {}, inp);
       await bgSleep(80);
-      added.push(seq);
+      // AI Studio empties the field when it turns the text into a chip: text still there = not taken.
+      if (String(inp.value || '').trim() !== seq) added.push(seq);
+      else setNativeInputElValue(inp, '');
     }
     return { found: true, added };
   }
@@ -2288,25 +2292,62 @@
 
   // ---- 8. Transient Error Auto-Recovery, Rerun, Branching, DOM Compaction & Generated Media Extraction ----
 
+  // The banners AI Studio writes in place of an answer. Without an error marker in the page, every sentence of the
+  // turn must be one of them: an answer that only talks about an outage is never relaunched.
+  const BANNER_SENTENCE_RE = new RegExp(
+    '^(?:error\\W+)?(?:\\d{3}\\W+)?(?:the\\s+|this\\s+)?(?:' + [
+      "model\\s+isn['\u2019]t\\s+available(?:\\s+right\\s+now)?",
+      'model\\s+is\\s+(?:currently\\s+|temporarily\\s+)?(?:unavailable|overloaded)',
+      '(?:service|model)\\s+(?:is\\s+)?(?:currently\\s+|temporarily\\s+)?(?:unavailable|overloaded)',
+      'temporarily\\s+unavailable|currently\\s+overloaded',
+      '(?:daily\\s+)?(?:quota|limit)\\s+(?:exceeded|reached)|daily\\s+(?:limit|quota)',
+      'resource\\s+(?:has\\s+been\\s+)?exhausted|rate\\s+limit\\s+(?:exceeded|reached)|too\\s+many\\s+requests',
+      "you(?:['\u2019]ve|\\s+have)?\\s+(?:exceeded|reached)\\s+your\\s+[\\w\\s]{0,30}(?:quota|limit)",
+      'an\\s+internal\\s+error\\s+(?:has\\s+)?occurred|une\\s+erreur\\s+interne\\s+est\\s+survenue',
+      'failed\\s+to\\s+(?:generate\\s+content|run\\s+prompt)|unable\\s+to\\s+process\\s+your\\s+request',
+      'network\\s+error|something\\s+went\\s+wrong',
+      'please\\s+(?:wait|try|retry|check)\\b.*|(?:wait|try|retry)\\s+[\\w\\s]*(?:again|later|minute)[\\w\\s]*|r[e\u00e9]essayez\\b.*',
+    ].join('|') + ')(?:\\s*[:(].*|,\\s*(?:please|try|wait)\\b.*)?$', 'i');
+
+  function isErrorBannerText(txt) {
+    const sentences = String(txt || '')
+      .replace(/^(?:model\s+)?\d{1,2}:\d{2}(?:\s*[ap]\.?m\.?)?\s+/i, '')
+      .split(/[.!]+(?:\s+|$)/)
+      .map(s => s.trim())
+      .filter(Boolean);
+    return sentences.length > 0 && sentences.every(s => BANNER_SENTENCE_RE.test(s));
+  }
+
   /**
    * Detects AI Studio transient/availability/quota turn errors such as:
    * "Model isn't available right now. Please wait a minute and try again."
    * Strictly guards against false positives on normal long model replies or tool calls.
    */
   function detectTransientTurnError(turnTextOrEl, notices) {
+    const flat = s => String(s || '').replace(/\s+/g, ' ').trim();
     let rawText = '';
+    let markerText = '';
     let hasErrorMarker = false;
     if (typeof turnTextOrEl === 'string') {
       rawText = turnTextOrEl;
     } else if (turnTextOrEl && typeof turnTextOrEl === 'object') {
       rawText = String(turnTextOrEl.textContent || '');
       if (typeof turnTextOrEl.querySelector === 'function') {
-        hasErrorMarker = Boolean(turnTextOrEl.querySelector(
+        const marker = turnTextOrEl.querySelector(
           '.error, [class*="error"], [role="alert"], mat-icon[data-mat-icon-name*="error" i], .model-error, ms-error-message'
-        ));
+        );
+        markerText = flat(marker && marker.textContent);
+        // On a long answer, a class named "error" (code colors, formulas) only vouches for its own text.
+        hasErrorMarker = Boolean(marker) && flat(rawText).length <= 420;
+      }
+      if (!hasErrorMarker && typeof turnTextOrEl.cloneNode === 'function') {
+        // Button and icon labels are not part of the answer.
+        const clone = turnTextOrEl.cloneNode(true);
+        clone.querySelectorAll('button, mat-icon, .material-symbols-outlined, .material-icons, .google-symbols, .turn-footer, ms-turn-actions').forEach(n => n.remove());
+        rawText = String(clone.textContent || '');
       }
     }
-    const clean = String(rawText || '').replace(/\s+/g, ' ').trim();
+    const clean = flat(rawText);
     const noticeList = Array.isArray(notices) ? notices.map(s => String(s || '').trim()).filter(Boolean) : [];
     const combinedNotices = noticeList.join(' | ');
 
@@ -2321,11 +2362,7 @@
       // Short error-shaped turn (or explicit error DOM marker / snackbar notice)
       if (!trustedErrorSource && txt.length > 420) return null;
       // Without a DOM error marker or snackbar notice, ignore conversational prose/explanations that merely discuss HTTP codes or errors.
-      const looksConversational = !trustedErrorSource && (
-        txt.length > 220 ||
-        /\?/.test(txt) ||
-        /(?:^|\s)(?:par\s+exemple|for\s+example|means|signifie|indique|common\s+status|code\s+http|http\s+status|voici|here\s+is|you\s+can|tu\s+peux)\b/i.test(txt)
-      );
+      const looksConversational = !trustedErrorSource && !isErrorBannerText(txt);
       if (/(?:quota\s*exceeded|daily\s*(?:limit|quota)|resource\s*exhausted|rate\s*limit\s*(?:exceeded|reached)|too\s*many\s*requests|exceeded\s+your\s+current\s+quota)/i.test(txt) && !looksConversational) {
         return { matched: true, kind: 'quota', reason: txt.slice(0, 140), waitSec: 12 };
       }
@@ -2348,10 +2385,11 @@
       return null;
     };
 
-    const hitTurn = inspectText(clean, false);
+    const hitTurn = inspectText(clean, false) || inspectText(markerText, false);
     if (hitTurn) return hitTurn;
-    // Only fall back to toast/snackbar notices when the latest model turn is empty or tiny (failed before streaming)
-    if (clean.length < 180 && combinedNotices) {
+    // Only fall back to toast/snackbar notices when the latest model turn has no text (failed before streaming): a
+    // short answer is an answer, even while an old notice is still displayed.
+    if (combinedNotices && !/\p{L}{2,}[^\p{L}]+\p{L}{2,}/u.test(clean)) {
       const hitNotice = inspectText(combinedNotices, true);
       if (hitNotice) return hitNotice;
     }
@@ -2633,7 +2671,7 @@
       await humanClick(saveBtn);
       await bgSleep(180);
     } else {
-      await humanPressKey('Enter');
+      await humanPressKey('Enter', {}, titleInp);
     }
     return { ok: true, action: 'set_title', title: cleanTitle };
   }
@@ -2665,7 +2703,7 @@
     await bgSleep(140);
     const okBtn = [...dialog.querySelectorAll('button:not([disabled])')].filter(isVisible).find(b => /\b(save|add|insert|done|ok|ajouter)\b/i.test(`${b.getAttribute('aria-label') || ''} ${b.textContent || ''}`));
     if (okBtn) await humanClick(okBtn);
-    else await humanPressKey('Enter');
+    else await humanPressKey('Enter', {}, inp);
     await bgSleep(200);
     return { ok: true, action: 'attach_youtube', url: cleanUrl };
   }

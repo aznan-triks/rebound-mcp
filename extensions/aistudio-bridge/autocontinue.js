@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.64.1';
+  const AUTOCONTINUE_VERSION = '3.65.0';
 
   function compareSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
@@ -521,6 +521,16 @@
     }
   }
 
+  /** True while the address names no conversation yet (home page, new chat, project or gem page). */
+  function isBlankChatUrl(rawUrl) {
+    try {
+      const p = new URL(String(rawUrl || '')).pathname.replace(/\/+$/, '').replace(/^\/u\/\d+(?=\/|$)/i, '');
+      return !p || /^\/(?:app|new|gem\/[^/]+|projects?\/[^/]+|c\/new-chat|a\/chat(?:\/s\/new)?)$/i.test(p);
+    } catch {
+      return true;
+    }
+  }
+
   function isNonGenerationStopLabel(rawText) {
     const raw = String(rawText || '').replace(/\s+/g, ' ').trim();
     if (!raw) return false;
@@ -611,6 +621,20 @@
     );
   }
 
+  // Generic labels ("Confirm", "Accept", "Run") also close payment, deletion or "leave the page" dialogs:
+  // a Cancel button beside them proves nothing, the request itself must name a tool.
+  function isToolRequestText(text) {
+    const raw = String(text || '');
+    const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+    return /\b(mcp|rebound|tools?|outils?|connectors?|connecteurs?|commands?|commandes?)\b/i.test(ascii);
+  }
+
+  function scoreAllowButton(btn, ctxText, opts) {
+    const hasCtx = isToolPermissionContextText(ctxText) || hasRefusalSiblingButton(btn);
+    const score = isAllowButtonLabel(cleanButtonLabel(btn), hasCtx, opts);
+    return score === 1 && !isToolRequestText(ctxText) ? 0 : score;
+  }
+
   function isToolPermissionContextText(text) {
     const raw = String(text || '').trim();
     if (!raw) return false;
@@ -663,16 +687,13 @@
     }
   }
 
+  // Attach / extract tags are orders only when they close the answer, like every other protocol tag:
+  // an explanation that mentions them must never upload or save anything.
   function parseAttachDirectives(text) {
-    const raw = String(text || '');
-    if (!raw.trim()) return null;
-    const unquotedTail = stripQuotedProtocolTags(raw).slice(-2400);
-    const re = /\[REBOUND_ATTACH\s*:\s*([^\]]+)\]/gi;
     const paths = [];
     const seen = new Set();
     let includeLatestStudioMedia = false;
-    let m;
-    while ((m = re.exec(unquotedTail)) !== null) {
+    for (const m of findLiveProtocolTagMatches(text, /\[REBOUND_ATTACH\s*:\s*([^\]]+)\]/i)) {
       const inner = String(m[1] || '');
       const parts = inner.split(/[,;|\n]+/);
       for (const part of parts) {
@@ -696,10 +717,7 @@
   }
 
   function parseExtractDirectives(text) {
-    const raw = String(text || '');
-    if (!raw.trim()) return null;
-    const unquotedTail = stripQuotedProtocolTags(raw).slice(-2400);
-    const m = unquotedTail.match(/\[REBOUND_EXTRACT(?:\s*:\s*([^\]]*))?\]/i);
+    const m = findLiveProtocolTagMatches(text, /\[REBOUND_EXTRACT(?:\s*:\s*([^\]]*))?\]/i)[0];
     if (!m) return null;
     const rawTarget = String(m[1] || '').trim().replace(/^["'`\u00ab]+|["'`\u00bb]+$/g, '').trim();
     if (!rawTarget) {
@@ -778,15 +796,15 @@
       : `Rebound Auto extracted and saved the generated media into the project: ${joined}. Continue remaining steps or end with [REBOUND_DONE].`;
   }
 
-  const PROTOCOL_TAG_ANY_RE = /\[REBOUND_(?:DONE|ASK|CONTINUE|WAIT(?::[^\]]*)?|ATTACH(?::[^\]]*)?|EXTRACT(?::[^\]]*)?)\]/gi;
+  const PROTOCOL_TAG_ANY_RE = /\[REBOUND_(?:DONE|ASK|CONTINUE|(?:WAIT|ATTACH|EXTRACT)(?:\s*:[^\]]*)?)\]/gi;
 
-  function findLiveProtocolTagMatch(text, tagRe) {
+  function findLiveProtocolTagMatches(text, tagRe) {
     const raw = String(text || '');
-    if (!raw.trim()) return null;
+    if (!raw.trim()) return [];
     const unquotedTail = stripQuotedProtocolTags(raw).slice(-1400);
     const re = new RegExp(tagRe.source, 'gi');
     const metaBeforeRe = /(?:^|[\n.!?;:])[^\n.!?;:]{0,64}\b(?:sans|pas|non|without|not|no|par|with|avec|ou|or|comme|like|sur|pour|about|regarding|concerning|contre|entre|dans|de|du|des|emit(?:s|ting)?|emets?|emette|envoie|send(?:s|ing)?|balise|tag|marqueur|marker|mot-cle|keyword|literal|exemple|example|ecris|write|retourne|return(?:s|ing)?|ajoute|add(?:s|ing)?|contient|contains|mentionne|mentions|parse(?:r|s|ing)?|detecte|detects|declenche|triggers|ignore|ignores|faux|fausse|false|termine\s+par|end\s+with)\s*[:(]?\s*$/i;
-    let found = null;
+    const found = [];
     let m;
     while ((m = re.exec(unquotedTail)) !== null) {
       const beforeRaw = unquotedTail.slice(Math.max(0, m.index - 80), m.index);
@@ -806,9 +824,13 @@
       const afterWithoutPeers = afterRaw.replace(PROTOCOL_TAG_ANY_RE, ' ');
       const afterCleaned = afterWithoutPeers.replace(/[\s.*_]+/g, '').trim();
       if (afterCleaned.length > 0) continue;
-      found = m;
+      found.push(m);
     }
     return found;
+  }
+
+  function findLiveProtocolTagMatch(text, tagRe) {
+    return findLiveProtocolTagMatches(text, tagRe).pop() || null;
   }
 
   function parseWaitDirective(text) {
@@ -1073,6 +1095,26 @@
     'check_access_request',
   ]);
 
+  const FREQ_THROTTLE_FR = 'messages?\\s+trop\\s+frequent(?:e?s)?|requetes?\\s+trop\\s+frequent(?:e?s)?|envoyez?\\s+des\\s+messages?\\s+trop\\s+(?:vite|rapidement|frequemment)|trop\\s+de\\s+(?:messages|requetes|demandes)|ralentissez|veuillez\\s+patienter\\s+avant\\s+d[\'\u2019]envoyer';
+  const FREQ_THROTTLE_EN = "(?:sending\\s+)?messages?\\s+too\\s+(?:fast|quick(?:ly)?|frequent(?:ly)?)|sending\\s+too\\s+(?:fast|quick(?:ly)?|many)|too\\s+many\\s+(?:messages|requests)|slow\\s+down(?:,\\s*you(?:'re|\\s+are)\\s+sending)?";
+  const FREQ_THROTTLE_ZH = '\u53d1\u9001\u6d88\u606f\u8fc7\u4e8e\u9891\u7e41|\u6d88\u606f\u8fc7\u4e8e\u9891\u7e41|\u8bf7\u6c42\u8fc7\u4e8e\u9891\u7e41|\u64cd\u4f5c\u8fc7\u4e8e\u9891\u7e41|\u53d1\u9001\u592a\u5feb|\u8bf7\u6c42\u592a\u9891\u7e41';
+  const FREQ_THROTTLE_RE = new RegExp(`\\b(?:${FREQ_THROTTLE_FR}|${FREQ_THROTTLE_EN}|rate[\\s-]*limit(?:ed)?(?:\\s+exceeded)?)\\b`, 'i');
+  const FREQ_THROTTLE_ZH_RE = new RegExp(FREQ_THROTTLE_ZH);
+  // A flood notice shown in place of an answer opens with the notice itself.
+  const FREQ_THROTTLE_TURN_RE = new RegExp(
+    `^\\W*(?:(?:error|erreur|sorry|desole|oops|oups|http|429)\\b\\W*)*(?:(?:you|vous)\\b[^.!?]{0,30}?\\b)?(?:${FREQ_THROTTLE_FR}|${FREQ_THROTTLE_EN}|rate[\\s-]*limit(?:ed)?\\s+(?:exceeded|reached|hit))\\b`,
+    'i'
+  );
+  const FREQ_THROTTLE_TURN_ZH_RE = new RegExp(`^.{0,6}(?:${FREQ_THROTTLE_ZH})`);
+
+  /** Same notice read from a model turn: an answer that merely talks about rate limits is an answer. */
+  function parseTurnFrequencyThrottle(text, opts) {
+    const raw = String(text || '').replace(/\s+/g, ' ').trim();
+    const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+    if (/\[REBOUND_|<rebound_/i.test(raw) || !(FREQ_THROTTLE_TURN_RE.test(ascii) || FREQ_THROTTLE_TURN_ZH_RE.test(raw))) return null;
+    return parseFrequencyThrottle(raw, opts);
+  }
+
   /**
    * Detects short anti-flood / send-frequency rate-limit notices across FR/EN/ZH
    * (e.g. DeepSeek "Messages trop frequentes. Veuillez reessayer plus tard.",
@@ -1085,12 +1127,7 @@
     if (isManualStopBannerText(raw)) return null;
     if (parseRateLimitBanner(raw)) return null;
     const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
-    const isFreqThrottle = (
-      /\b(?:messages?\s+trop\s+frequent(?:e?s)?|requetes?\s+trop\s+frequent(?:e?s)?|envoyez?\s+des\s+messages?\s+trop\s+(?:vite|rapidement|frequemment)|trop\s+de\s+(?:messages|requetes|demandes)|ralentissez|veuillez\s+patienter\s+avant\s+d['’]envoyer)\b/i.test(ascii) ||
-      /\b(?:(?:sending\s+)?messages?\s+too\s+(?:fast|quick(?:ly)?|frequent(?:ly)?)|sending\s+too\s+(?:fast|quick(?:ly)?|many)|too\s+many\s+(?:messages|requests)|rate[\s-]*limit(?:ed)?(?:\s+exceeded)?|slow\s+down(?:,\s*you(?:'re|\s+are)\s+sending)?)\b/i.test(ascii) ||
-      /(?:\u53d1\u9001\u6d88\u606f\u8fc7\u4e8e\u9891\u7e41|\u6d88\u606f\u8fc7\u4e8e\u9891\u7e41|\u8bf7\u6c42\u8fc7\u4e8e\u9891\u7e41|\u64cd\u4f5c\u8fc7\u4e8e\u9891\u7e41|\u53d1\u9001\u592a\u5feb|\u8bf7\u6c42\u592a\u9891\u7e41)/.test(raw)
-    );
-    if (!isFreqThrottle) return null;
+    if (!FREQ_THROTTLE_RE.test(ascii) && !FREQ_THROTTLE_ZH_RE.test(raw)) return null;
 
     const o = opts || {};
     const streak = Math.max(0, Number(o.streak || 0) || 0);
@@ -1271,13 +1308,47 @@
     return null;
   }
 
-  function detectAccountRiskInDoc(doc, excludedTurnSelector, nowMs) {
+  const EDITABLE_SELECTOR = 'textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"]';
+
+  /** True for the composer text, or a wrapper that contains some: what the user types is never a site notice. */
+  function holdsDraft(el) {
+    if (el.closest && el.closest(EDITABLE_SELECTOR)) return true;
+    if (typeof el.querySelectorAll !== 'function') return false;
+    return [...el.querySelectorAll(EDITABLE_SELECTOR)].some(e => Boolean(getEditableText(e)));
+  }
+
+  /** Text the site itself shows in `el`: what the user types and the conversation turns are left out. */
+  function noticeTextOf(el, isUserContent) {
+    if (!el.childNodes || !el.childNodes.length) return String(el.textContent || '');
+    let out = '';
+    for (const node of el.childNodes) {
+      if (typeof node === 'string') out += node;
+      else if (node.nodeType === 1) out += isUserContent(node) ? ' ' : noticeTextOf(node, isUserContent);
+      else if (node.nodeType === 3) out += node.textContent || '';
+    }
+    return out;
+  }
+
+  function detectAccountRiskInDoc(doc, excludedTurnSelector, nowMs, adapter) {
     const root = doc || (typeof document !== 'undefined' ? document : null);
     if (!root || typeof root.querySelectorAll !== 'function') return null;
+    const findTurns = name => {
+      try { return adapter && typeof adapter[name] === 'function' ? [...(adapter[name](root) || [])] : []; } catch { return []; }
+    };
+    const userTurns = findTurns('findUserTurns');
+    const modelTurns = findTurns('findModelTurns');
+    const holds = (turns, el) => turns.some(t => t === el || Boolean(t && typeof t.contains === 'function' && t.contains(el)));
+    const isUserContent = el => Boolean(
+      (el.matches && (el.matches(EDITABLE_SELECTOR) || (excludedTurnSelector && el.matches(excludedTurnSelector)))) ||
+      userTurns.includes(el) || modelTurns.includes(el)
+    );
     const isExcluded = el => Boolean(
       !el ||
-      (el.closest && el.closest('#rebound-autocontinue-host')) ||
-      (excludedTurnSelector && el.closest && el.closest(excludedTurnSelector))
+      (el.closest && el.closest(`#rebound-autocontinue-host, ${EDITABLE_SELECTOR}`)) ||
+      holds(userTurns, el) ||
+      // A site alert inside an answer is still the site speaking: generated text never carries role="alert".
+      (!(el.getAttribute && /^alert/.test(el.getAttribute('role') || '')) &&
+        (holds(modelTurns, el) || Boolean(excludedTurnSelector && el.closest && el.closest(excludedTurnSelector))))
     );
     for (const frame of root.querySelectorAll('iframe[src*="turnstile" i], iframe[src*="captcha" i], iframe[title*="challenge" i]')) {
       if (isExcluded(frame) || !isVisible(frame)) continue;
@@ -1312,7 +1383,7 @@
         seen.add(el);
         if (isExcluded(el) || !isVisible(el)) continue;
         if (sel === 'main div' && el.children && el.children.length > 4) continue;
-        const txt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+        const txt = noticeTextOf(el, isUserContent).replace(/\s+/g, ' ').trim();
         if (!txt || txt.length < 10 || txt.length > 380) continue;
         const hit = parseAccountRiskBanner(txt, nowMs);
         if (hit) return hit;
@@ -2001,6 +2072,27 @@
     return /(server is busy|serveur.*occupe|service unavailable|service indisponible|\u670d\u52a1\u5668\u7e41\u5fd9)/i.test(ascii);
   }
 
+  /** A "Continue" button of the site: in the last answer or below it in the conversation column, never in a dialog, menu or older answer. */
+  function findAnswerContinueButton(root, adapter, selector, isContinue) {
+    const turns = adapter.findModelTurns(root);
+    const lastTurn = turns[turns.length - 1] || null;
+    const holds = (el, inner) => el === inner || Boolean(el && typeof el.contains === 'function' && el.contains(inner));
+    const excluded = '#rebound-autocontinue-host, [role="dialog"], [role="alertdialog"], [aria-modal="true"], [class*="cookie"], [class*="consent"], nav, header, aside';
+    const composer = lastTurn ? adapter.findComposer(root) : null;
+    let column = lastTurn ? lastTurn.parentElement : null;
+    for (let p = composer; p; p = p.parentElement) {
+      if (holds(p, lastTurn)) { column = p; break; }
+    }
+    return [...root.querySelectorAll(selector)].find(b => {
+      if (!isVisible(b) || b.disabled || (b.getAttribute && b.getAttribute('aria-disabled') === 'true')) return false;
+      if (b.closest && b.closest(excluded)) return false;
+      if (lastTurn && !holds(lastTurn, b)) {
+        if (!holds(column, b) || !(lastTurn.compareDocumentPosition(b) & 4)) return false;
+      }
+      return isContinue(b);
+    }) || null;
+  }
+
   function findErrorScopedRetryButton(doc, adapter, opts) {
     const root = doc || (typeof document !== 'undefined' ? document : null);
     if (!root || typeof root.querySelectorAll !== 'function') return null;
@@ -2120,7 +2212,7 @@
     // Must NEVER retry or continue automatically.
     const criticalRisk = (snap.accountRisk && snap.accountRisk.critical)
       ? snap.accountRisk
-      : (parseAccountRiskBanner(snap.errorText, hist.nowMs) || parseAccountRiskBanner(snap.lastTurnText, hist.nowMs));
+      : parseAccountRiskBanner(snap.errorText, hist.nowMs);
     if (criticalRisk && criticalRisk.critical) {
       return {
         state: 'account_risk',
@@ -2139,7 +2231,7 @@
     const earlyFreqThrottle = (snap.rateLimit && snap.rateLimit.isFrequencyThrottle)
       ? snap.rateLimit
       : (parseFrequencyThrottle(snap.errorText, { streak: hist.freqThrottleStreak, nowMs: hist.nowMs })
-        || parseFrequencyThrottle(snap.lastTurnText, { streak: hist.freqThrottleStreak, nowMs: hist.nowMs }));
+        || parseTurnFrequencyThrottle(snap.lastTurnText, { streak: hist.freqThrottleStreak, nowMs: hist.nowMs }));
     if (snap.pendingUserTurn && !(snap.rateLimit && snap.rateLimit.limited) && !earlyFreqThrottle && !hist.freqThrottleCooldownElapsed) {
       return { state: 'awaiting_response', action: 'wait', reason: 'awaiting_model_response' };
     }
@@ -3146,6 +3238,18 @@
       : `Continue (auto-continue #${stepNum}): pick up where you left off without repeating done work.${stepHintEn}${bridgeHintEn} End with [REBOUND_WAIT:30s] if still running, [REBOUND_DONE] when finished, or [REBOUND_ASK] if blocked.`;
   }
 
+  // The whole text of every message Auto writes itself, on lower-case text without accents. A message the user
+  // started from one of them has something more or something else: it must never be taken for ours.
+  const AUTO_PROMPT_RES = [
+    /^continue \((?:relance auto|auto-continue) #\d+\) ?: (?:reprends ou tu t'es arrete|pick up where you left off|termine les etapes restantes \(tests, verification, commit\/livraison si prevu\)|finish remaining steps \(tests, verification, commit\/release if applicable\)) (?:sans repeter le fait|without repeating done work)\.(?: (?:prochaine etape :|reste :|next step:|remaining:|outils locaux :|local tools:) .{0,900}?)? (?:termine par|sinon|end with) \[rebound_wait:30s\] [^[\]]{0,40}\[rebound_done\] [^[\]]{0,30}\[rebound_ask\] (?:si bloque|if blocked)\.$/,
+    /^(?:continue exactement la ou tu t'es arrete|continue right where you left off)(?: (?:pour terminer le bloc|to finish the truncated block)(?: (?:et poursuivre les etapes restantes|and complete the remaining steps)\. .{0,45}\[rebound_done\] \([^)]{0,80}\))?)?\.?$/,
+    /^(?:cloture auto de session|auto session wrap-up) \([^()]*\) ?: (?:n'ouvre aucun nouveau chantier|termine proprement l'etape en cours|do not start new work|cleanly finish or checkpoint the current step) .*(?:termine par|end with) \[rebound_done\]\.$/,
+    /^(?:reprise avec rappel de contexte|context recovery resume) \((?:relance auto|auto-continue) #\d+\) ?: .*\[rebound_wait:30s\] (?:si un processus tourne|if a process is running)\)\.$/,
+    /^rebound auto (?:a joint directement dans cette conversation|attached directly to this chat|a extrait et enregistre les medias generes dans le projet|extracted and saved the generated media into the project) ?: (?:\S+\.|.*\[rebound_(?:done|ask)\](?: si tu attends un choix humain\)| if waiting for human input\))?\.)$/,
+    /^\[auto-continue (?:actif|active) ?:[^[\]]*(?:\[rebound_[^\]]*\][^[\]]*)*\]$/,
+    /^\/rebound-harness(?: for project "[^"]*")? . call use_skill\(name="rebound-harness"\) .*overwriting user rules\.$/,
+  ];
+
   function isSingleStaleAutoContinueChunk(chunk, basePrompt, lastSubmittedPrompt, extraStaleList) {
     const raw = String(chunk || '').trim();
     if (!raw) return true;
@@ -3160,13 +3264,8 @@
       const norm = normalizeForCompare(cand);
       if (!norm) return true;
       if (comparePool.includes(norm)) return true;
-      if (/^continue\s*\((?:relance auto|auto-continue)\s*#\d+\)/i.test(cand)) return true;
-      if (/^(?:reprise avec rappel de contexte|context recovery resume)\s*\((?:relance auto|auto-continue)\s*#\d+\)/i.test(cand)) return true;
-      if (/^(?:cl[\u00f4o]ture auto de session|auto session wrap-up)(?=\s|$|[.,:;!?(])/i.test(cand)) return true;
-      if (/^(?:continue exactement l[\u00e0a] o[\u00f9u] tu t['\u2019]es arr[\u00eae]t[\u00e9e]|continue right where you left off)(?=\s|$|[.,:;!?])/i.test(cand)) return true;
-      if (/^rebound auto (?:a joint directement|a enregistr[\u00e9e]|directly attached|saved)(?=\s|$|[.,:;!?])/i.test(cand)) return true;
-      if (/^\[auto-continue (?:actif|active)\s*:/i.test(cand)) return true;
-      if (/^\/rebound-harness(?=\s|$)/i.test(cand)) return true;
+      const folded = toAsciiLower(cand).replace(/\u2019/g, "'").replace(/\s+/g, ' ');
+      if (AUTO_PROMPT_RES.some(re => re.test(folded))) return true;
     }
     return false;
   }
@@ -3182,7 +3281,7 @@
     if (blocks.length > 1 && blocks.every(b => isSingleStaleAutoContinueChunk(b, basePrompt, lastSubmittedPrompt, extraStaleList))) {
       return true;
     }
-    const inlineParts = draft.split(/(?=(?:Continue\s*\((?:relance auto|auto-continue)\s*#\d+\)|Cl[\u00f4o]ture auto de session|Auto session wrap-up|Continue exactement l[\u00e0a] o[\u00f9u] tu|Continue right where you left off|Rebound Auto (?:a joint|a enregistr|directly attached|saved)))/i).map(b => b.trim()).filter(Boolean);
+    const inlineParts = draft.split(/(?=(?:Continue\s*\((?:relance auto|auto-continue)\s*#\d+\)|Cl[\u00f4o]ture auto de session|Auto session wrap-up|Continue exactement l[\u00e0a] o[\u00f9u] tu|Continue right where you left off|Rebound Auto (?:a joint|a extrait|attached|extracted)))/i).map(b => b.trim()).filter(Boolean);
     if (inlineParts.length > 1 && inlineParts.every(b => isSingleStaleAutoContinueChunk(b, basePrompt, lastSubmittedPrompt, extraStaleList))) {
       return true;
     }
@@ -4806,9 +4905,7 @@
           const card = b.closest('[role="dialog"], [role="alertdialog"], mat-dialog-container, .cdk-overlay-pane, [class*="permission"], [class*="approval"], [class*="confirm"], [class*="tool"], [class*="card"], form, section') || b.parentElement;
           const ctxText = card ? String(card.textContent || '').slice(0, 700) : '';
           if (isNonToolPermissionContext(ctxText)) continue;
-          const lbl = cleanButtonLabel(b);
-          const hasCtx = hasRefusalSiblingButton(b) || isToolPermissionContextText(ctxText);
-          const score = isAllowButtonLabel(lbl, hasCtx, opts);
+          const score = scoreAllowButton(b, ctxText, opts);
           if (score > bestScore) {
             bestScore = score;
             bestBtn = b;
@@ -4851,7 +4948,7 @@
       return '';
     },
     detectAccountRisk(doc, nowMs) {
-      return detectAccountRiskInDoc(doc || document, 'model-response, user-query, message-content, .model-response-text, .response-content', nowMs);
+      return detectAccountRiskInDoc(doc || document, 'model-response, user-query, message-content, .model-response-text, .response-content', nowMs, this);
     },
     detectRateLimit(doc, nowMs) {
       const root = doc || document;
@@ -4871,7 +4968,7 @@
         )
       );
       const tryEl = el => {
-        if (!el || inTurn(el) || containsTurn(el) || !isVisible(el)) return null;
+        if (!el || inTurn(el) || containsTurn(el) || holdsDraft(el) || !isVisible(el)) return null;
         const raw = (typeof el.innerText === 'string' && el.innerText.trim()) ? el.innerText : el.textContent;
         const txt = String(raw || '').replace(/\s+/g, ' ').trim();
         if (!txt || txt.length > 320) return null;
@@ -4944,7 +5041,7 @@
       if (lastM) {
         const lt = this.extractTurnText(lastM);
         if (lt && lt.length <= 260) {
-          const hit = parseFrequencyThrottle(lt, { nowMs });
+          const hit = parseTurnFrequencyThrottle(lt, { nowMs });
           if (hit) return hit;
         }
       }
@@ -5370,9 +5467,10 @@
         )
       );
       let cdpInsertAttempted = false;
+      // The userscript also exposes __reboundCdpSend, but only to reach the server: it refuses keyboard orders.
+      const hasCdpInput = typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function' && !window.__reboundUserscriptMode;
       const cdpInsertFresh = async () => {
-        if (cdpInsertAttempted) return;
-        if (typeof window === 'undefined' || typeof window.__reboundCdpSend !== 'function') return;
+        if (cdpInsertAttempted || !hasCdpInput) return;
         cdpInsertAttempted = true;
         try {
           if (typeof composer.focus === 'function') composer.focus();
@@ -5468,7 +5566,7 @@
       // (avoids Lexical state-reconciliation duplicates when retrying submission).
       if (existingMatchesTarget) {
         cdpInsertAttempted = true;
-      } else if (isReactLexicalComposer && typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function') {
+      } else if (isReactLexicalComposer && hasCdpInput) {
         // On React/Lexical composers (e.g. Google Pro AI / Base UI), prefer a single trusted CDP_INSERT_TEXT
         // directly instead of setEditableValue() (which runs execCommand + replaceChildren() and can cause
         // Lexical to double/triple the prompt when reconciling internal state with DOM mutations).
@@ -5771,9 +5869,7 @@
         const container = b.closest('[role="dialog"], [role="alertdialog"], form, section, [class*="permission" i], [class*="tool" i]') || b.parentElement;
         const ctxText = container ? String(container.textContent || '') : '';
         if (isNonToolPermissionContext(ctxText)) continue;
-        const lbl = cleanButtonLabel(b);
-        const hasCtx = isToolPermissionContextText(ctxText) || hasRefusalSiblingButton(b);
-        const score = isAllowButtonLabel(lbl, hasCtx, opts);
+        const score = scoreAllowButton(b, ctxText, opts);
         if (score > bestScore) {
           bestScore = score;
           bestBtn = b;
@@ -5783,10 +5879,7 @@
     },
     findContinueButton(doc) {
       const root = doc || document;
-      const btns = [...root.querySelectorAll('button')].filter(
-        b => !b.closest('#rebound-autocontinue-host') && isVisible(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true'
-      );
-      return btns.find(b => /^(continue|continuer|continue generating|continuer la g\u00e9n\u00e9ration)$/i.test(cleanButtonLabel(b))) || null;
+      return findAnswerContinueButton(root, this, 'button', b => /^(continue|continuer|continue generating|continuer la g\u00e9n\u00e9ration)$/i.test(cleanButtonLabel(b)));
     },
     findConfirmButton() {
       return null;
@@ -5808,7 +5901,7 @@
       return '';
     },
     detectAccountRisk(doc, nowMs) {
-      return detectAccountRiskInDoc(doc || document, '[data-testid="assistant-message"], .font-claude-message, .font-claude-response, [data-testid="user-message"], .font-user-message', nowMs);
+      return detectAccountRiskInDoc(doc || document, '[data-testid="assistant-message"], .font-claude-message, .font-claude-response, [data-testid="user-message"], .font-user-message', nowMs, this);
     },
     detectRateLimit(doc, nowMs) {
       const root = doc || document;
@@ -5816,7 +5909,7 @@
         el && el.closest && el.closest('[data-testid="assistant-message"], .font-claude-message, .font-claude-response, [data-testid="user-message"], .font-user-message')
       );
       const tryEl = el => {
-        if (!el || el.closest('#rebound-autocontinue-host') || isInsideTurn(el) || !isVisible(el)) return null;
+        if (!el || el.closest('#rebound-autocontinue-host') || isInsideTurn(el) || holdsDraft(el) || !isVisible(el)) return null;
         const raw = (typeof el.innerText === 'string' && el.innerText.trim()) ? el.innerText : el.textContent;
         const txt = String(raw || '').replace(/\s+/g, ' ').trim();
         if (!txt || txt.length > 320) return null;
@@ -5864,7 +5957,7 @@
       if (lastM) {
         const lt = this.extractTurnText(lastM);
         if (lt && lt.length <= 260) {
-          const hit = parseFrequencyThrottle(lt, { nowMs });
+          const hit = parseTurnFrequencyThrottle(lt, { nowMs });
           if (hit) return hit;
         }
       }
@@ -6360,15 +6453,12 @@
     },
     findContinueButton(doc) {
       const root = doc || document;
-      const btns = [...root.querySelectorAll('button, [role="button"]')].filter(
-        b => !(b.closest && b.closest('#rebound-autocontinue-host')) && isVisible(b) && !b.disabled && (!b.getAttribute || b.getAttribute('aria-disabled') !== 'true')
-      );
-      return btns.find(b => {
+      return findAnswerContinueButton(root, this, 'button, [role="button"]', b => {
         const lbl = cleanButtonLabel(b);
         const aria = String((b.getAttribute && (b.getAttribute('aria-label') || b.getAttribute('title'))) || '').trim();
         const re = /^(?:continue|continuer|continue generating|continuer la g\u00e9n\u00e9ration|continue response|continuer la r\u00e9ponse|keep generating|\u7ee7\u7eed|\u7ee7\u7eed\u751f\u6210|\u7ee7\u7eed\u56de\u7b54)$/i;
         return re.test(lbl) || (aria && re.test(aria));
-      }) || null;
+      });
     },
     findConfirmButton() {
       return null;
@@ -6392,7 +6482,7 @@
       return '';
     },
     detectAccountRisk(doc, nowMs) {
-      return detectAccountRiskInDoc(doc || document, '.ds-markdown, [data-message-author-role="assistant"], [data-message-author-role="user"]', nowMs);
+      return detectAccountRiskInDoc(doc || document, '.ds-markdown, [data-message-author-role="assistant"], [data-message-author-role="user"]', nowMs, this);
     },
     detectRateLimit(doc, nowMs) {
       const root = doc || document;
@@ -6426,7 +6516,7 @@
       if (lastM) {
         const lt = this.extractTurnText(lastM);
         if (lt && lt.length <= 260) {
-          const hit = parseFrequencyThrottle(lt, { nowMs });
+          const hit = parseTurnFrequencyThrottle(lt, { nowMs });
           if (hit) return hit;
         }
       }
@@ -6442,7 +6532,7 @@
           if (!isVisible(sib)) continue;
           const st = String(sib.textContent || '').replace(/\s+/g, ' ').trim();
           if (st && st.length <= 260) {
-            const hit = parseFrequencyThrottle(st, { nowMs }) || parseRateLimitBanner(st, nowMs);
+            const hit = parseTurnFrequencyThrottle(st, { nowMs }) || parseRateLimitBanner(st, nowMs);
             if (hit) return hit;
           }
         }
@@ -6894,15 +6984,12 @@
     },
     findContinueButton(doc) {
       const root = doc || document;
-      const btns = [...root.querySelectorAll('button, [role="button"]')].filter(
-        b => !(b.closest && b.closest('#rebound-autocontinue-host')) && isVisible(b) && !b.disabled && (!b.getAttribute || b.getAttribute('aria-disabled') !== 'true')
-      );
-      return btns.find(b => {
+      return findAnswerContinueButton(root, this, 'button, [role="button"]', b => {
         const lbl = cleanButtonLabel(b);
         const aria = String((b.getAttribute && (b.getAttribute('aria-label') || b.getAttribute('title'))) || '').trim();
         const re = /^(?:continue|continuer|continue generating|continuer la g\u00e9n\u00e9ration|continue response|continuer la r\u00e9ponse|keep generating|\u7ee7\u7eed|\u7ee7\u7eed\u751f\u6210|\u7ee7\u7eed\u56de\u7b54)$/i;
         return re.test(lbl) || (aria && re.test(aria));
-      }) || null;
+      });
     },
     findConfirmButton() {
       return null;
@@ -6926,7 +7013,7 @@
       return '';
     },
     detectAccountRisk(doc, nowMs) {
-      return detectAccountRiskInDoc(doc || document, '.response-message-content, [data-message-author-role="assistant"], [data-message-author-role="user"]', nowMs);
+      return detectAccountRiskInDoc(doc || document, '.response-message-content, [data-message-author-role="assistant"], [data-message-author-role="user"]', nowMs, this);
     },
     detectRateLimit(doc, nowMs) {
       const root = doc || document;
@@ -6957,7 +7044,7 @@
       if (lastM) {
         const lt = this.extractTurnText(lastM);
         if (lt && lt.length <= 260) {
-          const hit = parseFrequencyThrottle(lt, { nowMs });
+          const hit = parseTurnFrequencyThrottle(lt, { nowMs });
           if (hit) return hit;
         }
       }
@@ -7844,6 +7931,11 @@
       return null;
     }
 
+    function isUsageNearLimit() {
+      const quota = getLiveUsageQuotaSnapshot(document);
+      return Boolean(quota && Number(quota.pct || 0) >= Math.max(50, Math.min(99, Number(state.autoWrapUpPct || 90))));
+    }
+
     function setProjectScope(nextScope) {
       state.projectScope = String(nextScope || 'auto').trim() || 'auto';
       try { sessionStorage.setItem('rebound_ac_scope_v1', state.projectScope); } catch { /* ignore */ }
@@ -7883,6 +7975,13 @@
 
     const seenTurnKeys = new Set();
     const seenToolTurnKeys = new Set();
+    // What was produced for a turn but not accepted by the chat yet: only the send is ever retried.
+    let pendingToolReply = null;
+    let pendingAttachSend = null;
+    // Every stop bumps the epoch, so work started before it knows it may no longer act.
+    let actionEpoch = 0;
+    let scopeSinceMs = Date.now();
+    let blankPageHadTurns = false;
     const notifiedAskTurnKeys = new Set();
     const clickedContinueButtons = new WeakMap();
     const makeTurnKey = createTurnKeyResolver();
@@ -8460,6 +8559,12 @@
 
     function approvePendingToolCalls(pInfo, opts) {
       if (!pInfo || state.inFlight) return;
+      if (pInfo.url && !isSameConversationUrl(pInfo.url, location.href)) {
+        state.pendingToolCalls = null;
+        addLog('stop', 'Tool call not run: it belongs to another conversation', false);
+        render();
+        return;
+      }
       const localOnly = Boolean((opts && opts.localOnly) || pInfo.effectiveMode === 'local_only');
       state.inFlight = true;
       runToolBridgeCalls(pInfo.calls, pInfo.turnKey, pInfo.lastTurn, pInfo.rawText, pInfo.webToolsActive, true, Boolean(pInfo.fromThought), localOnly)
@@ -8726,10 +8831,15 @@
       if (!clean || clean.includes('<!-- REBOUND_MCP_START -->') || clean.includes('<rebound_results')) return false;
       const domArmed = reconcileThreadArmedState();
       if (domArmed.armed || domArmed.userTurns > 0 || domArmed.modelTurns > 0) return false;
+      const startKey = getChatConversationKey(location.href);
       state.inFlight = true;
       try {
         if ((!state.toolBridgeProjects.length || !state.toolBridgeLastSyncAt) && !state.toolBridgeExtInvalidated) {
           await refreshToolBridgeState(false);
+        }
+        if (getChatConversationKey(location.href) !== startKey) {
+          addLog('stop', 'Message not sent: the conversation changed', false);
+          return true;
         }
         const selected = getSelectedToolBridgeProjects();
         const preamble = buildActiveCompactPreamble();
@@ -8900,6 +9010,7 @@
 
       lastThoughtDriftKey = driftKey;
       lastThoughtDriftAt = Date.now();
+      const flight = takeFlight();
       state.inFlight = true;
       try {
         try { stopBtn.click(); } catch { /* ignore */ }
@@ -8911,7 +9022,7 @@
         while (Date.now() < deadline && adapter.isGenerating(document)) {
           await bgSleep(220);
         }
-        if (!state.enabled || inspectLiveDraft(false).hasDraft) return true;
+        if (!canStillAct(flight) || inspectLiveDraft(false).hasDraft) return true;
         recordAutoInjectedPrompt(drift.correctionPrompt);
         const sendRes = await adapter.submitPrompt(document, drift.correctionPrompt, {
           allowNonEmpty: true,
@@ -8933,11 +9044,65 @@
       }
     }
 
+    /** Identity of a turn that does not depend on DOM nodes: its text, the message it answers, and its rank among identical pairs. */
+    function toolTurnSignature(turnEl, cleanText) {
+      const users = typeof adapter.findUserTurns === 'function' ? adapter.findUserTurns(document) : [];
+      const answeredHash = el => {
+        const before = users.filter(u => typeof u.compareDocumentPosition === 'function' && (u.compareDocumentPosition(el) & 4));
+        const last = before[before.length - 1];
+        const raw = last ? ((last.dataset && last.dataset.reboundRawText) || last.textContent || '') : '';
+        return fnv1aHex(raw.replace(/\s+/g, ' ').trim());
+      };
+      const pairOf = (el, text) => `${fnv1aHex(text)}-${el ? answeredHash(el) : 'none'}`;
+      const own = pairOf(turnEl, cleanText);
+      let rank = 0;
+      for (const t of adapter.findModelTurns(document)) {
+        if (t === turnEl) break;
+        if (pairOf(t, adapter.extractTurnText(t)) === own) rank += 1;
+      }
+      return `${own}-${rank}`;
+    }
+
+    // The server replays the stored result of a key it already ran: same chat and same turn must give the same key
+    // after a reload, another chat never.
+    function conversationScope() {
+      return isBlankChatUrl(location.href) ? instanceId : getChatConversationKey(location.href);
+    }
+
+    function toolTurnId(signature) {
+      return `${fnv1aHex(conversationScope())}-${signature}`;
+    }
+
+    function holdToolReply(flight) {
+      const kept = isSameConversationUrl(flight.url, location.href);
+      if (!kept) pendingToolReply = null;
+      addLog('stop', `Tool result not sent: ${whyCancelled(flight)}${kept ? ' (kept, sent if you turn Auto back on here)' : ''}`, false);
+      render();
+      return false;
+    }
+
+    function retryToolReplyLater(reply, delayMs) {
+      setTimeout(() => {
+        if (state.inFlight || pendingToolReply !== reply) return;
+        if (state.enabled) {
+          evaluatePage().catch(() => {});
+        } else if (reply.manual) {
+          // Approved by hand with Auto OFF: no loop would come back to it.
+          state.inFlight = true;
+          submitToolReply(reply, takeFlight()).catch(() => {}).finally(() => { state.inFlight = false; render(); });
+        }
+      }, delayMs);
+    }
+
     async function runToolBridgeCalls(calls, turnKey, lastTurn, rawText, webToolsActive, userApproved, fromThought, localOnly) {
       const P = window.ReboundProtocol;
       if (!P) return false;
       const isFromThought = Boolean(fromThought || calls.some(c => c && c.fromThought));
       const isLocalOnly = Boolean(localOnly || state.toolBridgeMode === 'local_only');
+      const flight = takeFlight();
+      const signature = toolTurnSignature(lastTurn, lastTurn ? adapter.extractTurnText(lastTurn) : rawText);
+      // From here the tools count as run: whatever happens to the answer, they never run again for this turn.
+      seenToolTurnKeys.add(turnKey);
       state.pendingToolCalls = null;
       state.status = 'allowing';
       state.statusReason = isFromThought
@@ -8995,13 +9160,14 @@
         const resp = await sendToolBridgeMsg({
           type: 'EXECUTE_CALLS',
           calls: remoteCalls,
-          turnId: turnKey,
+          turnId: toolTurnId(signature),
+          conversationId: conversationScope(),
           webToolsActive: Boolean(webToolsActive),
           allowWebWrites: Boolean(state.toolBridgeAllowWebWrites),
           modeOverride: state.toolBridgeMode || 'full_auto',
           userApproved: Boolean(userApproved),
           maxTotalChars: budgetChars,
-        });
+        }).catch(err => ({ ok: false, error: String((err && err.message) || err) }));
         const remRes = (resp && Array.isArray(resp.results)) ? resp.results : [];
         if (resp && Array.isArray(resp.images) && resp.images.length) {
           images = images.concat(resp.images);
@@ -9041,7 +9207,6 @@
 
       // Local 1-Shot mode: execute tools locally on disk and STOP with ZERO chat reply sent back.
       if (isLocalOnly) {
-        seenToolTurnKeys.add(turnKey);
         seenTurnKeys.add(turnKey);
         lastProcessedEl = lastTurn;
         lastProcessedRaw = lastTurn ? (lastTurn.textContent || '') : rawText;
@@ -9055,14 +9220,26 @@
         return !anyErr;
       }
 
+      pendingToolReply = {
+        turnKey, signature, calls, lastTurn, rawText, cleanText: lastTurn ? adapter.extractTurnText(lastTurn) : rawText, formatted, mergedResults, images, attachedImgs: 0,
+        isFromThought, elapsedMs, prefetchHits, anyErr, paced: false, manual: !state.enabled,
+      };
+      return submitToolReply(pendingToolReply, flight);
+    }
+
+    async function submitToolReply(reply, flight) {
+      const { turnKey, calls, lastTurn, rawText, formatted, mergedResults, isFromThought, elapsedMs, prefetchHits, anyErr } = reply;
+      if (!canStillAct(flight)) return holdToolReply(flight);
+
       // Auto-attach images returned by MCP tools (especially useful on Qwen multimodal)
-      let attachedImgs = 0;
-      if (images.length > 0 && CA && typeof CA.attachMediaFilesToComposer === 'function') {
+      if (reply.images.length > 0 && CA && typeof CA.attachMediaFilesToComposer === 'function') {
+        const images = reply.images;
+        reply.images = [];
         const attRes = await CA.attachMediaFilesToComposer(document, adapter, images);
         if (attRes && attRes.ok) {
-          attachedImgs = attRes.count || images.length;
+          reply.attachedImgs = attRes.count || images.length;
           await bgSleep(350);
-          addLog('attach', `Auto-attached ${attachedImgs} tool image(s)`, true);
+          addLog('attach', `Auto-attached ${reply.attachedImgs} tool image(s)`, true);
         }
       }
 
@@ -9072,10 +9249,11 @@
         stopNow(`Account Shield locked: ${state.accountGuard.lockReason || 'account safety lock'}`, true);
         return false;
       }
+      if (!canStillAct(flight)) return holdToolReply(flight);
 
       // Anti-flood pacing + Account Shield + hourly cap before submitting <rebound_results>
       const currentToolCallSig = calls.map(c => `${c && c.project || ''}:${c && c.tool || ''}:${JSON.stringify(c && c.arguments || {})}`).join('|');
-      const pacing = computeToolBridgePacingSec(calls, {
+      const pacing = reply.paced ? { waitSeconds: 0, nextPollStreak: state.toolPollStreak } : computeToolBridgePacingSec(calls, {
         mergedResults,
         adapterId: adapter.id,
         shieldProfile: state.shieldProfile,
@@ -9107,9 +9285,9 @@
         addLog('wait', `Anti-flood pacing: waiting ${pacing.waitSeconds}s before sending tool result (${state.delayReason})`, true);
         render();
         while (Date.now() < paceEnd) {
-          if (!state.enabled) {
+          if (!canStillAct(flight)) {
             clearDelayState();
-            return false;
+            return holdToolReply(flight);
           }
           const remSec = Math.max(1, Math.ceil((paceEnd - Date.now()) / 1000));
           state.status = 'cooldown';
@@ -9118,14 +9296,15 @@
           await bgSleep(Math.min(600, Math.max(80, paceEnd - Date.now())));
         }
         clearDelayState();
-        if (!state.enabled) return false;
+        if (!canStillAct(flight)) return holdToolReply(flight);
       }
+      reply.paced = true;
 
       if (!gateAndArmHourlyCap(turnKey)) {
+        if (reply.manual) retryToolReplyLater(reply, Math.max(1000, state.delayUntil - Date.now() + 200));
         return false;
       }
 
-      seenToolTurnKeys.add(turnKey);
       seenTurnKeys.add(turnKey);
       lastProcessedEl = lastTurn;
       lastProcessedRaw = lastTurn ? (lastTurn.textContent || '') : rawText;
@@ -9134,12 +9313,13 @@
       const sendRes = await adapter.submitPrompt(document, formatted, {
         allowNonEmpty: true,
         allowStaleOnly: true,
-        allowAttachments: attachedImgs > 0,
+        allowAttachments: reply.attachedImgs > 0,
         lastSubmittedPrompt: state.lastSubmittedPrompt,
         autoInjectedPrompts: state.autoInjectedPrompts,
       });
       const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok)) || adapter.isGenerating(document);
       if (sentOk) {
+        pendingToolReply = null;
         state.consecutiveSubmitFails = 0;
         state.lastSubmittedPrompt = formatted;
         state.consecutiveCount += 1;
@@ -9173,20 +9353,29 @@
           render();
         }, 500);
       } else {
+        // Only the send is retried. Let the loop look at this turn again.
+        seenTurnKeys.delete(turnKey);
+        lastProcessedEl = null;
+        lastProcessedRaw = '';
+        if (reply.attachedImgs > 0) ignoreOwnStagedFiles();
         state.consecutiveSubmitFails = Number(state.consecutiveSubmitFails || 0) + 1;
         if (state.consecutiveSubmitFails < 3) {
-          seenToolTurnKeys.delete(turnKey);
-          seenTurnKeys.delete(turnKey);
           state.status = 'waiting';
           state.statusReason = `Transient tool-result submit retry (${state.consecutiveSubmitFails}/2): ${(sendRes && sendRes.reason) || 'composer busy'}`;
           addLog('retry', state.statusReason, true);
-          setTimeout(() => { if (state.enabled && !state.inFlight) evaluatePage().catch(() => {}); }, 2500);
+          retryToolReplyLater(reply, 2500);
         } else {
           stopNow((sendRes && sendRes.reason) || 'Could not submit <rebound_results>', true);
         }
       }
       render();
       return sentOk;
+    }
+
+    // Files we staged ourselves must not look like a draft of the user while their message is retried.
+    function ignoreOwnStagedFiles() {
+      const staged = inspectLiveDraft(false);
+      if (staged.hasDraft && staged.kind === 'attachment') state.dismissedDraftSig = staged.signature;
     }
 
     function notifyAgentAskIfNeeded(reason, key, text) {
@@ -9345,7 +9534,22 @@
       });
     }
 
+    function takeFlight() {
+      return { epoch: actionEpoch, url: location.href };
+    }
+
+    /** After any wait: nobody stopped Auto and the chat is still the one the work started in. */
+    function canStillAct(flight) {
+      if (flight.epoch !== actionEpoch) return false;
+      return state.enabled ? guardConversationScope() : isSameConversationUrl(flight.url, location.href);
+    }
+
+    function whyCancelled(flight) {
+      return isSameConversationUrl(flight.url, location.href) ? 'Auto was stopped' : 'the conversation changed';
+    }
+
     function stopNow(reason, isErr) {
+      actionEpoch += 1;
       state.enabled = false;
       state.pausedByManualStop = false;
       state.rateLimitJustCleared = false;
@@ -9362,6 +9566,7 @@
     }
 
     function pauseAfterManualStop(reason) {
+      actionEpoch += 1;
       state.enabled = false;
       state.pausedByManualStop = true;
       state.inFlight = false;
@@ -9387,10 +9592,19 @@
       if (curUrl === state.lastUrl) return true;
       const prevUrl = state.lastUrl;
       state.lastUrl = curUrl;
-      if (isSameConversationUrl(prevUrl, curUrl) && isSameConversationUrl(state.boundConversationUrl, curUrl)) {
+      // From a blank page the address alone cannot tell the thread just created from an old one being opened:
+      // it is ours only if something was sent from here, or if an exchange was already visible here.
+      const isThreadStartedHere = getChatConversationKey(prevUrl) === getChatConversationKey(curUrl) ||
+        isBlankChatUrl(curUrl) ||
+        blankPageHadTurns ||
+        Math.max(Number(state.lastUserSubmitAt || 0), Number(state.lastActionAt || 0)) >= scopeSinceMs ||
+        adapter.isGenerating(document);
+      if (isThreadStartedHere && isSameConversationUrl(prevUrl, curUrl) && isSameConversationUrl(state.boundConversationUrl, curUrl)) {
         state.boundConversationUrl = curUrl;
         return true;
       }
+      pendingToolReply = null;
+      pendingAttachSend = null;
       state.boundConversationUrl = curUrl;
       state.consecutiveCount = 0;
       state.consecutiveRetries = 0;
@@ -9617,7 +9831,9 @@
             contextPct: usageNow ? usageNow.pct : 0,
             chatTitle: typeof adapter.detectConversationTitle === 'function' ? adapter.detectConversationTitle(document) : '',
           };
-          const baseCont = isTerminalNow ? '' : buildContinuationPrompt(snapForMerge, state, state.consecutiveCount + 1);
+          // Near the limit the continuation is the closing instruction: never add it to what the user asks for.
+          const isNearLimit = resolveEffectiveUsageQuota(snapForMerge, state, state.consecutiveCount + 1).triggered;
+          const baseCont = isTerminalNow || isNearLimit ? '' : buildContinuationPrompt(snapForMerge, state, state.consecutiveCount + 1);
           const mergedRes = mergeUserMessageWithContinuation(draftTxt, baseCont, {
             isTerminalTurn: isTerminalNow,
             lastTurnText: lastTxtNow,
@@ -9725,7 +9941,7 @@
         state.consecutiveSubmitFails = 0;
         state.allowCount = 0;
         state.asyncWaitStreak = 0;
-        state.sessionWrapUpSent = false;
+        if (!isUsageNearLimit()) state.sessionWrapUpSent = false;
         state.sessionActivitySinceMs = Date.now();
         waitedTurnKey = '';
         clearDelayState();
@@ -9788,6 +10004,8 @@
         state.sessionActivitySinceMs = Date.now();
         state.lastUrl = location.href;
         state.boundConversationUrl = location.href;
+        scopeSinceMs = Date.now();
+        blankPageHadTurns = false;
         waitedTurnKey = '';
         waitedThrottleKey = '';
         state.previousTexts = [];
@@ -9810,6 +10028,7 @@
         addLog('info', `Enabled on ${adapter.label} (max ${state.maxConsecutive})`, true);
         evaluatePage().catch(() => {});
       } else {
+        actionEpoch += 1;
         state.justEnabled = false;
         state.status = 'off';
         state.statusReason = '';
@@ -9836,6 +10055,9 @@
       if (!state.enabled || state.inFlight) return;
 
       if (!guardConversationScope()) return;
+      if (!blankPageHadTurns && isBlankChatUrl(location.href)) {
+        blankPageHadTurns = Boolean(adapter.findModelTurns(document).length || (typeof adapter.findUserTurns === 'function' && adapter.findUserTurns(document).length));
+      }
 
       // 0. Account Shield Layer 1: critical hard-stop on suspension / policy violation / CAPTCHA / unusual activity.
       if (typeof adapter.detectAccountRisk === 'function') {
@@ -10511,11 +10733,63 @@
       if (typeof adapter.attachFiles !== 'function') {
         return { ok: false, attached: 0, error: 'Site adapter does not support DOM file attachment.' };
       }
+      if (req.stillWanted && !req.stillWanted()) return { ok: false, attached: 0, cancelled: true };
       const domRes = await adapter.attachFiles(document, readResp.items);
       if (domRes && domRes.attached > 0) {
         return { ok: true, attached: domRes.attached, via: domRes.via || 'dom', warnings: readResp.errors || [] };
       }
       return { ok: false, attached: 0, error: (domRes && domRes.error) || 'Failed to attach files to composer.' };
+    }
+
+    /** Sends the message that goes with files already attached: a refused send is retried alone, the files are not attached again. */
+    async function submitAttachPrompt(p, flight) {
+      if (!canStillAct(flight)) {
+        pendingAttachSend = null;
+        addLog('stop', `File(s) attached but not sent: ${whyCancelled(flight)}`, false);
+        return;
+      }
+      recordAutoInjectedPrompt(p.basePrompt);
+      const sendRes = await adapter.submitPrompt(document, p.basePrompt, {
+        allowNonEmpty: true,
+        allowStaleOnly: true,
+        lastSubmittedPrompt: state.lastSubmittedPrompt,
+        autoInjectedPrompts: state.autoInjectedPrompts,
+        allowAttachments: true,
+      });
+      const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok)) || adapter.isGenerating(document);
+      if (sentOk) {
+        pendingAttachSend = null;
+        recordHourlyAction();
+        state.consecutiveSubmitFails = 0;
+        state.lastSubmittedPrompt = p.basePrompt;
+        state.composerDraftArmed = false;
+        state.consecutiveCount += 1;
+        state.consecutiveRetries = 0;
+        state.allowCount = 0;
+        state.lastActionAt = Date.now();
+        if (p.cleanText) {
+          state.previousTexts.push(p.cleanText);
+          if (state.previousTexts.length > 6) state.previousTexts.shift();
+          seenTurnKeys.add(p.turnKey);
+        }
+        lastProcessedEl = p.lastTurn;
+        lastProcessedRaw = p.rawText;
+        markTurnActed(p.lastTurn, p.turnCount, p.cleanText);
+        state.status = 'sent';
+        state.statusReason = `Attached ${p.attached} file(s) (${p.via})`;
+        addLog('attach', `Attached ${p.attached} file(s) via ${p.via}: ${p.labels.join(', ')}`, true);
+        return;
+      }
+      ignoreOwnStagedFiles();
+      state.consecutiveSubmitFails = Number(state.consecutiveSubmitFails || 0) + 1;
+      if (state.consecutiveSubmitFails < 3) {
+        state.status = 'waiting';
+        state.statusReason = `Transient attach-submit retry (${state.consecutiveSubmitFails}/2): ${(sendRes && sendRes.reason) || 'composer busy'}`;
+        addLog('retry', state.statusReason, true);
+        setTimeout(() => { if (state.enabled && !state.inFlight) evaluatePage().catch(() => {}); }, 2500);
+      } else {
+        stopNow((sendRes && sendRes.reason) || 'Attached files, but could not submit prompt', true);
+      }
     }
 
     async function extractLatestTurnMedia(opts) {
@@ -10635,6 +10909,28 @@
         return;
       }
 
+      const flight = takeFlight();
+      const pendingSend = pendingToolReply || pendingAttachSend;
+      if (pendingSend) {
+        // The answer may have grown since (the user clicked "Continue"): what already ran must not run again.
+        const hasGrown = lastTurn === pendingSend.lastTurn && cleanText !== pendingSend.cleanText && cleanText.startsWith(pendingSend.cleanText);
+        if (hasGrown || pendingSend.signature === toolTurnSignature(lastTurn, cleanText)) {
+          pendingSend.turnKey = turnKey;
+          seenToolTurnKeys.add(turnKey);
+          state.inFlight = true;
+          try {
+            await (pendingToolReply ? submitToolReply(pendingToolReply, flight) : submitAttachPrompt(pendingAttachSend, flight));
+          } finally {
+            state.inFlight = false;
+            render();
+          }
+          return;
+        }
+        // The chat moved on without it.
+        pendingToolReply = null;
+        pendingAttachSend = null;
+      }
+
       // Tool-bridge execution for sites without native MCP connectors (e.g. DeepSeek / Qwen <rebound_call>).
       if (
         adapter.supportsToolBridge &&
@@ -10645,6 +10941,14 @@
       ) {
         const P = window.ReboundProtocol;
         const isLocalOnlyMode = state.toolBridgeMode === 'local_only';
+        const askedKey = [turnKey, state.toolBridgeMode, state.safeMode, state.toolBridgeAllowWebWrites, typeof adapter.detectWebToolsActive === 'function' && Boolean(adapter.detectWebToolsActive(document))].join('|');
+        if (state.pendingToolCalls && state.pendingToolCalls.askedKey === askedKey) {
+          // Already asked for this very call: keep waiting quietly.
+          state.status = 'done';
+          state.statusReason = state.pendingToolCalls.askedReason;
+          render();
+          return;
+        }
         let toolCalls = cleanText ? P.extractToolCalls(cleanText) : [];
         let recoveredFromThought = false;
         let thoughtRequiresApproval = false;
@@ -10691,6 +10995,7 @@
               webToolsActive,
               effectiveMode: resolvedMode,
               fromThought: recoveredFromThought,
+              url: location.href,
             };
             state.status = 'done';
             state.statusReason = resolvedMode === 'local_only'
@@ -10700,6 +11005,7 @@
                 : (effectiveWebGuard && rawMode !== 'read_auto'
                   ? 'MCP approval needed (web search active)'
                   : 'MCP approval needed: tool call'));
+            Object.assign(state.pendingToolCalls, { askedKey, askedReason: state.statusReason });
             state.drawerOpen = true;
             addLog('ask', state.statusReason, true);
             notifyAgentAskIfNeeded('approval', turnKey, `${toolCalls.length} tool call(s) ready${resolvedMode === 'local_only' ? ' (Apply Locally, 0 reply)' : (recoveredFromThought ? ' (from thought)' : '')}`);
@@ -10755,6 +11061,7 @@
 
       if (geminiAcct && (state.justEnabled || state.rateLimitJustCleared || (Date.now() - Number(state.geminiUsage.updatedAtMs || 0) > 8000))) {
         await Promise.race([pollGeminiUsage(Boolean(state.justEnabled || state.rateLimitJustCleared)), bgSleep(1500)]).catch(() => {});
+        if (!canStillAct(flight)) return;
       }
       const usageQuota = getLiveUsageQuotaSnapshot(document);
       const modelDowngrade = typeof adapter.detectModelDowngrade === 'function' ? adapter.detectModelDowngrade(document) : null;
@@ -11039,7 +11346,7 @@
         effectiveDecision.action === 'extract_media'
       ) {
         const draftFinal = inspectLiveDraft(Boolean(state.lastUserSubmitAt && (Date.now() - state.lastUserSubmitAt < 2200)));
-        if (draftFinal.hasDraft && !(effectiveDecision.action === 'attach_and_send' && draftFinal.kind === 'attachment')) {
+        if (draftFinal.hasDraft) {
           state.lastDraftInfo = draftFinal;
           state.status = draftFinal.kind === 'attachment' ? 'composer_attachment' : 'composer_draft';
           state.statusReason = formatDraftReason(draftFinal);
@@ -11057,7 +11364,7 @@
               ? continueBtn
               : safePlan.buttonKind === 'confirm'
                 ? confirmBtn
-                : (safePlan.buttonKind === 'retry' && isRetryableErrorText(errorText) ? retryBtn : null);
+                : (safePlan.buttonKind === 'retry' && (isRetryableErrorText(errorText) || effectiveDecision.isThrottleRecovery) ? retryBtn : null);
             if (!targetBtn) {
               return;
             }
@@ -11148,6 +11455,7 @@
               turnKey,
               reason: safePlan.reason,
               prompt: basePrompt,
+              isWrapUp: Boolean(effectiveDecision.isWrapUp || resolveEffectiveUsageQuota(snapshot, state, nextNum).triggered),
               buttonLabel: sendLabel,
               createdAt: Date.now(),
             };
@@ -11191,6 +11499,10 @@
             const isFr = /\b(etape|suite|termine|fichier|image|enregistre|dossier|genere)\b/i.test(
               cleanText.normalize ? cleanText.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : cleanText
             );
+            if (!canStillAct(flight)) {
+              addLog('stop', `Media saved, follow-up not sent: ${whyCancelled(flight)}`, false);
+              return;
+            }
             const follow = buildExtractionFollowUpPrompt(exRes.savedPaths, { isFrench: isFr });
             recordAutoInjectedPrompt(follow);
             const sendRes = await adapter.submitPrompt(document, follow, {
@@ -11279,10 +11591,20 @@
             }
           }
 
+          const releaseClaim = () => {
+            if (!attIds.length || !hasBridgeTransport()) return;
+            sendToolBridgeMsg({ type: 'RELEASE_PENDING_ATTACHMENTS', port: matchedPort, project: activeProj, ids: attIds }).catch(() => {});
+          };
+          if (!canStillAct(flight)) {
+            releaseClaim();
+            addLog('stop', `File(s) not attached: ${whyCancelled(flight)}`, false);
+            return;
+          }
           state.status = 'attaching';
           state.statusReason = `Attaching ${attachLabels.length || 1} file(s)...`;
           render();
           const attRes = await attachViaBridgeOrDom({
+            stillWanted: () => canStillAct(flight),
             project: activeProj,
             paths: attachPaths,
             capturePaths,
@@ -11304,46 +11626,14 @@
               cleanText.normalize ? cleanText.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : cleanText
             );
             const basePrompt = buildAttachmentFollowUpPrompt(attachLabels, { isFrench: isFr });
-            recordAutoInjectedPrompt(basePrompt);
-            const sendRes = await adapter.submitPrompt(document, basePrompt, {
-              allowNonEmpty: true,
-              allowStaleOnly: true,
-              lastSubmittedPrompt: state.lastSubmittedPrompt,
-              autoInjectedPrompts: state.autoInjectedPrompts,
-              allowAttachments: true,
-            });
-            const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok)) || adapter.isGenerating(document);
-            if (sentOk) {
-              recordHourlyAction();
-              state.consecutiveSubmitFails = 0;
-              state.lastSubmittedPrompt = basePrompt;
-              state.composerDraftArmed = false;
-              state.consecutiveCount += 1;
-              state.consecutiveRetries = 0;
-              state.allowCount = 0;
-              state.lastActionAt = Date.now();
-              if (cleanText) {
-                state.previousTexts.push(cleanText);
-                if (state.previousTexts.length > 6) state.previousTexts.shift();
-                seenTurnKeys.add(turnKey);
-              }
-              lastProcessedEl = lastTurn;
-              lastProcessedRaw = rawText;
-              markTurnActed(lastTurn, turns.length, cleanText);
-              state.status = 'sent';
-              state.statusReason = `Attached ${attRes.attached} file(s) (${attRes.via})`;
-              addLog('attach', `Attached ${attRes.attached} file(s) via ${attRes.via}: ${attachLabels.join(', ')}`, true);
-            } else {
-              state.consecutiveSubmitFails = Number(state.consecutiveSubmitFails || 0) + 1;
-              if (state.consecutiveSubmitFails < 3) {
-                state.status = 'waiting';
-                state.statusReason = `Transient attach-submit retry (${state.consecutiveSubmitFails}/2): ${(sendRes && sendRes.reason) || 'composer busy'}`;
-                addLog('retry', state.statusReason, true);
-                setTimeout(() => { if (state.enabled && !state.inFlight) evaluatePage().catch(() => {}); }, 2500);
-              } else {
-                stopNow((sendRes && sendRes.reason) || 'Attached files, but could not submit prompt', true);
-              }
-            }
+            pendingAttachSend = {
+              turnKey, signature: toolTurnSignature(lastTurn, cleanText), basePrompt, lastTurn, rawText, cleanText,
+              turnCount: turns.length, attached: attRes.attached, via: attRes.via, labels: attachLabels,
+            };
+            await submitAttachPrompt(pendingAttachSend, flight);
+          } else if (attRes && attRes.cancelled) {
+            releaseClaim();
+            addLog('stop', `File(s) not attached: ${whyCancelled(flight)}`, false);
           } else {
             const errMsg = (attRes && attRes.error) || 'unknown error';
             const missingPermanent = isPermanentMissingAttachmentError(errMsg);
@@ -11357,13 +11647,8 @@
                   ids: attIds,
                 }).catch(() => {});
               }
-            } else if (attIds.length && hasBridgeTransport()) {
-              sendToolBridgeMsg({
-                type: 'RELEASE_PENDING_ATTACHMENTS',
-                port: matchedPort,
-                project: activeProj,
-                ids: attIds,
-              }).catch(() => {});
+            } else {
+              releaseClaim();
             }
             if (effectiveDecision.reason === 'mcp_auto_attach' && missingPermanent) {
               attachFailCounts.delete(turnKey);
@@ -11413,7 +11698,7 @@
           const isThrottleRec = Boolean(effectiveDecision.isThrottleRecovery);
           if (isThrottleRec) waitedThrottleKey = ''; else state.consecutiveRetries += 1;
           state.lastActionAt = Date.now();
-          const reuseTool = Boolean(isThrottleRec && adapter.supportsToolBridge && state.lastToolResultPayload && (state.lastSubmittedPrompt === state.lastToolResultPayload || parseFrequencyThrottle(cleanText || errorText)));
+          const reuseTool = Boolean(isThrottleRec && adapter.supportsToolBridge && state.lastToolResultPayload && (state.lastSubmittedPrompt === state.lastToolResultPayload || parseTurnFrequencyThrottle(cleanText) || parseFrequencyThrottle(errorText)));
           const basePrompt = reuseTool ? state.lastToolResultPayload : buildContinuationPrompt(snapshot, state, state.consecutiveCount + 1);
           recordAutoInjectedPrompt(basePrompt);
           const sendRes = await adapter.submitPrompt(document, basePrompt, { allowNonEmpty: true, allowStaleOnly: true, lastSubmittedPrompt: state.lastSubmittedPrompt, autoInjectedPrompts: state.autoInjectedPrompts });
@@ -11653,6 +11938,8 @@
         return;
       }
       if (!ev.isTrusted || state.inFlight) return;
+      // Enter that validates an IME composition (Chinese, Japanese, Korean...) belongs to the page.
+      if (ev.isComposing || ev.keyCode === 229) return;
       const target = ev.target;
       if (!target || target === host || (target.closest && target.closest('#rebound-autocontinue-host, #gm-neon-dock-wrap'))) return;
       const composer = adapter.findComposer(document);
@@ -11695,9 +11982,9 @@
       const turnBusy = adapter.isGenerating(document) ||
         (typeof adapter.hasPendingUnansweredUserTurn === 'function' && adapter.hasPendingUnansweredUserTurn(document));
 
-      // Slash commands (/handoff, /plan, /diff, /git, /tools) & 1st-message auto-arming on blank chat
+      // Slash commands (/pack, /handoff, /plan, /diff, /git, /tools) & 1st-message auto-arming on blank chat
       if (!turnBusy && adapter.supportsToolBridge && CA && submittedTxt) {
-        if (/^\/(handoff|plan|diff|git|tools)\b/i.test(submittedTxt.trim())) {
+        if (/^\/(pack|handoff|plan|diff|git|tools)\b/i.test(submittedTxt.trim())) {
           ev.preventDefault();
           if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
           ev.stopPropagation();
@@ -11741,6 +12028,7 @@
         clearSafePending({ markSeen: true });
         recordHourlyAction();
         state.lastSubmittedPrompt = sp.prompt;
+        if (sp.isWrapUp) state.sessionWrapUpSent = true;
         state.consecutiveCount += 1;
         state.consecutiveRetries = 0;
         state.lastActionAt = Date.now();
@@ -11793,9 +12081,7 @@
       state.consecutiveRetries = 0;
       state.allowCount = 0;
       state.asyncWaitStreak = 0;
-      const quotaAtManualSend = getLiveUsageQuotaSnapshot(document);
-      const wrapThrManual = Math.max(50, Math.min(99, Number(state.autoWrapUpPct || 90)));
-      const alreadyHighQuota = Boolean(quotaAtManualSend && Number(quotaAtManualSend.pct || 0) >= wrapThrManual);
+      const alreadyHighQuota = isUsageNearLimit();
       if (!alreadyHighQuota) {
         state.sessionWrapUpSent = false;
       }
@@ -11849,6 +12135,7 @@
           state.statusReason = `Safe mode: approved "${sp.buttonLabel}" (#${state.allowCount})`;
           addLog('allow', state.statusReason, true);
         } else if (sp.buttonKind === 'retry') {
+          waitedThrottleKey = '';
           state.consecutiveRetries += 1;
           state.status = 'awaiting_response';
           state.statusReason = `Safe mode: retried #${state.consecutiveRetries}/${state.maxRetries}`;
@@ -11876,6 +12163,7 @@
           clearSafePending({ markSeen: true });
           recordHourlyAction();
           state.lastSubmittedPrompt = sp.prompt;
+          if (sp.isWrapUp) state.sessionWrapUpSent = true;
           state.consecutiveCount += 1;
           state.consecutiveRetries = 0;
           state.lastActionAt = Date.now();
@@ -11889,7 +12177,7 @@
           clearSafePending({ markSeen: true });
         }
         if (adapter.supportsToolBridge && CA && submittedTxt && !adapter.isGenerating(document)) {
-          if (/^\/(handoff|plan|diff|git|tools)\b/i.test(submittedTxt.trim())) {
+          if (/^\/(pack|handoff|plan|diff|git|tools)\b/i.test(submittedTxt.trim())) {
             ev.preventDefault();
             if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
             ev.stopPropagation();
@@ -11945,9 +12233,7 @@
         state.consecutiveRetries = 0;
         state.consecutiveSubmitFails = 0;
         state.allowCount = 0;
-        const quotaAtClickSend = getLiveUsageQuotaSnapshot(document);
-        const wrapThrClick = Math.max(50, Math.min(99, Number(state.autoWrapUpPct || 90)));
-        const alreadyHighClick = Boolean(quotaAtClickSend && Number(quotaAtClickSend.pct || 0) >= wrapThrClick);
+        const alreadyHighClick = isUsageNearLimit();
         if (!alreadyHighClick) {
           state.sessionWrapUpSent = false;
         }
@@ -12743,7 +13029,7 @@
       if (
         activeInDrawer &&
         drawer.contains(activeInDrawer) &&
-        (activeInDrawer.tagName === 'TEXTAREA' || activeInDrawer.tagName === 'INPUT' || activeInDrawer.tagName === 'SELECT')
+        (activeInDrawer.tagName === 'TEXTAREA' || (activeInDrawer.tagName === 'INPUT' && activeInDrawer.type !== 'checkbox') || activeInDrawer.tagName === 'SELECT')
       ) {
         const liveStatus = drawer.querySelector('[data-rebound-status-line]');
         if (liveStatus) {
@@ -13582,6 +13868,8 @@
         const bSkipDelay = Object.assign(document.createElement('button'), { type: 'button', className: 'btn primary sm', textContent: state.delayIsRateLimit ? 'Retry now' : 'Continue now' });
         bSkipDelay.addEventListener('click', () => {
           const key = state.delayTurnKey || '__skipped__';
+          // The notice still on screen is the one just waited for, not a second one.
+          if (state.delayIsFrequencyThrottle) waitedThrottleKey = state.delayTurnKey || '__throttled__';
           clearDelayState();
           waitedTurnKey = key;
           actAfterSettle().catch(() => {});
@@ -14296,31 +14584,7 @@
       refreshToolBridgeState().then(() => {
         runChatDomEnhancement();
         render();
-        if (CA && typeof CA.consumePendingHandoff === 'function') {
-          const pendingH = CA.consumePendingHandoff(location.origin) || (window.__reboundPendingSeedPayload && window.__reboundPendingSeedPayload.prompt ? window.__reboundPendingSeedPayload : null);
-          if (pendingH && pendingH.prompt) {
-            delete window.__reboundPendingSeedPayload;
-            if (Array.isArray(pendingH.projectIds) && pendingH.projectIds.length) {
-              state.toolBridgeSelectedIds = pendingH.projectIds;
-              saveSelectedToolBridgeIds();
-            }
-            if (pendingH.toolBridgeMode) state.toolBridgeMode = pendingH.toolBridgeMode;
-            const trySubmitHandoff = async () => {
-              for (let attempt = 0; attempt < 15; attempt++) {
-                const comp = adapter.findComposer(document);
-                if (comp) {
-                  if (!state.enabled) setEnabled(true);
-                  await adapter.submitPrompt(document, pendingH.prompt, { allowNonEmpty: false });
-                  addLog('info', 'Auto-armed /handoff context in fresh chat', true);
-                  setTimeout(() => { runChatDomEnhancement(); render(); }, 700);
-                  return;
-                }
-                await bgSleep(400);
-              }
-            };
-            trySubmitHandoff().catch(() => {});
-          }
-        }
+        deliverStartPrompt().catch(() => {});
       }).catch(() => {});
     }
     const onExternalConfigure = ev => {
@@ -14451,7 +14715,52 @@
       }
     }, 3000);
 
+    /**
+     * Sends the text a new chat was opened for (/handoff, or the start instruction the host sets again at every page load):
+     * only into a blank thread, and only once per tab. Nothing is used up while the page has no composer (sign-in page).
+     */
+    async function deliverStartPrompt() {
+      if (!CA || typeof CA.consumePendingHandoff !== 'function') return;
+      for (let attempt = 0; !adapter.findComposer(document); attempt++) {
+        if (attempt >= 14) return;
+        await bgSleep(400);
+      }
+      const hasTurns = adapter.findModelTurns(document).length || (typeof adapter.findUserTurns === 'function' && adapter.findUserTurns(document).length);
+      if (!isBlankChatUrl(location.href) || hasTurns) return;
+      const handoff = CA.consumePendingHandoff(location.origin);
+      const pending = handoff || window.__reboundPendingSeedPayload;
+      if (!pending || !pending.prompt) return;
+      const deliveredKey = `rebound_seed_delivered_${fnv1aHex(pending.prompt)}`;
+      try { if (sessionStorage.getItem(deliveredKey)) return; } catch { /* ignore */ }
+      if (Array.isArray(pending.projectIds) && pending.projectIds.length) {
+        state.toolBridgeSelectedIds = pending.projectIds;
+        saveSelectedToolBridgeIds();
+      }
+      if (pending.toolBridgeMode) state.toolBridgeMode = pending.toolBridgeMode;
+      if (!state.enabled) setEnabled(true);
+      state.inFlight = true;
+      try {
+        const res = await adapter.submitPrompt(document, pending.prompt, { allowNonEmpty: false });
+        if (res === true || (res && res.ok) || adapter.isGenerating(document)) {
+          try { sessionStorage.setItem(deliveredKey, '1'); } catch { /* ignore */ }
+          delete window.__reboundPendingSeedPayload;
+          state.lastUserSubmitAt = Date.now();
+          state.lastUserSubmittedText = pending.prompt;
+          addLog('info', 'Auto-armed /handoff context in fresh chat', true);
+          setTimeout(() => { runChatDomEnhancement(); render(); }, 700);
+        } else {
+          if (handoff) CA.savePendingHandoff(location.origin, handoff);
+          addLog('stop', `Start message not sent: ${(res && res.reason) || 'composer busy'} (reload this page to try again)`, false);
+        }
+      } finally {
+        state.inFlight = false;
+        render();
+      }
+    }
+
     function unmountSelf() {
+      actionEpoch += 1;
+      state.enabled = false;
       clearSafePending();
       const safeSt = typeof document !== 'undefined' && typeof document.getElementById === 'function'
         ? document.getElementById('rebound-safe-highlight-style')

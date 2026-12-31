@@ -56,6 +56,38 @@ pub(super) fn is_context_pack_text_ext(path: &Path) -> bool {
 }
 
 pub fn build_repo_context_pack(folder: &Path, max_chars: usize) -> Result<Value> {
+    let rules = crate::config::current_rules_for_project(folder);
+    build_repo_context_pack_with_rules(folder, max_chars, &rules)
+}
+
+/// Keeps from a `git diff` only the files the assistant may read (secret and blocked files dropped).
+pub(super) fn readable_git_diff(diff: &str, folder: &Path, rules: &crate::config::RulesConfig) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut keep = false;
+    for line in diff.lines() {
+        if let Some(names) = line.strip_prefix("diff --git ") {
+            // `a/<old> b/<new>`, each quoted when it holds unusual characters: a name that cannot be
+            // read back is left out.
+            keep = !names.contains('"')
+                && names.strip_prefix("a/").and_then(|n| n.split_once(" b/")).is_some_and(|(old, new)| {
+                    [old, new].iter().all(|rel| {
+                        crate::security::assert_read_allowed(rules, rel, &folder.join(rel), rel).is_ok()
+                    })
+                });
+        }
+        if keep {
+            kept.push(line);
+        }
+    }
+    kept.join("
+")
+}
+
+pub(super) fn build_repo_context_pack_with_rules(
+    folder: &Path,
+    max_chars: usize,
+    rules: &crate::config::RulesConfig,
+) -> Result<Value> {
     if !folder.is_dir() {
         bail!("Project folder not found: {}", folder.display());
     }
@@ -98,7 +130,10 @@ pub fn build_repo_context_pack(folder: &Path, max_chars: usize) -> Result<Value>
             continue;
         };
         let rel = rel_p.to_string_lossy().replace('\\', "/");
-        if rel.is_empty() || crate::security::is_secret_rel_path(&rel) {
+        if rel.is_empty()
+            || crate::security::is_secret_rel_path(&rel)
+            || crate::security::assert_read_allowed(rules, &rel, abs, &rel).is_err()
+        {
             continue;
         }
         let size = entry.metadata().map(|m| m.len()).unwrap_or(0);

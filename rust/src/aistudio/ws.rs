@@ -90,12 +90,10 @@ pub(crate) enum WsEvent {
 }
 
 impl WsReader {
-    async fn read_exact_buffered(&mut self, n: usize) -> Result<Vec<u8>> {
-        while self.buf.len().saturating_sub(self.pos) < n {
-            if self.pos > 0 && self.pos == self.buf.len() {
-                self.buf.clear();
-                self.pos = 0;
-            } else if self.pos >= 65_536 {
+    /// Buffers at least `n` unread bytes and returns them without consuming them.
+    async fn fill(&mut self, n: usize) -> Result<&[u8]> {
+        while self.buf.len() - self.pos < n {
+            if self.pos == self.buf.len() || self.pos >= 65_536 {
                 self.buf.drain(..self.pos);
                 self.pos = 0;
             }
@@ -106,46 +104,45 @@ impl WsReader {
             }
             self.buf.extend_from_slice(&tmp[..got]);
         }
-        let end = self.pos + n;
-        let out = self.buf[self.pos..end].to_vec();
-        self.pos = end;
-        if self.pos == self.buf.len() {
-            self.buf.clear();
-            self.pos = 0;
-        }
-        Ok(out)
+        Ok(&self.buf[self.pos..])
     }
 
+    /// Cancel-safe (callers race it in `select!`): nothing is consumed before the whole frame is here.
     async fn read_frame(&mut self) -> Result<(bool, u8, Vec<u8>)> {
-        let h = self.read_exact_buffered(2).await?;
+        let h = self.fill(2).await?;
         let fin = (h[0] & 0x80) != 0;
         let opcode = h[0] & 0x0f;
         let masked = (h[1] & 0x80) != 0;
         let len_code = h[1] & 0x7f;
+        let mut head = 2;
         let payload_len: usize = if len_code < 126 {
             len_code as usize
         } else if len_code == 126 {
-            let b = self.read_exact_buffered(2).await?;
-            u16::from_be_bytes([b[0], b[1]]) as usize
+            let b = self.fill(4).await?;
+            head = 4;
+            u16::from_be_bytes([b[2], b[3]]) as usize
         } else {
-            let b = self.read_exact_buffered(8).await?;
-            let v = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            let b = self.fill(10).await?;
+            head = 10;
+            let v = u64::from_be_bytes([b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9]]);
             if v > 72 * 1024 * 1024 {
                 bail!("WebSocket frame too large: {v}");
             }
             v as usize
         };
-        let mask_key = if masked {
-            let m = self.read_exact_buffered(4).await?;
-            Some([m[0], m[1], m[2], m[3]])
-        } else {
-            None
-        };
-        let mut payload = self.read_exact_buffered(payload_len).await?;
-        if let Some(m) = mask_key {
+        let mask_len = if masked { 4 } else { 0 };
+        let total = head + mask_len + payload_len;
+        let frame = self.fill(total).await?;
+        let mut payload = frame[head + mask_len..total].to_vec();
+        if masked {
             for (i, b) in payload.iter_mut().enumerate() {
-                *b ^= m[i & 3];
+                *b ^= frame[head + (i & 3)];
             }
+        }
+        self.pos += total;
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
         }
         Ok((fin, opcode, payload))
     }
@@ -350,6 +347,10 @@ pub(crate) async fn probe_ui_ext_clients() -> Option<Vec<Value>> {
     }
 }
 
+fn unknown_outcome() -> anyhow::Error {
+    UnknownOutcome("State unknown: the answer of the browser extension was lost. Check the tab before trying again.".to_string()).into()
+}
+
 /// Sends a real-time typed command to a connected browser extension client via `rebound-mcp ui`
 /// (`/api/aistudio/ext-command`) and awaits the extension's reply — zero CDP, zero approval modals.
 pub(crate) async fn send_ui_ext_command(
@@ -377,16 +378,22 @@ pub(crate) async fn send_ui_ext_command(
         }))
         .send()
         .await
-        .context("UI extension bridge request failed")?;
-    let val: Value = resp
-        .json()
-        .await
-        .context("UI extension bridge returned invalid JSON")?;
+        .map_err(|e| {
+            if e.is_connect() {
+                anyhow!("rebound-mcp UI could not be reached: nothing was done.")
+            } else {
+                unknown_outcome()
+            }
+        })?;
+    let val: Value = resp.json().await.map_err(|_| unknown_outcome())?;
     if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         let err = val
             .get("error")
             .and_then(|v| v.as_str())
             .unwrap_or("unknown extension bridge error");
+        if err.starts_with("State unknown") {
+            return Err(UnknownOutcome(err.to_string()).into());
+        }
         bail!("{err}");
     }
     Ok(val.get("result").cloned().unwrap_or_else(|| json!({})))

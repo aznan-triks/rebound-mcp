@@ -116,5 +116,20 @@ ok('preview: shallowest index.html chosen', choisirEntree(['docs/a.html', 'web/i
   const chkModInt = spawnSync(process.execPath, ['--check', path.join(__dirname, 'interface', 'modules', 'integrate.js')], { encoding: 'utf8' });
   ok('interface/app.js, modules/integrate.js & scene-logique.js valid JS syntax', chkApp.status === 0 && chkScene.status === 0 && chkModInt.status === 0, chkApp.stderr || chkModInt.stderr || chkScene.stderr);
 }
+// ---- texts: what they promise is what the app does (2026-12-31 interface audit) ----
+{
+  const T = JSON.parse(fs.readFileSync(path.join(__dirname, 'interface', 'textes.json'), 'utf8'));
+  const seuls = [['fr', 'en'], ['en', 'fr']].flatMap(([a, b]) => Object.keys(T[a]).filter(k => !(k in T[b])).map(k => `${a}:${k}`));
+  ok('texts: every key exists in both languages', seuls.length === 0, seuls.join(' '));
+  const dit = (cle, fr, en) => fr.test(T.fr[cle]) && en.test(T.en[cle]);
+  ok('texts: a leaked link of a saved project is revoked by deleting and adding it again, not by "Rotate key"',
+    dit('inst.desktop_guide', /projet enregistr\u00e9 : supprime-le.*ajoute-le \u00e0 nouveau/, /saved project: delete it.*add it again/));
+  ok('texts: closing the window does not claim to stop a project',
+    !/fermer cette fen\u00eatre l'arr\u00eate/.test(T.fr['srv.act.simple_started']) && !/closing this window stops/.test(T.en['srv.act.simple_started'])
+      && dit('srv.act.simple_started', /sans rien arr\u00eater/, /stops nothing/));
+  ok('texts: no warning is promised before the automatic stop', !/[Aa]vertissement/.test(T.fr['cfg.auto_off.help']) && !/[Ww]arns/.test(T.en['cfg.auto_off.help']));
+  ok('texts: "allow everything" names forced pushes, git hooks and automatic approvals',
+    dit('ui.settings.preset_unrestricted_confirm', /push forc\u00e9.*hooks git.*accept\u00e9es automatiquement/, /forced push.*git hooks.*accepted automatically/));
+}
 console.log(res.join('\n'));
 process.exit(res.some(r => r.startsWith('FAIL')) ? 1 : 0);

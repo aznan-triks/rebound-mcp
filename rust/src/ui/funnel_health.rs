@@ -17,14 +17,13 @@ pub(super) fn schedule_funnel_refresh(state: &UiState) {
         refresh_funnel_routes(&st).await;
         tokio::time::sleep(Duration::from_millis(3000)).await;
         refresh_funnel_routes(&st).await;
-        let running_ports: std::collections::HashSet<u16> =
-            st.list_instances().into_iter().map(|r| r.port).collect();
+        let running = st.list_instances();
         let missing: Vec<(u16, String)> = {
             let routes = st.funnel_routes.read().unwrap();
             load_permanent_instances()
                 .into_iter()
                 .filter(|inst| {
-                    running_ports.contains(&inst.port)
+                    running.iter().any(|r| runs_here(r, inst))
                         && effective_tunnel_mode_for_folder(&inst.folder) == "funnel"
                         && !has_funnel_route(&routes, inst.port, &inst.slug)
                 })
@@ -39,6 +38,9 @@ pub(super) fn schedule_funnel_refresh(state: &UiState) {
         }
     });
 }
+
+/// Tracker key of the shared public gateway.
+pub(super) const GATEWAY_PROBE_KEY: &str = "__gateway_probe__";
 
 #[derive(Debug, Default)]
 pub(super) struct FunnelRepairTracker {
@@ -74,8 +76,9 @@ impl FunnelRepairTracker {
         self.entries.remove(id);
     }
 
-    pub(super) fn retain_active(&mut self, active_ids: &std::collections::HashSet<String>) {
-        self.entries.retain(|k, _| active_ids.contains(k));
+    /// Forgets stopped projects. Entries are keyed by project id, by slug (public probe) or by `GATEWAY_PROBE_KEY`.
+    pub(super) fn retain_active(&mut self, active_keys: &std::collections::HashSet<String>) {
+        self.entries.retain(|k, _| k == GATEWAY_PROBE_KEY || active_keys.contains(k));
     }
 }
 
@@ -109,10 +112,8 @@ pub(super) fn auto_clean_dead_root_funnel_enabled() -> bool {
 
 pub(super) fn has_any_active_funnel(state: &UiState) -> bool {
     let instances = state.list_instances();
-    let running_ports: std::collections::HashSet<u16> =
-        instances.iter().map(|r| r.port).collect();
     if load_permanent_instances().into_iter().any(|inst| {
-        running_ports.contains(&inst.port)
+        instances.iter().any(|r| runs_here(r, &inst))
             && effective_tunnel_mode_for_folder(&inst.folder) == "funnel"
     }) {
         return true;
@@ -124,10 +125,8 @@ pub(super) fn has_any_active_funnel(state: &UiState) -> bool {
 
 pub(super) fn has_any_active_cloudflare(state: &UiState) -> bool {
     let instances = state.list_instances();
-    let running_ports: std::collections::HashSet<u16> =
-        instances.iter().map(|r| r.port).collect();
     if load_permanent_instances().into_iter().any(|inst| {
-        running_ports.contains(&inst.port)
+        instances.iter().any(|r| runs_here(r, &inst))
             && effective_tunnel_mode_for_folder(&inst.folder) == "cloudflare"
     }) {
         return true;
@@ -161,7 +160,7 @@ pub(super) async fn refresh_cloudflare_instances_filtered(
         }
         let folder = perms
             .iter()
-            .find(|p| p.port == rec.port)
+            .find(|p| runs_here(&rec, p))
             .map(|p| p.folder.as_str())
             .unwrap_or(rec.project.as_str());
         if effective_tunnel_mode_for_folder(folder) == "cloudflare" {
@@ -241,26 +240,22 @@ pub(super) async fn reconnect_tailscale_and_routes(state: &UiState) -> (bool, us
 
     let host = state.funnel_host.read().unwrap().clone();
     let instances = state.list_instances();
-    let running_ports: std::collections::HashSet<u16> =
-        instances.iter().map(|r| r.port).collect();
     let perms = load_permanent_instances();
-    let mut perm_ports = std::collections::HashSet::new();
     let mut repaired = 0usize;
     for inst in &perms {
-        perm_ports.insert(inst.port);
-        if running_ports.contains(&inst.port)
+        if instances.iter().any(|r| runs_here(r, inst))
             && effective_tunnel_mode_for_folder(&inst.folder) == "funnel"
             && cycle_funnel_path(inst.port, &inst.slug).await
         {
             repaired += 1;
             if !host.is_empty() {
-                let pub_url = format!("https://{host}/{}", inst.slug);
+                let pub_url = crate::tunnel::funnel_public_url(&host, &inst.slug);
                 sync_served_public_url(state, inst.port, &pub_url).await;
             }
         }
     }
     for rec in &instances {
-        if !perm_ports.contains(&rec.port)
+        if !perms.iter().any(|p| runs_here(rec, p))
             && effective_tunnel_mode_for_folder(&rec.project) == "funnel"
         {
             if let Ok(Some(v)) = state
@@ -360,12 +355,11 @@ pub(super) async fn verify_and_heal_public_funnel_gateway(state: &UiState, track
         return;
     }
 
-    let running_ports: std::collections::HashSet<u16> =
-        state.list_instances().into_iter().map(|r| r.port).collect();
+    let running = state.list_instances();
     let active_funnel: Vec<PermanentInstance> = load_permanent_instances()
         .into_iter()
         .filter(|inst| {
-            running_ports.contains(&inst.port)
+            running.iter().any(|r| runs_here(r, inst))
                 && effective_tunnel_mode_for_folder(&inst.folder) == "funnel"
         })
         .collect();
@@ -387,7 +381,7 @@ pub(super) async fn verify_and_heal_public_funnel_gateway(state: &UiState, track
 
     let now = Instant::now();
     if !snap.daemon_reachable || snap.backend_state != "Running" || snap.has_connectivity_warning() {
-        if tracker.should_attempt("__gateway_probe__", now) {
+        if tracker.should_attempt(GATEWAY_PROBE_KEY, now) {
             append_supervisor_log(&format!(
                 "Tailscale unhealthy (reachable={}, state={}, online={}) — waking/reconnecting",
                 snap.daemon_reachable, snap.backend_state, snap.self_online
@@ -399,14 +393,14 @@ pub(super) async fn verify_and_heal_public_funnel_gateway(state: &UiState, track
                 let fresh_client = probe_http_client_for_host(&new_host, pub_ip);
                 if let Some(sample) = active_funnel.first() {
                     if probe_public_funnel_route(&fresh_client, &new_host, &sample.slug).await {
-                        tracker.reset("__gateway_probe__");
+                        tracker.reset(GATEWAY_PROBE_KEY);
                         *state.network_status_note.write().unwrap() = String::new();
                         append_supervisor_log("Tailscale and public Funnel gateway recovered");
                         return;
                     }
                 }
             }
-            let wait = tracker.record_failure("__gateway_probe__", Instant::now());
+            let wait = tracker.record_failure(GATEWAY_PROBE_KEY, Instant::now());
             append_supervisor_log(&format!(
                 "Tailscale recovery pending (next retry in {}s)",
                 wait.as_secs()
@@ -449,7 +443,7 @@ pub(super) async fn verify_and_heal_public_funnel_gateway(state: &UiState, track
         tracker.reset(&inst.slug);
     }
     if failed_routes.is_empty() {
-        tracker.reset("__gateway_probe__");
+        tracker.reset(GATEWAY_PROBE_KEY);
         *state.network_status_note.write().unwrap() = String::new();
         return;
     }
@@ -465,7 +459,7 @@ pub(super) async fn verify_and_heal_public_funnel_gateway(state: &UiState, track
                 inst.slug, inst.port
             ));
             if cycle_funnel_path(inst.port, &inst.slug).await {
-                sync_served_public_url(state, inst.port, &format!("https://{host}/{}", inst.slug)).await;
+                sync_served_public_url(state, inst.port, &crate::tunnel::funnel_public_url(&host, &inst.slug)).await;
             }
             tokio::time::sleep(Duration::from_millis(1200)).await;
             let recheck_client = probe_http_client_for_host(&host, pub_ip);
@@ -486,7 +480,7 @@ pub(super) async fn verify_and_heal_public_funnel_gateway(state: &UiState, track
         return;
     }
 
-    if !tracker.should_attempt("__gateway_probe__", now) {
+    if !tracker.should_attempt(GATEWAY_PROBE_KEY, now) {
         return;
     }
     append_supervisor_log(&format!(
@@ -495,7 +489,7 @@ pub(super) async fn verify_and_heal_public_funnel_gateway(state: &UiState, track
     ));
     for inst in &local_healthy {
         if cycle_funnel_path(inst.port, &inst.slug).await {
-            sync_served_public_url(state, inst.port, &format!("https://{host}/{}", inst.slug)).await;
+            sync_served_public_url(state, inst.port, &crate::tunnel::funnel_public_url(&host, &inst.slug)).await;
         }
     }
     refresh_funnel_routes(state).await;
@@ -507,7 +501,7 @@ pub(super) async fn verify_and_heal_public_funnel_gateway(state: &UiState, track
         tracker.reset(&inst.slug);
     }
     if fail_after_cycle.is_empty() {
-        tracker.reset("__gateway_probe__");
+        tracker.reset(GATEWAY_PROBE_KEY);
         *state.network_status_note.write().unwrap() = String::new();
         append_supervisor_log("Public Tailscale Funnel gateway recovered after route cycle");
         return;
@@ -525,13 +519,13 @@ pub(super) async fn verify_and_heal_public_funnel_gateway(state: &UiState, track
             tracker.reset(&inst.slug);
         }
         if fail_after_bounce.is_empty() {
-            tracker.reset("__gateway_probe__");
+            tracker.reset(GATEWAY_PROBE_KEY);
             *state.network_status_note.write().unwrap() = String::new();
             append_supervisor_log("Public Tailscale Funnel gateway recovered after Tailscale reconnect");
             return;
         }
     }
-    let wait = tracker.record_failure("__gateway_probe__", Instant::now());
+    let wait = tracker.record_failure(GATEWAY_PROBE_KEY, Instant::now());
     append_supervisor_log(&format!(
         "Public Tailscale Funnel gateway probe still failing (next retry in {}s)",
         wait.as_secs()
@@ -583,12 +577,11 @@ pub(super) async fn auto_repair_permanent_funnel_routes(state: &UiState, tracker
 
     refresh_funnel_routes(state).await;
 
-    let running_ports: std::collections::HashSet<u16> =
-        state.list_instances().into_iter().map(|r| r.port).collect();
+    let running = state.list_instances();
     let active_ids: std::collections::HashSet<String> = perms
         .iter()
-        .filter(|inst| running_ports.contains(&inst.port))
-        .map(|inst| inst.id.clone())
+        .filter(|inst| running.iter().any(|r| runs_here(r, inst)))
+        .flat_map(|inst| [inst.id.clone(), inst.slug.clone()])
         .collect();
     tracker.retain_active(&active_ids);
 
@@ -597,7 +590,7 @@ pub(super) async fn auto_repair_permanent_funnel_routes(state: &UiState, tracker
     {
         let routes = state.funnel_routes.read().unwrap();
         for inst in &perms {
-            if !running_ports.contains(&inst.port) {
+            if !running.iter().any(|r| runs_here(r, inst)) {
                 continue;
             }
             if has_funnel_route(&routes, inst.port, &inst.slug) {
@@ -613,7 +606,7 @@ pub(super) async fn auto_repair_permanent_funnel_routes(state: &UiState, tracker
     if attempted.is_empty() {
         let mut fail_map = state.funnel_repair_failures.write().unwrap();
         fail_map.clear();
-        for (id, (count, _)) in &tracker.entries {
+        for (id, (count, _)) in tracker.entries.iter().filter(|(id, _)| perms.iter().any(|p| p.id == **id)) {
             fail_map.insert(id.clone(), *count);
         }
         return;
@@ -652,20 +645,14 @@ pub(super) async fn auto_repair_permanent_funnel_routes(state: &UiState, tracker
     {
         let mut fail_map = state.funnel_repair_failures.write().unwrap();
         fail_map.clear();
-        for (id, (count, _)) in &tracker.entries {
+        for (id, (count, _)) in tracker.entries.iter().filter(|(id, _)| perms.iter().any(|p| p.id == **id)) {
             fail_map.insert(id.clone(), *count);
         }
     }
 }
 
 pub(super) async fn refresh_funnel_routes(state: &UiState) {
-    let mut cmd = Command::new(tailscale_bin());
-    cmd.args(["funnel", "status"]);
-    #[cfg(target_os = "windows")]
-    {
-        cmd.creation_flags(0x0800_0000);
-    }
-    match cmd.output().await {
+    match crate::tunnel::tailscale_output(&["funnel", "status"]).await {
         Ok(o) if o.status.success() => {
             let out = String::from_utf8_lossy(&o.stdout);
             let parsed = parse_funnel_routes(&out);

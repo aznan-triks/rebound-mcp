@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
@@ -221,7 +220,23 @@ impl AccountGuardStore {
         let surf = normalize_surface_id(surface);
         let preset = normalize_shield_profile(shield_profile);
         let policy = policy_for_surface(&surf, preset);
-        let rec = self.entry_mut(&key, now_ms).clone();
+        let mut rec = self.entry_mut(&key, now_ms).clone();
+        let mine = key.split_once(':').map_or("", |(_, k)| k);
+        let other_lock = self
+            .accounts
+            .iter()
+            .filter(|(k, r)| {
+                r.locked_until_ms > rec.locked_until_ms.max(now_ms)
+                    && k.split_once(':').is_some_and(|(s, k)| s == surf && may_be_same_account(k, mine))
+            })
+            .map(|(_, r)| r)
+            .max_by_key(|r| r.locked_until_ms);
+        if let Some(l) = other_lock {
+            rec.locked_until_ms = l.locked_until_ms;
+            rec.lock_kind = l.lock_kind.clone();
+            rec.lock_reason = l.lock_reason.clone();
+            rec.last_risk_snippet = l.last_risk_snippet.clone();
+        }
 
         let cutoff_10m = now_ms.saturating_sub(WINDOW_10M_MS);
         let count_10m = rec
@@ -434,7 +449,10 @@ impl AccountGuardStore {
         now_ms: u64,
     ) -> Value {
         let key = normalize_account_key(surface, profile_key);
-        if let Some(rec) = self.accounts.get_mut(&key) {
+        let (surf, mine) = key.split_once(':').unwrap_or(("", ""));
+        for (_, rec) in self.accounts.iter_mut().filter(|(k, _)| {
+            k.split_once(':').is_some_and(|(s, k)| s == surf && may_be_same_account(k, mine))
+        }) {
             rec.locked_until_ms = 0;
             rec.lock_kind.clear();
             rec.lock_reason.clear();
@@ -450,23 +468,49 @@ fn guard_store_path() -> PathBuf {
     easy_mcp_home().join("account-guard.json")
 }
 
-fn load_store_from_disk() -> AccountGuardStore {
-    let path = guard_store_path();
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return AccountGuardStore::default();
-    };
-    serde_json::from_str::<AccountGuardStore>(&raw).unwrap_or_default()
-}
-
-fn save_store_to_disk(store: &AccountGuardStore) {
-    if let Ok(bytes) = serde_json::to_vec_pretty(store) {
-        let _ = write_atomic(&guard_store_path(), &bytes, false);
+/// Runs `f` on the shared file, one process at a time: each `serve` and the app write to it, and a
+/// copy kept in memory would erase the locks set by the others.
+fn with_store<T>(path: &Path, write: bool, f: impl FnOnce(&mut AccountGuardStore) -> T) -> T {
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
     }
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"));
+    if let Ok(ref l) = lock {
+        let _ = l.lock(); // released when the file closes
+    }
+    let mut store = fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<AccountGuardStore>(&raw).ok())
+        .unwrap_or_default();
+    let out = f(&mut store);
+    if write {
+        let saved = serde_json::to_vec_pretty(&store)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| write_atomic(path, &bytes, false).map_err(Into::into));
+        if let Err(e) = saved {
+            eprintln!("Account Shield could not save {}: {e}", path.display());
+        }
+    }
+    out
 }
 
-fn global_guard() -> &'static Mutex<AccountGuardStore> {
-    static STORE: OnceLock<Mutex<AccountGuardStore>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(load_store_from_disk()))
+/// Whether two keys of the same surface may mean one account. The page gives `[browser:]site:account`;
+/// older records and named profiles do not tell the account: in doubt they count.
+fn may_be_same_account(a: &str, b: &str) -> bool {
+    fn split(key: &str) -> (&str, &str) {
+        match key.split_once(':') {
+            Some((first, rest)) if !first.contains('.') && first != "profile" => (first, rest),
+            _ => ("", key),
+        }
+    }
+    let ((fam_a, acc_a), (fam_b, acc_b)) = (split(a), split(b));
+    let main = |s: &str| s.strip_suffix(":u0").map_or(s.to_string(), |h| format!("{h}:default"));
+    (fam_a.is_empty() || fam_b.is_empty() || fam_a == fam_b)
+        && (main(acc_a) == main(acc_b) || acc_a.contains('.') != acc_b.contains('.'))
 }
 
 pub fn check_account_guard_for_spawn_or_send(
@@ -476,10 +520,9 @@ pub fn check_account_guard_for_spawn_or_send(
     is_spawn: bool,
 ) -> Result<()> {
     let now = now_epoch_ms();
-    let snap = {
-        let mut guard = global_guard().lock().unwrap_or_else(|e| e.into_inner());
+    let snap = with_store(&guard_store_path(), false, |guard| {
         guard.snapshot(surface, profile_key, "balanced", active_tabs_on_surface, now)
-    };
+    });
     let surf = normalize_surface_id(surface);
     if snap["locked"].as_bool().unwrap_or(false) {
         let kind = snap["lockKind"].as_str().unwrap_or("locked");
@@ -521,9 +564,9 @@ pub fn check_account_guard_for_spawn_or_send(
 
 pub fn record_global_account_action(surface: &str, profile_key: &str) {
     let now = now_epoch_ms();
-    let mut guard = global_guard().lock().unwrap_or_else(|e| e.into_inner());
-    let _ = guard.record_action(surface, profile_key, "balanced", now);
-    save_store_to_disk(&guard);
+    with_store(&guard_store_path(), true, |guard| {
+        guard.record_action(surface, profile_key, "balanced", now);
+    });
 }
 
 pub fn report_global_account_risk(
@@ -535,19 +578,18 @@ pub fn report_global_account_risk(
     snippet: &str,
 ) -> Value {
     let now = now_epoch_ms();
-    let mut guard = global_guard().lock().unwrap_or_else(|e| e.into_inner());
-    let res = guard.report_risk(
-        surface,
-        profile_key,
-        "balanced",
-        kind,
-        reason,
-        locked_until_ms,
-        snippet,
-        now,
-    );
-    save_store_to_disk(&guard);
-    res
+    with_store(&guard_store_path(), true, |guard| {
+        guard.report_risk(
+            surface,
+            profile_key,
+            "balanced",
+            kind,
+            reason,
+            locked_until_ms,
+            snippet,
+            now,
+        )
+    })
 }
 
 pub fn handle_account_guard_rpc(kind: &str, msg: &Value) -> Value {
@@ -571,15 +613,13 @@ pub fn handle_account_guard_rpc(kind: &str, msg: &Value) -> Value {
         .unwrap_or(0) as usize;
     let now = now_epoch_ms();
 
-    let mut guard = global_guard().lock().unwrap_or_else(|e| e.into_inner());
-    match kind {
+    let write = !matches!(kind, "ACCOUNT_GUARD_CHECK" | "ACCOUNT_GUARD_STATUS");
+    with_store(&guard_store_path(), write, |guard| match kind {
         "ACCOUNT_GUARD_CHECK" | "ACCOUNT_GUARD_STATUS" => {
             guard.snapshot(surface, profile_key, shield_profile, active_tabs, now)
         }
         "ACCOUNT_GUARD_RECORD" => {
-            let res = guard.record_action(surface, profile_key, shield_profile, now);
-            save_store_to_disk(&guard);
-            res
+            guard.record_action(surface, profile_key, shield_profile, now)
         }
         "ACCOUNT_GUARD_REPORT_RISK" => {
             let risk_kind = msg
@@ -593,7 +633,7 @@ pub fn handle_account_guard_rpc(kind: &str, msg: &Value) -> Value {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
             let snippet = msg.get("snippet").and_then(|v| v.as_str()).unwrap_or("");
-            let res = guard.report_risk(
+            guard.report_risk(
                 surface,
                 profile_key,
                 shield_profile,
@@ -602,22 +642,66 @@ pub fn handle_account_guard_rpc(kind: &str, msg: &Value) -> Value {
                 locked_until_ms,
                 snippet,
                 now,
-            );
-            save_store_to_disk(&guard);
-            res
+            )
         }
         "ACCOUNT_GUARD_UNLOCK" => {
-            let res = guard.unlock(surface, profile_key, shield_profile, now);
-            save_store_to_disk(&guard);
-            res
+            guard.unlock(surface, profile_key, shield_profile, now)
         }
         _ => json!({ "ok": false, "error": format!("Unknown account guard rpc: {kind}") }),
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PAGE: &str = "chrome:gemini.google.com:default";
+
+    fn risk(store: &mut AccountGuardStore, key: &str) {
+        store.report_risk("gemini", key, "balanced", "account_suspended", "banner", 0, "", 1_700_000_000_000);
+    }
+    fn locked(store: &mut AccountGuardStore, surface: &str, key: &str) -> bool {
+        store.snapshot(surface, key, "balanced", 0, 1_700_000_001_000)["locked"] == true
+    }
+
+    #[test]
+    fn an_alert_seen_by_the_page_stops_the_agents_of_the_same_account() {
+        let mut store = AccountGuardStore::default();
+        risk(&mut store, PAGE);
+        // Same account in any window, whichever way it is written.
+        for key in [PAGE, "gemini.google.com:default", "chrome:gemini.google.com:u0", "chrome:profile1", "Chrome:9F2C"] {
+            assert!(locked(&mut store, "gemini_web", key), "{key}");
+        }
+        for (surface, key) in [
+            ("gemini", "edge:gemini.google.com:default"),
+            ("gemini", "chrome:gemini.google.com:u2"),
+            ("claude", "chrome:claude.ai:default"),
+        ] {
+            assert!(!locked(&mut store, surface, key), "{surface} {key}");
+        }
+        store.unlock("gemini", "chrome:gemini.google.com:u0", "balanced", 1_700_000_001_000);
+        assert!(!locked(&mut store, "gemini", PAGE), "unlocking frees the account, not one spelling of it");
+    }
+
+    #[test]
+    fn two_processes_never_erase_each_other_locks() {
+        let dir = std::env::temp_dir().join(format!("rebound-guard-{:016x}", rand::random::<u64>()));
+        let path = dir.join("account-guard.json");
+        with_store(&path, true, |a| risk(a, PAGE));
+        // Many writers at once, each like another process.
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let path = &path;
+                s.spawn(move || {
+                    with_store(path, true, |b| risk(b, &format!("edge:gemini.google.com:u{}", i + 1)));
+                });
+            }
+        });
+        let kept = with_store(&path, false, |c| c.accounts.len());
+        let still = with_store(&path, false, |c| locked(c, "gemini", PAGE));
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!((kept, still), (9, true));
+    }
 
     #[test]
     fn deepseek_policy_and_sliding_caps_work_as_designed() {

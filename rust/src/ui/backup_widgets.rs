@@ -14,12 +14,25 @@ pub(super) fn strip_sensitive_backup_fields(cfg: &mut Map<String, Value>) {
     }
 }
 
+/// Backups never carry secrets: a restore keeps the ones in use here.
+pub(super) fn keep_sensitive_fields(current: &Map<String, Value>, next: &mut Map<String, Value>) {
+    for k in ["token", "adminToken", "apiKey"] {
+        if let Some(v) = current.get(k) {
+            next.insert(k.to_string(), v.clone());
+        }
+    }
+    if let Some(v) = current.get("ui").and_then(|u| u.get("readOnlyToken")) {
+        if let Some(ui) = next.entry("ui").or_insert_with(|| json!({})).as_object_mut() {
+            ui.insert("readOnlyToken".to_string(), v.clone());
+        }
+    }
+}
+
 pub(super) async fn build_widgets_summary(state: &UiState, project_filter: Option<&str>) -> Value {
     let filter_clean = project_filter.map(str::trim).filter(|s| !s.is_empty());
     let running = state.list_instances();
     let perms = load_permanent_instances();
     let mut projects_out: Vec<Value> = Vec::new();
-    let mut seen_ports: std::collections::HashSet<u16> = std::collections::HashSet::new();
     let mut total_agents = 0usize;
     let mut total_pending = 0usize;
     let mut total_calls = 0u64;
@@ -37,7 +50,6 @@ pub(super) async fn build_widgets_summary(state: &UiState, project_filter: Optio
     };
 
     for perm in &perms {
-        seen_ports.insert(perm.port);
         let name = Path::new(&perm.folder)
             .file_name()
             .and_then(|s| s.to_str())
@@ -46,7 +58,7 @@ pub(super) async fn build_widgets_summary(state: &UiState, project_filter: Optio
         if !matches_filter(&perm.slug, name, perm.port) {
             continue;
         }
-        let rec = running.iter().find(|r| r.port == perm.port);
+        let rec = running.iter().find(|r| runs_here(r, &perm));
         let mut active_calls = 0usize;
         let mut calls = 0u64;
         let mut errs = 0u64;
@@ -102,7 +114,7 @@ pub(super) async fn build_widgets_summary(state: &UiState, project_filter: Optio
     }
 
     for rec in &running {
-        if seen_ports.contains(&rec.port) {
+        if perms.iter().any(|p| runs_here(rec, p)) {
             continue;
         }
         let name = Path::new(&rec.project)
@@ -447,13 +459,14 @@ pub(super) fn handle_ui_events(
 pub(super) fn handle_ui_embed_catalog(state: &UiState, scope: AuthScope) -> Response {
     let ro_tok = configured_read_only_token();
     let live_instances = state.list_instances();
-    let running_ports: std::collections::HashSet<u16> =
-        live_instances.iter().map(|r| r.port).collect();
     let mut seen_ports: std::collections::HashSet<u16> = std::collections::HashSet::new();
     let mut projects: Vec<Value> = load_permanent_instances()
         .into_iter()
         .map(|p| {
-            seen_ports.insert(p.port);
+            let active = live_instances.iter().find(|r| runs_here(r, &p));
+            if active.is_some() {
+                seen_ports.insert(p.port);
+            }
             let name = Path::new(&p.folder)
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -464,7 +477,7 @@ pub(super) fn handle_ui_embed_catalog(state: &UiState, scope: AuthScope) -> Resp
                 "slug": p.slug,
                 "name": name,
                 "port": p.port,
-                "active": running_ports.contains(&p.port),
+                "active": active.is_some(),
             })
         })
         .collect();
@@ -555,18 +568,21 @@ pub(super) fn handle_ui_config_restore(state: &UiState, body: &Bytes) -> Respons
     let mut config_restored = false;
     let mut sandbox_restored = false;
     let mut projects_added = 0usize;
+    let mut errors: Vec<String> = Vec::new();
 
     if let Some(cfg_obj) = val.get("config").and_then(|v| v.as_object()) {
         let mut next = cfg_obj.clone();
         strip_sensitive_backup_fields(&mut next);
+        keep_sensitive_fields(&load_config(), &mut next);
         let cfg_p = config_file();
-        if cfg_p.is_file() {
-            let _ = fs::copy(&cfg_p, cfg_p.with_extension("json.bak"));
-        }
+        crate::config::keep_backup(&cfg_p);
         if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(next)) {
-            if write_atomic(&cfg_p, &bytes, false).is_ok() {
-                crate::config::invalidate_config_caches();
-                config_restored = true;
+            match write_atomic(&cfg_p, &bytes, false) {
+                Ok(()) => {
+                    crate::config::invalidate_config_caches();
+                    config_restored = true;
+                }
+                Err(e) => errors.push(e.to_string()),
             }
         }
     }
@@ -577,12 +593,13 @@ pub(super) fn handle_ui_config_restore(state: &UiState, body: &Bytes) -> Respons
             if let Some(parent) = bac_p.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            if bac_p.is_file() {
-                let _ = fs::copy(&bac_p, bac_p.with_extension("json.bak"));
-            }
-            if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(bac_obj.clone())) {
-                if write_atomic(&bac_p, &bytes, false).is_ok() {
-                    sandbox_restored = true;
+            if load_json_object(&bac_p) == *bac_obj {
+                sandbox_restored = true;
+            } else if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(bac_obj.clone())) {
+                crate::config::keep_backup(&bac_p);
+                match write_atomic(&bac_p, &bytes, false) {
+                    Ok(()) => sandbox_restored = true,
+                    Err(e) => errors.push(e.to_string()),
                 }
             }
         }
@@ -595,21 +612,25 @@ pub(super) fn handle_ui_config_restore(state: &UiState, body: &Bytes) -> Respons
                 allowed.insert(k.to_string(), v.clone());
             }
         }
-        if !allowed.is_empty() {
-            state.set_ui_prefs_batch(allowed);
-        }
         if let Some(theme) = prefs_obj.get("theme").and_then(|v| v.as_str()) {
-            state.set_ui_pref("theme", json!(theme));
+            allowed.insert("theme".into(), json!(theme));
         }
-        if let Some(lang) = prefs_obj.get("langue").and_then(|v| v.as_str()) {
-            if lang == "fr" || lang == "en" {
-                state.set_ui_pref("langue", json!(lang));
-                notify_native_ui(NativeUiCommand::RefreshLang);
+        let lang = prefs_obj.get("langue").filter(|v| *v == "fr" || *v == "en");
+        if let Some(lang) = lang {
+            allowed.insert("langue".into(), lang.clone());
+        }
+        match state.set_ui_prefs_batch(allowed) {
+            Ok(()) => {
+                if lang.is_some() {
+                    notify_native_ui(NativeUiCommand::RefreshLang);
+                }
             }
+            Err(e) => errors.push(e.to_string()),
         }
     }
 
     if let Some(projs) = val.get("projects").and_then(|v| v.as_array()) {
+        let _guard = PERM_LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut list = load_permanent_instances();
         for entry in projs {
             let folder = entry.get("folder").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -636,16 +657,24 @@ pub(super) fn handle_ui_config_restore(state: &UiState, body: &Bytes) -> Respons
             projects_added += 1;
         }
         if projects_added > 0 {
-            let _ = save_permanent_instances(&list);
+            if let Err(e) = save_permanent_instances(&list) {
+                projects_added = 0;
+                errors.push(e.to_string());
+            }
         }
     }
 
+    let message = if errors.is_empty() {
+        state.t("srv.act.backup_restored", &[("projects", projects_added.to_string())])
+    } else {
+        errors.join(" ; ")
+    };
     Json(json!({
-        "ok": true,
+        "ok": errors.is_empty(),
         "configRestored": config_restored,
         "sandboxRestored": sandbox_restored,
         "projectsAdded": projects_added,
-        "message": state.t("srv.act.backup_restored", &[("projects", projects_added.to_string())])
+        "message": message
     }))
     .into_response()
 }

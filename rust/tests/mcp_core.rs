@@ -117,7 +117,7 @@ async fn batch_and_search_early_stop() {
 
     let t = srv.call_tool("search_files", json!({ "query": "key" }), None).await;
     assert!(
-        t.lines().count() == 200 || (t.lines().count() == 201 && t.contains("stopped at 200")),
+        t.lines().count() == 200 || (t.lines().count() == 201 && t.contains("stopped at 200 results")),
         "search_files must stop at 200 (lines={}): {}",
         t.lines().count(),
         &t[t.len().saturating_sub(200)..]

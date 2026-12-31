@@ -379,7 +379,8 @@
     const firstCallIdx = sanitized.search(/<rebound_call\b/i);
     if (firstCallIdx !== -1) {
       const afterFirst = sanitized.slice(firstCallIdx);
-      if (/<rebound_results\b/i.test(afterFirst)) {
+      // A result block written on its own line, not a sentence that names the tag.
+      if (/(?:\n|<\/rebound_call>)[ \t]*<rebound_results\b[^>]*>(?:\s*<result\b|[\s\S]*?<\/rebound_results>)/i.test(afterFirst)) {
         return {
           drifted: true,
           kind: 'hallucinated_results',
@@ -1315,8 +1316,16 @@
         if (!mEl || !mEl.isConnected) return;
         // Never freeze dataset.reboundRawText or hide raw source nodes on the actively streaming last turn.
         if (isStreamingNow && idx === modelTurns.length - 1) return;
-        const raw = (mEl.dataset && mEl.dataset.reboundRawText)
-          || (typeof adapter.extractTurnText === 'function' ? adapter.extractTurnText(mEl) : String(mEl.textContent || ''));
+        const readLive = () => (typeof adapter.extractTurnText === 'function' ? adapter.extractTurnText(mEl) : String(mEl.textContent || ''));
+        const frozen = (mEl.dataset && mEl.dataset.reboundRawText) || '';
+        let raw = frozen || readLive();
+        if (frozen && idx === modelTurns.length - 1) {
+          // The site may have added to the last answer since ("Continue"): the kept text must follow.
+          delete mEl.dataset.reboundRawText;
+          const live = readLive();
+          if (live.length > frozen.length) raw = live;
+          else mEl.dataset.reboundRawText = frozen;
+        }
         const turnKey = getTurnKey(mEl, idx, raw);
         const isPending = Boolean(pendingInfo && pendingInfo.turnKey === turnKey);
         const stInfo = callStatuses.get(turnKey) || null;

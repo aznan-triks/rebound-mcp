@@ -655,6 +655,16 @@ async function handleMessage(msg, sender) {
             };
           }
           if (!userApproved) {
+            if (call.needsApproval) {
+              return {
+                ok: false,
+                tool: call.tool,
+                project: call.project || '',
+                ms: 0,
+                text: '',
+                error: `Not run: text follows the <rebound_call>, so '${call.tool}' may be a quoted example and requires explicit user approval. To run it, end the reply right after </rebound_call>.`,
+              };
+            }
             if (effectiveMode === 'manual') {
               return {
                 ok: false,
@@ -694,7 +704,7 @@ async function handleMessage(msg, sender) {
           const proj = resolved.project;
           const args = Object.assign({}, call.arguments || {});
           if (ReboundProtocol.supportsIdempotencyKey(call.tool) && !args.idempotency_key) {
-            args.idempotency_key = ReboundProtocol.buildIdempotencyKey(turnId, idx, call.tool, args);
+            args.idempotency_key = ReboundProtocol.buildIdempotencyKey(turnId, idx, call.tool, args, msg.conversationId);
           }
           const res = await callProjectTool(proj, call.tool, args, true);
           const sub = (res.ok && (call.tool === 'batch' || call.tool === 'batch_read') && typeof ReboundProtocol.detectBatchSubErrors === 'function')
@@ -1243,9 +1253,29 @@ async function listSupportedExtensionTabs() {
   }
 }
 
+// Local projects the user switched off ("port|folder"), remembered while their server is away.
+const DISABLED_AUTO_KEY = 'rebound_ext_disabled_auto_v1';
+
+function isLoopbackUrl(url) {
+  try {
+    return /^(?:127\.\d+\.\d+\.\d+|localhost|\[::1\])$/i.test(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+}
+
 async function syncAutoProjectsFromHeartbeat(liveProjects) {
   if (!Array.isArray(liveProjects)) return;
   const { projects } = await loadStore();
+  const stored = (await chrome.storage.local.get([DISABLED_AUTO_KEY]))[DISABLED_AUTO_KEY];
+  const disabledBefore = Array.isArray(stored) ? stored : [];
+  const disabled = new Set(disabledBefore);
+  const autoKey = p => `${Number(p.port) || 0}|${p.folder || ''}`;
+  for (const p of projects) {
+    if (!p || p.source !== 'auto') continue;
+    if (p.enabled === false) disabled.add(autoKey(p));
+    else disabled.delete(autoKey(p));
+  }
   const liveByPort = new Map();
   for (const p of liveProjects) {
     if (p && p.url && p.port) liveByPort.set(Number(p.port), p);
@@ -1262,6 +1292,8 @@ async function syncAutoProjectsFromHeartbeat(liveProjects) {
         continue;
       }
       if (existing.url !== live.url || existing.name !== live.name || existing.folder !== live.folder || existing.iconDataUrl !== (live.iconDataUrl || '')) {
+        // Another folder on this port is another project: it does not inherit the switch of the previous one.
+        if ((existing.folder || '') !== (live.folder || '')) existing.enabled = !disabled.has(autoKey(live));
         existing.url = live.url;
         existing.name = live.name;
         existing.folder = live.folder || '';
@@ -1271,13 +1303,16 @@ async function syncAutoProjectsFromHeartbeat(liveProjects) {
       liveByPort.delete(Number(existing.port));
       next.push(existing);
     } else {
-      // Manual project: deduplicate by port/url if also reported live
-      if (existing.port && liveByPort.has(Number(existing.port))) {
-        const live = liveByPort.get(Number(existing.port));
-        if (live && live.url && existing.url !== live.url) {
+      // Manual project: deduplicate by port/url if also reported live. A remote address (tailnet, tunnel) may use
+      // the same port number for another folder: it is never rewritten.
+      const live = existing.port ? liveByPort.get(Number(existing.port)) : null;
+      if (live && isLoopbackUrl(existing.url)) {
+        if (existing.url !== live.url) {
           existing.url = live.url;
           changed = true;
         }
+        liveByPort.delete(Number(existing.port));
+      } else if (live && existing.folder && existing.folder === live.folder) {
         liveByPort.delete(Number(existing.port));
       }
       next.push(existing);
@@ -1291,10 +1326,13 @@ async function syncAutoProjectsFromHeartbeat(liveProjects) {
       folder: live.folder || '',
       port: Number(live.port) || 0,
       iconDataUrl: live.iconDataUrl || '',
-      enabled: true,
+      enabled: !disabled.has(autoKey(live)),
       source: 'auto',
     });
     changed = true;
+  }
+  if (disabled.size !== disabledBefore.length || disabledBefore.some(k => !disabled.has(k))) {
+    await saveStore({ [DISABLED_AUTO_KEY]: [...disabled] });
   }
   if (changed) {
     await saveStore({ projects: next });
@@ -1933,7 +1971,8 @@ async function handleExtensionBridgeCommand(cmd) {
         autoState: autoContinue,
       };
     }, [surface, wantModel, wantEffort, doModelEffort, cfg], 'ISOLATED');
-    return { ok: true, result: data || { ok: true } };
+    if (!data) return { ok: false, error: 'The tab gave no result: settings not confirmed.' };
+    return { ok: true, result: data };
   }
 
   if (type === 'EXT_SEND_PROMPT') {
@@ -2041,6 +2080,31 @@ async function handleExtensionBridgeCommand(cmd) {
         }
       };
 
+      const expectedNeedle = headAnchor.slice(0, 24);
+      const checkSubmitted = () => {
+        const curComp = findComposer();
+        const curText = curComp ? readComposer(curComp) : '';
+        const stillInComposer = expectedNeedle ? curText.includes(expectedNeedle) : curText.length > 0;
+        let streaming = false;
+        if (surf === 'deepseek') {
+          streaming = Boolean(document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Arr\u00eater" i], [data-is-streaming="true"], .ds-loading'));
+        } else if (surf === 'qwen') {
+          streaming = Boolean(document.querySelector('.message-input-right-button-stop, button[aria-label*="Stop" i], [data-is-streaming="true"]'));
+        } else {
+          const sb = document.querySelector('button[data-testid="stop-button"], button[aria-label*="Stop generating" i], button[aria-label*="Stop response" i], button[aria-label*="Arr\u00eater" i]');
+          streaming = Boolean(sb && isVis(sb));
+        }
+        return { submitted: !stillInComposer, stillInComposer, streaming, chars: curText.length };
+      };
+      // A prompt typed while the chat answers stays in the box, and a draft there would be lost.
+      const before = checkSubmitted();
+      if (before.streaming) {
+        return { ok: false, submitVerified: false, error: "The chat is still answering: nothing was sent. Wait until its status is no longer 'streaming'." };
+      }
+      if (before.chars > 0 && !before.stillInComposer) {
+        return { ok: false, submitVerified: false, error: 'composer_not_empty: the input box already holds a draft: nothing was sent.' };
+      }
+
       let chosenText = text;
       let connectorMention = '';
       let connectorChipVerified = null;
@@ -2109,7 +2173,7 @@ async function handleExtensionBridgeCommand(cmd) {
       const isExcludedControl = b => {
         if (isExcl(b)) return true;
         const label = norm((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
-        return /dictat|microphone|voice|speech|\bmicro\b|voix|deepthink|\bsearch\b|recherch|attach|upload|joindre|\u6df1\u5ea6\u601d\u8003|\u8054\u7f51\u641c\u7d22/.test(label) || b.getAttribute('aria-pressed') !== null;
+        return /\bstop\b|arr\u00eater|dictat|microphone|voice|speech|\bmicro\b|voix|deepthink|\bsearch\b|recherch|attach|upload|joindre|\u6df1\u5ea6\u601d\u8003|\u8054\u7f51\u641c\u7d22/.test(label) || b.getAttribute('aria-pressed') !== null;
       };
       const sendSelectors = [
         '.message-input-right-button-send',
@@ -2155,22 +2219,6 @@ async function handleExtensionBridgeCommand(cmd) {
         return { triggered: true, method: 'enter_key' };
       };
 
-      const expectedNeedle = headAnchor.slice(0, 24);
-      const checkSubmitted = () => {
-        const curComp = findComposer();
-        const curText = curComp ? readComposer(curComp) : '';
-        const stillInComposer = expectedNeedle ? curText.includes(expectedNeedle) : curText.length > 0;
-        let streaming = false;
-        if (surf === 'deepseek') {
-          streaming = Boolean(document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Arr\u00eater" i], [data-is-streaming="true"], .ds-loading'));
-        } else if (surf === 'qwen') {
-          streaming = Boolean(document.querySelector('.message-input-right-button-stop, button[aria-label*="Stop" i], [data-is-streaming="true"]'));
-        } else {
-          const sb = document.querySelector('button[data-testid="stop-button"], button[aria-label*="Stop generating" i], button[aria-label*="Stop response" i], button[aria-label*="Arr\u00eater" i]');
-          streaming = Boolean(sb && isVis(sb));
-        }
-        return { submitted: !stillInComposer || streaming, stillInComposer, streaming };
-      };
 
       let attempts = 0;
       let lastTrigger = await clickSendOrEnter();
@@ -2210,7 +2258,8 @@ async function handleExtensionBridgeCommand(cmd) {
       return outRes;
     }, [promptText, surface, connectorCandidates], 'ISOLATED');
     if (data && data.ok === false) return { ok: false, error: data.error || 'Send prompt failed', result: data };
-    return { ok: true, result: data || { ok: true, submitVerified: true } };
+    if (!data) return { ok: false, error: 'State unknown: the page changed while sending. Read the tab before sending again.' };
+    return { ok: true, result: data };
   }
 
   if (type === 'EXT_READ_TAB') {
@@ -2220,6 +2269,13 @@ async function handleExtensionBridgeCommand(cmd) {
     const surface = String(cmd.surface || 'gemini_web').toLowerCase();
     const data = await execTypedTabScript(tabId, (limit, surf) => {
       const norm = s => String(s || '').replace(/\s+/g, ' ').trim();
+      // Answers keep their lines: code is unusable without them.
+      const keep = s => String(s || '').trim();
+      const lastChars = (s, n) => Array.from(s).slice(-n).join('');
+      const firstChars = (s, n) => Array.from(s).slice(0, n).join('');
+      // Never an account notice: the chat (both sides), the input box, the history (same list as web_agent_sessions.rs).
+      const chatText = 'user-query, .user-query-container, model-response, message-content, .model-response-text, .response-content, ms-chat-turn, .font-user-message, .font-claude-response, .font-claude-message, [data-is-streaming], [data-testid="user-message"], [data-testid="user-prompt-bubble"], .ds-markdown, .ds-message, [data-message-author-role], .response-message-content, .user-message, .chat-user-message, textarea, [contenteditable="true"], nav, aside, bard-sidenav, mat-sidenav';
+      const isChatText = el => Boolean((el.closest && el.closest(chatText)) || (el.querySelector && el.querySelector(chatText)));
       const isVis = el => {
         if (!el || !el.getBoundingClientRect) return false;
         const r = el.getBoundingClientRect();
@@ -2288,7 +2344,7 @@ async function handleExtensionBridgeCommand(cmd) {
         if (wrappers.length) {
           for (const r of wrappers) {
             const inner = r.querySelector('message-content') || r.querySelector('.markdown, .model-response-text');
-            let t = norm(inner ? inner.innerText : r.innerText).replace(/^Gemini said\s*/i, '').trim();
+            let t = keep(inner ? inner.innerText : r.innerText).replace(/^Gemini said\s*/i, '').trim();
             if (t && !/^Connecting to\b/i.test(t)) assistantTexts.push(t);
           }
         }
@@ -2298,7 +2354,7 @@ async function handleExtensionBridgeCommand(cmd) {
         if (mBtn) model = norm(mBtn.innerText || mBtn.getAttribute('aria-label'));
         streaming = Boolean(document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Arr\u00eater" i], button[data-testid="stop-button"]'));
         for (const n of Array.from(document.querySelectorAll('[data-is-streaming], .font-claude-response, .font-claude-message'))) {
-          const t = norm(n.innerText); if (t) assistantTexts.push(t);
+          const t = keep(n.innerText); if (t) assistantTexts.push(t);
         }
         collectThoughts(['[data-testid*="thinking" i]', '[class*="thinking-content" i]', '[class*="thought-content" i]']);
       } else if (surf === 'ai_studio') {
@@ -2306,7 +2362,7 @@ async function handleExtensionBridgeCommand(cmd) {
         if (mBtn) model = norm(mBtn.innerText || mBtn.getAttribute('aria-label'));
         streaming = Array.from(document.querySelectorAll('button')).some(isStopBtn);
         for (const n of Array.from(document.querySelectorAll('ms-chat-turn[data-turn-role="Model"], .model-prompt-container'))) {
-          const t = norm(n.innerText); if (t) assistantTexts.push(t);
+          const t = keep(n.innerText); if (t) assistantTexts.push(t);
         }
         collectThoughts(['ms-thought-chunk', '[class*="thought-content" i]', '[class*="thinking-content" i]']);
       } else if (surf === 'deepseek') {
@@ -2316,7 +2372,7 @@ async function handleExtensionBridgeCommand(cmd) {
         for (const n of Array.from(document.querySelectorAll('.ds-markdown, [data-message-author-role="assistant"]'))) {
           const clone = n.cloneNode(true);
           clone.querySelectorAll('.ds-think-content, .ds-thinking-content, [data-testid="think-content"], button').forEach(x => x.remove());
-          const t = norm(clone.innerText || clone.textContent); if (t) assistantTexts.push(t);
+          const t = keep(clone.innerText || clone.textContent); if (t) assistantTexts.push(t);
         }
       } else if (surf === 'qwen') {
         const mBtn = firstVis(['[class*="model-selector"] button', 'button[aria-label*="model" i]', '[class*="model-name"]']);
@@ -2326,14 +2382,14 @@ async function handleExtensionBridgeCommand(cmd) {
         for (const n of Array.from(document.querySelectorAll('.response-message-content.phase-answer, .response-message-content, [data-message-author-role="assistant"]'))) {
           const clone = n.cloneNode(true);
           clone.querySelectorAll('.qwen-chat-thinking-status-card-title-text, [class*="thinking-status"], [class*="think-content"], button').forEach(x => x.remove());
-          const t = norm(clone.innerText || clone.textContent); if (t) assistantTexts.push(t);
+          const t = keep(clone.innerText || clone.textContent); if (t) assistantTexts.push(t);
         }
       } else {
         const mBtn = firstVis(['[data-testid="model-switcher-dropdown-button"]', 'button[aria-label*="Model" i]']);
         if (mBtn) model = norm(mBtn.innerText || mBtn.getAttribute('aria-label'));
         streaming = Boolean(document.querySelector('[data-testid="stop-button"], button[aria-label*="Stop" i], button[aria-label*="Arr\u00eater" i]'));
         for (const n of Array.from(document.querySelectorAll('[data-message-author-role="assistant"]'))) {
-          const t = norm(n.innerText); if (t) assistantTexts.push(t);
+          const t = keep(n.innerText); if (t) assistantTexts.push(t);
         }
       }
 
@@ -2355,7 +2411,7 @@ async function handleExtensionBridgeCommand(cmd) {
             accountRisk = { kind: 'captcha_challenge', reason: 'CAPTCHA / Turnstile iframe detected', lockedUntilMs: 0, snippet: String(el.getAttribute('src') || 'captcha').slice(0, 140) };
             break;
           }
-          if (el.closest && el.closest('.ds-markdown, .font-claude-response, model-response, [data-message-author-role="assistant"], [data-message-author-role="user"]')) continue;
+          if (isChatText(el)) continue;
           const raw = norm(el.innerText || el.textContent);
           if (!raw || raw.length < 12 || raw.length > 360) continue;
           const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
@@ -2384,18 +2440,19 @@ async function handleExtensionBridgeCommand(cmd) {
         streaming,
         messageCount: assistantTexts.length,
         turnCount: assistantTexts.length,
-        lastReply: lastReply.slice(-limit),
-        lastResponse: lastReply.slice(-limit),
-        preview: lastReply.slice(0, 280),
+        lastReply: lastChars(lastReply, limit),
+        lastResponse: lastChars(lastReply, limit),
+        preview: firstChars(lastReply, 280),
         thoughtChars: lastThought.length,
-        lastThought: lastThought.slice(-limit),
-        thoughtPreview: lastThought.slice(0, 280),
+        lastThought: lastChars(lastThought, limit),
+        thoughtPreview: firstChars(lastThought, 280),
         autoContinue,
         autoState: autoContinue,
         accountRisk,
       };
     }, [maxChars, surface], 'ISOLATED');
-    return { ok: true, result: data || {} };
+    if (!data) return { ok: false, error: 'The tab gave no result (it may be loading): try again.' };
+    return { ok: true, result: data };
   }
 
   if (type === 'EXT_UPLOAD_FILES') {
@@ -2418,11 +2475,17 @@ async function handleExtensionBridgeCommand(cmd) {
         dt.items.add(f);
       }
       let input = explicitSel ? document.querySelector(explicitSel) : null;
-      if (!input || input.tagName !== 'INPUT' || input.type !== 'file') {
+      if (explicitSel && (!input || input.tagName !== 'INPUT' || input.type !== 'file')) {
+        return { ok: false, error: 'No file input matches the selector: nothing was sent.' };
+      }
+      if (!input) {
         const all = Array.from(document.querySelectorAll('input[type="file"]')).filter(
           i => !i.hasAttribute('webkitdirectory') && !i.hasAttribute('capture')
         );
         input = all[0] || null;
+      }
+      if (input && dt.files.length > 1 && !input.multiple) {
+        return { ok: false, error: 'This file input takes a single file: nothing was sent.' };
       }
       if (input) {
         input.files = dt.files;
@@ -2430,13 +2493,7 @@ async function handleExtensionBridgeCommand(cmd) {
         input.dispatchEvent(new Event('change', { bubbles: true }));
         return { ok: true, mode: 'extension_file_input', count: dt.files.length };
       }
-      const dropTarget = document.querySelector('[contenteditable="true"], textarea, main, body') || document.body;
-      if (dropTarget) {
-        const dropEv = new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true });
-        dropTarget.dispatchEvent(dropEv);
-        return { ok: true, mode: 'extension_drop', count: dt.files.length };
-      }
-      return { ok: false, error: 'No <input type="file"> or drop target found on tab' };
+      return { ok: false, error: 'No file input on this page: nothing was sent. Give trigger_selector for the button that opens the file chooser.' };
     }, [files, selector], 'ISOLATED');
     if (!data || data.ok === false) return { ok: false, error: (data && data.error) || 'Extension file upload failed' };
     return { ok: true, result: data };
@@ -2483,12 +2540,14 @@ function scheduleEventStreamReconnect() {
 
 async function connectLocalEventStream() {
   if (extStreamRunning) return;
+  // Set before the first await: two starts at once would open two streams, and the server keeps only one.
+  extStreamRunning = true;
   const cfg = await readLocalBridgeConfig(false);
   if (!cfg) {
+    extStreamRunning = false;
     scheduleEventStreamReconnect();
     return;
   }
-  extStreamRunning = true;
   const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
   extStreamAbort = ctrl;
   try {
@@ -2652,7 +2711,9 @@ async function checkForExtensionUpdate(hintServerVersion) {
             try { chrome.runtime.reload(); } catch { /* ignore */ }
           }, 80);
         }
-      } else if (plan.reason === 'up_to_date' && guardState) {
+      } else if (plan.reason === 'up_to_date' && guardState &&
+        ReboundProtocol.compareSemver(runningVersion, guardState.targetVersion) >= 0) {
+        // Only once the update is really loaded: at startup the server version is not known yet.
         await chrome.storage.local.remove([EXT_UPDATE_GUARD_KEY]);
       }
       return lastExtUpdateStatus;

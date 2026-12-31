@@ -152,7 +152,8 @@ fn sanitize_events_for_archive(raw_events: &[Value]) -> Vec<Value> {
     events
 }
 
-fn enforce_session_retention_in(dir: &Path, max_sessions: usize) {
+/// Removes the oldest archives beyond `max_sessions`, never `just_saved`: an imported one can be the oldest.
+fn enforce_session_retention_in(dir: &Path, max_sessions: usize, just_saved: &Path) {
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
@@ -180,7 +181,7 @@ fn enforce_session_retention_in(dir: &Path, max_sessions: usize) {
         if remaining <= max_sessions {
             break;
         }
-        if pinned {
+        if pinned || path == just_saved {
             continue;
         }
         if fs::remove_file(&path).is_ok() {
@@ -241,7 +242,7 @@ pub fn save_session_archive_in(
     let bytes = serde_json::to_vec(&archive)?;
     let size_bytes = bytes.len() as u64;
     write_atomic(&path, &bytes, false)?;
-    enforce_session_retention_in(dir, max_sessions.max(1));
+    enforce_session_retention_in(dir, max_sessions.max(1), &path);
     Ok(archive.summary(size_bytes))
 }
 
@@ -432,14 +433,16 @@ pub fn auto_checkpoint_session_in(
     if raw_events.len() < AUTO_CHECKPOINT_MIN_EVENTS {
         return None;
     }
-    let last_ts = raw_events
+    // Compare what an archive really keeps: secret files are left out of it.
+    let kept = sanitize_events_for_archive(raw_events);
+    let last_ts = kept
         .last()
         .and_then(|e| e.get("ts"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let existing = list_session_archives_in(dir);
     if let Some(latest) = existing.first() {
-        if latest.event_count == raw_events.len() && !last_ts.is_empty() && latest.ended_at == last_ts {
+        if latest.event_count == kept.len() && !last_ts.is_empty() && latest.ended_at == last_ts {
             return None;
         }
     }
@@ -569,6 +572,29 @@ mod tests {
         assert_eq!(imported.title, "Imported JSON");
         assert_eq!(imported.event_count, 2);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_import_survives_a_full_archive_list() {
+        let dir = std::env::temp_dir().join(format!("rebound-sess-old-{}", random_hex(6)));
+        for name in ["a", "b"] {
+            save_session_archive_in(&dir, name, "p", &mk_events(3), &[], false, 2).unwrap();
+        }
+        let old = json!({ "title": "Old", "events": [{ "seq": 1, "ts": "2020-01-01T00:00:00Z", "type": "lu", "chemin": "a.rs" }] });
+        let imported = import_session_archive_in(&dir, &old, "p", 2).unwrap();
+        let ids: Vec<String> = list_session_archives_in(&dir).into_iter().map(|a| a.id).collect();
+        assert!(ids.len() == 2 && ids.contains(&imported.id), "{ids:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoints_with_a_secret_file_are_not_repeated() {
+        let dir = std::env::temp_dir().join(format!("rebound-sess-dup-{}", random_hex(6)));
+        let mut events = mk_events(3);
+        events.push(json!({ "seq": 4, "ts": "2026-12-16T12:00:04Z", "type": "lu", "chemin": ".env" }));
+        assert!(auto_checkpoint_session_in(&dir, "p", &events, &[], "switch", 5).is_some());
+        assert!(auto_checkpoint_session_in(&dir, "p", &events, &[], "shutdown", 5).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }
