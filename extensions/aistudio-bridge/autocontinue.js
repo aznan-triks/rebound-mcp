@@ -1965,6 +1965,33 @@
     };
   }
 
+  // Auto never stops at a limit without its closing message: the work would be left with nothing saved.
+  // classifyTurnState() says what the situation is, this says what must go out before Auto obeys it.
+  // Returns the decision to follow; `needsFreeModel` = nothing can be sent before another model is taken.
+  const CLOSING_FIRST_STATES = new Set(['quota_exhausted', 'model_downgraded', 'stagnated', 'error_limit']);
+
+  function closingBeforeStop(decision, history) {
+    const hist = history || {};
+    if (!decision || hist.autoWrapUpEnabled === false) return decision;
+    const atLimit = decision.state === 'rate_limit' && !decision.isFrequencyThrottle && !/^frequency_/.test(String(decision.reason || ''));
+    if (hist.sessionWrapUpSent && !hist.closingUnanswered) {
+      return atLimit ? { state: 'wrap_up_done', action: 'stop', reason: 'auto_wrap_up_completed' } : decision;
+    }
+    const resend = Boolean(hist.closingUnanswered) && (decision.state === 'wrap_up_done' || decision.state === 'transient_error');
+    const due = Boolean(hist.closingDue) && decision.action !== 'stop' && decision.action !== 'wait';
+    const wanted = resend || due || (decision.action === 'stop' && CLOSING_FIRST_STATES.has(decision.state));
+    if (atLimit || (wanted && hist.limited)) return Object.assign({}, decision, { needsFreeModel: true });
+    if (!wanted) return decision;
+    return {
+      state: 'needs_wrap_up',
+      action: 'send_prompt',
+      reason: `closing_before_stop (${decision.reason || decision.state})`,
+      isWrapUp: true,
+      closingReason: String(hist.closingDue || (resend ? 'resend' : decision.state)),
+      quotaEval: decision.quotaEval,
+    };
+  }
+
   function resolveEffectiveUsageQuota(snapshot, config, nextIndex) {
     const snap = snapshot || {};
     const cfg = config || {};
@@ -2393,6 +2420,10 @@
       }
       if (quotaEval.triggered && decision.action === 'send_prompt') {
         return Object.assign({}, decision, { isWrapUp: true, quotaEval });
+      }
+      // The last allowed turn is the closing, whatever the page offers: after it Auto stops.
+      if (maxConsecutive > 0 && count + 1 >= maxConsecutive && ['click_continue', 'click_confirm', 'attach_and_send'].includes(decision.action)) {
+        return { state: 'needs_wrap_up', action: 'send_prompt', reason: `closing_last_turn (${count + 1}/${maxConsecutive})`, isWrapUp: true, quotaEval };
       }
       return decision;
     };
@@ -3166,7 +3197,8 @@
     // Anti-degradation auto wrap-up ALWAYS takes precedence over customPrompt and unclosed code fences.
     const stepNum = Number(nextIndex || 1);
     const quotaEval = resolveEffectiveUsageQuota(snapshot, config, stepNum);
-    if (quotaEval.triggered) {
+    const closingReason = String((config && config.closingReason) || '');
+    if (quotaEval.triggered || closingReason) {
       const wrapThreshold = quotaEval.threshold;
       const quotaPct = quotaEval.pct;
       const maxCons = quotaEval.maxCons;
@@ -3181,6 +3213,16 @@
       const lessonsEn = 'record what this session learned (each non-trivial error fixed: cause, what to do, evidence) with the `learn` skill if available, otherwise in the project pitfalls file or AGENTS.md (nothing new: say so), ';
       const nextPromptFr = lessonsFr + (mcpMention ? ('donne un prompt court et simple pr\u00eat \u00e0 copier-coller pour la prochaine session en mentionnant bien le MCP (' + mcpMention + '), puis termine par [REBOUND_DONE].') : 'donne un prompt court et simple pr\u00eat \u00e0 copier-coller pour la prochaine session en mentionnant bien le MCP (ex. @Rebound Mcp/<projet>), puis termine par [REBOUND_DONE].');
       const nextPromptEn = lessonsEn + (mcpMention ? ('give a short, simple copy-paste prompt for the next session that explicitly mentions the MCP (' + mcpMention + '), then end with [REBOUND_DONE].') : 'give a short, simple copy-paste prompt for the next session that explicitly mentions the MCP (e.g. @Rebound Mcp/<project>), then end with [REBOUND_DONE].');
+      if (!quotaEval.triggered) {
+        const [whyFr, whyEn] = {
+          stagnated: ['tes r\u00e9ponses se r\u00e9p\u00e8tent', 'your answers repeat themselves'],
+          error_limit: ['trop d\'erreurs de suite', 'too many errors in a row'],
+          model_downgraded: ['le site est pass\u00e9 \u00e0 un mod\u00e8le inf\u00e9rieur', 'the site moved to a lower model'],
+        }[closingReason] || ['limite d\'utilisation atteinte', 'usage limit reached'];
+        return isFrench
+          ? `Cl\u00f4ture auto de session (${whyFr} \u2014 les relances s'arr\u00eatent) : termine proprement l'\u00e9tape en cours sans ouvrir de nouveau chantier, mets \u00e0 jour NEXT_SESSION.md et plan_manage avec l'\u00e9tat exact et les prochaines \u00e9tapes, puis ${nextPromptFr}`
+          : `Auto session wrap-up (${whyEn} \u2014 auto-continue stops): cleanly finish or checkpoint the current step without starting new work, update NEXT_SESSION.md and plan_manage with exact remaining steps, then ${nextPromptEn}`;
+      }
       if (quotaEval.source === 'claude_banner') {
         return isFrench
           ? `Cl\u00f4ture auto de session (alerte quota Claude ${quotaPct}% >= ${wrapThreshold}% \u2014 ARR\u00caT OBLIGATOIRE / anti-d\u00e9gradation) : n'ouvre aucun nouveau chantier et ne lance aucune \u00e9tape longue ; sauvegarde imm\u00e9diatement l'\u00e9tat exact et les prochaines \u00e9tapes dans NEXT_SESSION.md et plan_manage, puis ${nextPromptFr}`
@@ -3230,8 +3272,8 @@
       : '';
     if (preset === 'dev') {
       return isFrench
-        ? `Continue (relance auto #${stepNum}) : termine les \u00e9tapes restantes (tests, v\u00e9rification, commit/livraison si pr\u00e9vu) sans r\u00e9p\u00e9ter le fait.${stepHintFr}${bridgeHintFr} Sinon [REBOUND_WAIT:30s] si un processus tourne, [REBOUND_DONE] une fois fini, ou [REBOUND_ASK] si bloqu\u00e9.`
-        : `Continue (auto-continue #${stepNum}): finish remaining steps (tests, verification, commit/release if applicable) without repeating done work.${stepHintEn}${bridgeHintEn} End with [REBOUND_WAIT:30s] if waiting, [REBOUND_DONE] when finished, or [REBOUND_ASK] if blocked.`;
+        ? `Continue (relance auto #${stepNum}) : termine les \u00e9tapes restantes (tests, v\u00e9rification, commit/livraison si pr\u00e9vu) sans r\u00e9p\u00e9ter le fait.${stepHintFr}${bridgeHintFr} Sinon [REBOUND_WAIT:30s] si un processus tourne, [REBOUND_DONE] une fois fini (\u00e9tat et le\u00e7ons not\u00e9s), ou [REBOUND_ASK] si bloqu\u00e9.`
+        : `Continue (auto-continue #${stepNum}): finish remaining steps (tests, verification, commit/release if applicable) without repeating done work.${stepHintEn}${bridgeHintEn} End with [REBOUND_WAIT:30s] if waiting, [REBOUND_DONE] when finished (state and lessons noted), or [REBOUND_ASK] if blocked.`;
     }
     return isFrench
       ? `Continue (relance auto #${stepNum}) : reprends o\u00f9 tu t\u2019es arr\u00eat\u00e9 sans r\u00e9p\u00e9ter le fait.${stepHintFr}${bridgeHintFr} Termine par [REBOUND_WAIT:30s] si une t\u00e2che tourne, [REBOUND_DONE] quand fini, ou [REBOUND_ASK] si bloqu\u00e9.`
@@ -3241,7 +3283,7 @@
   // The whole text of every message Auto writes itself, on lower-case text without accents. A message the user
   // started from one of them has something more or something else: it must never be taken for ours.
   const AUTO_PROMPT_RES = [
-    /^continue \((?:relance auto|auto-continue) #\d+\) ?: (?:reprends ou tu t'es arrete|pick up where you left off|termine les etapes restantes \(tests, verification, commit\/livraison si prevu\)|finish remaining steps \(tests, verification, commit\/release if applicable\)) (?:sans repeter le fait|without repeating done work)\.(?: (?:prochaine etape :|reste :|next step:|remaining:|outils locaux :|local tools:) .{0,900}?)? (?:termine par|sinon|end with) \[rebound_wait:30s\] [^[\]]{0,40}\[rebound_done\] [^[\]]{0,30}\[rebound_ask\] (?:si bloque|if blocked)\.$/,
+    /^continue \((?:relance auto|auto-continue) #\d+\) ?: (?:reprends ou tu t'es arrete|pick up where you left off|termine les etapes restantes \(tests, verification, commit\/livraison si prevu\)|finish remaining steps \(tests, verification, commit\/release if applicable\)) (?:sans repeter le fait|without repeating done work)\.(?: (?:prochaine etape :|reste :|next step:|remaining:|outils locaux :|local tools:) .{0,900}?)? (?:termine par|sinon|end with) \[rebound_wait:30s\] [^[\]]{0,40}\[rebound_done\] [^[\]]{0,60}\[rebound_ask\] (?:si bloque|if blocked)\.$/,
     /^(?:continue exactement la ou tu t'es arrete|continue right where you left off)(?: (?:pour terminer le bloc|to finish the truncated block)(?: (?:et poursuivre les etapes restantes|and complete the remaining steps)\. .{0,45}\[rebound_done\] \([^)]{0,80}\))?)?\.?$/,
     /^(?:cloture auto de session|auto session wrap-up) \([^()]*\) ?: (?:n'ouvre aucun nouveau chantier|termine proprement l'etape en cours|do not start new work|cleanly finish or checkpoint the current step) .*(?:termine par|end with) \[rebound_done\]\.$/,
     /^(?:reprise avec rappel de contexte|context recovery resume) \((?:relance auto|auto-continue) #\d+\) ?: .*\[rebound_wait:30s\] (?:si un processus tourne|if a process is running)\)\.$/,
@@ -4305,7 +4347,76 @@
     return false;
   }
 
+  // The model menu of the Gemini composer (attributes read on the live page, 2027-01-01). Paid offers sit beside the models.
+  const GEMINI_MODEL_OPTION = '[role="menuitemradio"][data-test-id^="bard-mode-option"]';
+  const GEMINI_PAID_OPTION = /upsell|\bcarbon\b|\bultra\b/i;
+
+  async function openGeminiModels(root) {
+    const read = () => [...root.querySelectorAll(GEMINI_MODEL_OPTION)].filter(isVisible).map(el => ({
+      el,
+      id: String(el.getAttribute('data-mode-id') || el.getAttribute('data-test-id') || ''),
+      label: String(el.textContent || '').replace(/\s+/g, ' ').trim(),
+      checked: el.getAttribute('aria-checked') === 'true',
+      usable: el.getAttribute('aria-disabled') !== 'true' && !GEMINI_PAID_OPTION.test(`${el.getAttribute('data-test-id')} ${el.textContent || ''}`),
+    }));
+    let list = read();
+    if (list.length) return list;
+    const opener = root.querySelector('[data-test-id="bard-mode-menu-button"]');
+    if (!opener) return [];
+    opener.click();
+    for (let i = 0; i < 20 && !list.length; i += 1) {
+      await bgSleep(100);
+      list = read();
+    }
+    return list;
+  }
+
+  /** Takes the model with this id. True once the menu shows it as the current one; the menu is always left closed. */
+  async function takeGeminiModel(root, id) {
+    const wanted = (await openGeminiModels(root)).find(m => m.id === id);
+    if (wanted) {
+      wanted.el.click();
+      await bgSleep(300);
+    }
+    const now = await openGeminiModels(root);
+    const opener = root.querySelector('[data-test-id="bard-mode-menu-button"]');
+    if (now.length && opener) {
+      const current = now.find(m => m.checked);
+      if (current) current.el.click(); else opener.click();
+      await bgSleep(200);
+    }
+    return Boolean(now.find(m => m.checked && m.id === id));
+  }
+
   registerAdapter('gemini', {
+    /** At the limit: takes the first free model that can still answer. None: the model in use is put back. */
+    async takeFreeModel(doc) {
+      const root = doc || document;
+      const models = await openGeminiModels(root);
+      const from = models.find(m => m.checked);
+      const others = models.filter(m => !m.checked && m.usable);
+      if (!from) return { ok: false, tried: 0 };
+      for (const to of others) {
+        if (!(await takeGeminiModel(root, to.id))) continue;
+        // The banner goes away a moment after the change; twice in a row, or it is only being redrawn.
+        let clear = 0;
+        for (let i = 0; i < 10 && clear < 2; i += 1) {
+          await bgSleep(300);
+          clear = this.detectRateLimit(root) ? 0 : clear + 1;
+        }
+        if (clear >= 2) return { ok: true, from: { id: from.id, label: from.label }, to: { id: to.id, label: to.label } };
+      }
+      await takeGeminiModel(root, from.id);
+      return { ok: false, tried: others.length };
+    },
+    /** Puts back the model taken away by takeFreeModel(), unless the user chose another one since. */
+    async putModelBack(doc, change) {
+      const root = doc || document;
+      const current = (await openGeminiModels(root)).find(m => m.checked);
+      const kept = Boolean(current && current.id !== change.to.id);
+      const done = await takeGeminiModel(root, kept ? current.id : change.from.id);
+      return kept ? 'kept' : done;
+    },
     label: 'Gemini Web',
     supportsProjectSelector: false,
     supportsQuotaMonitor: true,
@@ -7551,6 +7662,9 @@
       })(),
       pendingUiConfirm: null,
       sessionWrapUpSent: false,
+      closingDue: '', // why a closing must be the next message (set when another model was taken for it)
+      modelChange: null, // { from, to } while the closing is answered by another model
+      freeModelSearchedUntil: 0, // one search per limit
       justEnabled: false,
       rateLimitJustCleared: false,
       customPrompt: '',
@@ -9467,6 +9581,7 @@
       if (lastActedTurnHash && curHash && curHash !== lastActedTurnHash) return false;
       return true;
     }
+    let limitLostUserSig = ''; // our last message, when the limit fell before it was answered: no answer will come
     let pendingSettleSig = '';
     let pendingSettleDueAt = 0;
     let pendingAllowDueAt = 0;
@@ -9548,6 +9663,27 @@
       return isSameConversationUrl(flight.url, location.href) ? 'Auto was stopped' : 'the conversation changed';
     }
 
+    /** The last message of the chat is ours and nothing came back. */
+    function lastMessageUnanswered() {
+      const users = typeof adapter.findUserTurns === 'function' ? adapter.findUserTurns(document) : [];
+      const answers = adapter.findModelTurns(document);
+      const mine = users[users.length - 1];
+      const answer = answers[answers.length - 1];
+      if (!mine || !answer) return Boolean(mine);
+      return Boolean(typeof mine.compareDocumentPosition === 'function' && (mine.compareDocumentPosition(answer) & 2));
+    }
+
+    /** The closing was answered by another model: the user finds back the one they had chosen. */
+    function giveModelBack() {
+      const change = state.modelChange;
+      if (!change) return;
+      state.modelChange = null;
+      Promise.resolve(adapter.putModelBack(document, change)).then(done => {
+        if (done === 'kept') return; // the user chose another one since
+        addLog('info', done ? `Model put back: ${change.from.label}` : `Could not put the model back (${change.from.label})`, Boolean(done));
+      }).catch(err => addLog('info', `Could not put the model back (${change.from.label}): ${(err && err.message) || err}`, false));
+    }
+
     function stopNow(reason, isErr) {
       actionEpoch += 1;
       state.enabled = false;
@@ -9562,6 +9698,7 @@
       clearTimers();
       disconnectObserver();
       addLog('stop', state.statusReason, !isErr);
+      giveModelBack();
       render();
     }
 
@@ -9584,6 +9721,7 @@
       disconnectObserver();
       snapshotCurrentTurns();
       addLog('stop', state.statusReason, true);
+      giveModelBack();
       render();
     }
 
@@ -9992,6 +10130,8 @@
         state.toolPollStreak = 0;
         state.mcpBusySince = 0;
         state.sessionWrapUpSent = false;
+        state.closingDue = '';
+        state.freeModelSearchedUntil = 0;
         state.justEnabled = true;
         state.rateLimitJustCleared = false;
         state.dismissedDraftSig = '';
@@ -10224,7 +10364,9 @@
         typeof adapter.hasPendingUnansweredUserTurn === 'function' &&
         adapter.hasPendingUnansweredUserTurn(document)
       );
-      let pendingUserActive = rawPendingUser && !(stalePendingUserSig && stalePendingUserSig === liveProbe.userSig);
+      let pendingUserActive = rawPendingUser &&
+        !(stalePendingUserSig && stalePendingUserSig === liveProbe.userSig) &&
+        !(limitLostUserSig && limitLostUserSig === liveProbe.userSig);
       if (pendingUserActive) {
         const wdPending = evaluateStuckLiveWatchdog(
           {
@@ -11086,9 +11228,14 @@
           }
         }
       }
+      const userSigNow = buildLiveDomProbe().userSig;
+      const limitedNow = Boolean(rateLimit && rateLimit.limited && !rateLimit.isFrequencyThrottle);
+      const lostToLimit = limitedNow ? lastMessageUnanswered() : Boolean(limitLostUserSig && limitLostUserSig === userSigNow);
+      const closingUnanswered = Boolean(state.sessionWrapUpSent && !state.safeMode && (lastMessageUnanswered() || isRetryableErrorText(errorText)));
+      const answerWillNotCome = lostToLimit || (closingUnanswered && Boolean(stalePendingUserSig) && stalePendingUserSig === userSigNow);
       const snapshot = {
         isGenerating: false,
-        pendingUserTurn: typeof adapter.hasPendingUnansweredUserTurn === 'function' && adapter.hasPendingUnansweredUserTurn(document),
+        pendingUserTurn: !answerWillNotCome && typeof adapter.hasPendingUnansweredUserTurn === 'function' && adapter.hasPendingUnansweredUserTurn(document),
         hasUserAttachment,
         hasUserDraft,
         isTypingDraft,
@@ -11111,7 +11258,8 @@
         groundTruth,
       };
       const decision = classifyTurnState(snapshot, {
-        previousTexts: state.previousTexts,
+        // Our last message got no answer: the last one is the one already read, not a repetition.
+        previousTexts: closingUnanswered || lostToLimit ? [] : state.previousTexts,
         consecutiveCount: state.consecutiveCount,
         consecutiveRetries: state.consecutiveRetries,
         amnesiaRecoveryCount: Number(state.amnesiaRecoveryCount || 0),
@@ -11141,7 +11289,29 @@
         sessionActivitySinceMs: state.sessionActivitySinceMs,
       });
 
-      const effectiveDecision = decision;
+      let effectiveDecision = closingBeforeStop(decision, {
+        autoWrapUpEnabled: state.autoWrapUpEnabled,
+        sessionWrapUpSent: state.sessionWrapUpSent,
+        closingUnanswered: closingUnanswered && state.consecutiveRetries < state.maxRetries,
+        closingDue: state.closingDue,
+        limited: limitedNow,
+      });
+      if (effectiveDecision.needsFreeModel && !state.safeMode && typeof adapter.takeFreeModel === 'function' && Date.now() >= state.freeModelSearchedUntil) {
+        state.freeModelSearchedUntil = Number(effectiveDecision.resetAtMs || 0) || (Date.now() + 1800000);
+        state.status = 'waiting';
+        state.statusReason = 'Limit reached: looking for a model that can write the closing...';
+        render();
+        const change = await adapter.takeFreeModel(document);
+        if (change.ok) state.modelChange = change;
+        if (!canStillAct(flight)) { giveModelBack(); return; }
+        if (change.ok) {
+          state.closingDue = 'limit_reached';
+          addLog('info', `Limit reached: closing written by ${change.to.label}, then ${change.from.label} is put back`, true);
+          effectiveDecision = { state: 'needs_wrap_up', action: 'send_prompt', reason: 'closing_at_limit', isWrapUp: true, closingReason: 'limit_reached' };
+        } else {
+          addLog('info', 'Limit reached and no free model can answer: waiting for the reset, then the work goes on', false);
+        }
+      }
       if (effectiveDecision.action !== 'wait' || effectiveDecision.reason === 'no_turn_text') {
         state.justEnabled = false;
         state.rateLimitJustCleared = false;
@@ -11172,6 +11342,10 @@
         const isFreq = Boolean(effectiveDecision.isFrequencyThrottle);
         const rlDelaySec = Math.max(15, Number(effectiveDecision.delaySec || 0));
         clearDelayState();
+        if (lostToLimit) {
+          limitLostUserSig = userSigNow;
+          clearActedTurn(); // once the limit is over, the last answer is where the work goes on from
+        }
         if (isFreq) {
           state.freqThrottleStreak = Number(state.freqThrottleStreak || 0) + 1;
           state.healthyTurnsSinceThrottle = 0;
@@ -11328,6 +11502,7 @@
           }
           state.consecutiveRetries = 0;
           addLog('done', state.statusReason, true);
+          giveModelBack();
           if (effectiveDecision.reason === 'needs_user_input') {
             notifyAgentAskIfNeeded('ask', turnKey, cleanText);
           }
@@ -11794,7 +11969,7 @@
           const isCtxRecovery = Boolean(effectiveDecision.isContextRecovery);
           const basePrompt = buildContinuationPrompt(
             snapshot,
-            Object.assign({}, state, { isContextRecovery: isCtxRecovery }),
+            Object.assign({}, state, { isContextRecovery: isCtxRecovery, closingReason: effectiveDecision.closingReason }),
             nextNum
           );
           // Duplicate-send guard: if the latest visible user turn already contains this exact prompt
@@ -11812,6 +11987,8 @@
             return;
           }
           recordAutoInjectedPrompt(basePrompt);
+          const isResentClosing = Boolean(effectiveDecision.isWrapUp && state.sessionWrapUpSent);
+          const retriesBefore = state.consecutiveRetries;
           const sendRes = await adapter.submitPrompt(document, basePrompt, {
             allowNonEmpty: true,
             allowStaleOnly: true,
@@ -11838,6 +12015,7 @@
               state.consecutiveSubmitFails = 0;
               state.lastSubmittedPrompt = basePrompt;
               state.consecutiveCount = nextNum;
+              if (effectiveDecision.isWrapUp) { state.sessionWrapUpSent = true; state.closingDue = ''; }
               state.allowCount = 0;
               state.lastActionAt = Date.now();
               if (cleanText) seenTurnKeys.add(turnKey);
@@ -11882,8 +12060,12 @@
           const wasWrapUp = Boolean(effectiveDecision.isWrapUp || sentQuotaEval.triggered);
           if (wasWrapUp) {
             state.sessionWrapUpSent = true;
+            state.closingDue = '';
+            // A closing the site answered with an error counts as a retry, so it cannot go on for ever.
+            if (isResentClosing) state.consecutiveRetries = retriesBefore + 1;
             state.status = 'sent';
-            state.statusReason = `Auto wrap-up sent (${sentQuotaEval.source}=${sentQuotaEval.pct}% >= ${sentQuotaEval.threshold}%) — will stop after this turn`;
+            const why = sentQuotaEval.triggered ? `${sentQuotaEval.source}=${sentQuotaEval.pct}% >= ${sentQuotaEval.threshold}%` : effectiveDecision.reason;
+            state.statusReason = `Auto wrap-up sent (${why}) \u2014 will stop after this turn`;
             addLog('wrapup', state.statusReason, true);
           } else {
             state.status = 'sent';
@@ -14877,6 +15059,7 @@
     parseModelDowngradeBanner,
     wrapDomCodeProtocolTags,
     resolveEffectiveUsageQuota,
+    closingBeforeStop,
     formatCountdownCompact,
     isMcpConnectingText,
     isManualStopBannerText,

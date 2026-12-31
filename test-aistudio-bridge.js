@@ -7961,6 +7961,225 @@ function freePort() {
         });
       }
 
+      // --- W: Auto never stops at a limit without its closing message ---
+      // The model menu is the one of the Gemini composer (same attributes as the live page on 2027-01-01).
+      const gemPage = ACS.getAdapterForHost('gemini.google.com');
+      const RESET = '03:28';
+      const limitedPage = o => {
+        const p = Object.assign({ pct: 40, usable: ['auto'], model: 'neon', limited: false, picks: [], error: '', downgrade: null, busy: false }, o);
+        const NAMES = { auto: 'Auto Adapts to your needs', helium: 'Everyday help Helium', neon: 'Deeper analysis Neon', carbon: 'Code and complex work Carbon' };
+        p.adapter = env => ({
+          detectUsageWarning: () => ({ matched: true, pct: p.pct, rawText: `${p.pct}%` }),
+          detectRateLimit: () => (p.limited && !p.usable.includes(p.model)
+            ? { limited: true, waitSeconds: 12600, resetAtMs: nowMs + 12600000, resetLabel: RESET, rawText: `Limit reached · Resets at ${RESET}` } : null),
+          detectModelDowngrade: () => p.downgrade,
+          detectErrorText: () => p.error,
+          hasPendingUnansweredUserTurn: () => {
+            if (p.error || (p.limited && !p.usable.includes(p.model))) return false;
+            const mine = env.users[env.users.length - 1];
+            return Boolean(mine && (mine.compareDocumentPosition(env.turns[env.turns.length - 1]) & 2));
+          },
+          isGenerating: () => p.busy,
+          submitPrompt: async (d, text) => { env.sent.push(text); env.ask(text); p.busy = true; return { ok: true }; },
+          takeFreeModel: gemPage.takeFreeModel,
+          putModelBack: gemPage.putModelBack,
+        });
+        p.open = e => {
+          // Real page order here: "is the last message still without an answer" depends on it.
+          const placed = text => {
+            const m = e.turn(text);
+            m.compareDocumentPosition = o => (e.body.childNodes.indexOf(o) < e.body.childNodes.indexOf(m) ? 2 : 4);
+            return m;
+          };
+          e.answer = text => { p.busy = false; e.turns.push(placed(text)); };
+          e.ask = text => e.users.push(placed(text));
+          const menu = h('div');
+          const btn = h('button', { 'data-test-id': 'bard-mode-menu-button' }, 'Model');
+          const draw = () => menu.replaceChildren(...Object.keys(NAMES).map(id => {
+            const it = h('gem-menu-item', {
+              role: 'menuitemradio', 'data-mode-id': id === 'carbon' ? 'upsell_MODE_CATEGORY_ULTRA' : id, 'aria-checked': String(id === p.model),
+              'data-test-id': `bard-mode-option-${id === 'carbon' ? 'upsell_MODE_CATEGORY_ULTRA' : id}`,
+            }, NAMES[id]);
+            it.addEventListener('click', () => { if (p.model !== id) p.picks.push(id); p.model = id; menu.replaceChildren(); });
+            return it;
+          }));
+          btn.addEventListener('click', () => (menu.children.length ? menu.replaceChildren() : draw()));
+          e.body.appendChild(btn);
+          e.body.appendChild(menu);
+          p.menuOpen = () => menu.children.length > 0;
+          return e;
+        };
+        return p;
+      };
+      const isAnyClosing = t => /^(?:Auto session wrap-up|Cl\u00f4ture auto de session) \(/.test(t);
+      const NEXT_REPLY = 'The parser now reads the new files and its tests are green. Remaining work: write the documentation page, then commit.';
+      const DONE_REPLY = 'State saved in NEXT_SESSION.md, lessons noted.\n[REBOUND_DONE]';
+      // Auto works one normal turn, then `after` happens to the page and the assistant answers.
+      const workThen = async (p, after, extra) => {
+        const e = p.open(mount(Object.assign({ adapter: p.adapter }, extra)));
+        e.ctl.configure({ enabled: true });
+        await advance(8000);
+        e.worked = e.sent.length === 1 && !isAnyClosing(e.sent[0]);
+        after(e);
+        await advance(30000);
+        e.closings = () => e.sent.filter(isAnyClosing).length;
+        return e;
+      };
+
+      await test('W1 the quota jumps from 40% to 100% during one answer: the closing goes out, then Auto stops', async () => {
+        const p = limitedPage();
+        const e = await workThen(p, x => { p.pct = 100; x.answer(NEXT_REPLY); });
+        const early = { closings: e.closings(), on: e.state().enabled };
+        e.answer('State saved, step 3 comes next.');
+        await advance(20000);
+        return expect({ worked: [e.worked, true], closings: [early.closings, 1], 'on while closing': [early.on, true], 'messages in total': [e.sent.length, 2], on: [e.state().enabled, false] });
+      });
+      await test('W2 the limit is reached: the closing goes out on a free model, then the model is put back', async () => {
+        const p = limitedPage();
+        const e = await workThen(p, x => { p.pct = 100; p.limited = true; x.answer(NEXT_REPLY); });
+        const during = { closings: e.closings(), model: p.model };
+        e.answer(DONE_REPLY);
+        await advance(20000);
+        return expect({ worked: [e.worked, true], closings: [during.closings, 1], 'model while closing': [during.model, 'auto'], picks: [p.picks, ['auto', 'neon']], 'messages in total': [e.sent.length, 2], 'menu left open': [p.menuOpen(), false] });
+      });
+      await test('W2 the first free model is limited too: the next one is taken, never the paid one', async () => {
+        const p = limitedPage({ usable: ['helium', 'carbon'] });
+        const e = await workThen(p, x => { p.pct = 100; p.limited = true; x.answer(NEXT_REPLY); });
+        return expect({ closings: [e.closings(), 1], model: [p.model, 'helium'], paid: [p.picks.includes('carbon'), false] });
+      });
+      await test('W2 the quota is not readable: the free model gets the closing, never more work', async () => {
+        const p = limitedPage();
+        const e = await workThen(p, x => { p.limited = true; x.answer(NEXT_REPLY); });
+        return expect({ closings: [e.closings(), 1], 'messages in total': [e.sent.length, 2] });
+      });
+      await test('W2 the user chose another model while the closing was written: their choice stays', async () => {
+        const p = limitedPage();
+        const e = await workThen(p, x => { p.pct = 100; p.limited = true; x.answer(NEXT_REPLY); });
+        p.model = 'helium';
+        e.answer(DONE_REPLY);
+        await advance(20000);
+        return expect({ closings: [e.closings(), 1], model: [p.model, 'helium'], 'menu left open': [p.menuOpen(), false] });
+      });
+      await test('W3 no free model left: nothing is sent, the model is put back, the work resumes after the reset', async () => {
+        const p = limitedPage({ usable: ['carbon'] });
+        const e = await workThen(p, x => { p.pct = 100; p.limited = true; x.answer(NEXT_REPLY); });
+        await advance(600000);
+        const waiting = { sent: e.sent.length, model: p.model, on: e.state().enabled, why: e.state().statusReason.includes(RESET), picks: p.picks.length };
+        p.limited = false;
+        p.pct = 2;
+        await advance(60000);
+        return expect({ 'sent at the limit': [waiting.sent, 1], model: [waiting.model, 'neon'], on: [waiting.on, true], 'reset shown': [waiting.why, true], 'models tried once': [waiting.picks, 3], 'sent after the reset': [e.sent.length, 2], closings: [e.closings(), 0] });
+      });
+      await test('W3 the limit swallowed a work message and no free model is left: the work resumes after the reset', async () => {
+        const p = limitedPage({ usable: [] });
+        const e = await workThen(p, () => { p.pct = 100; p.limited = true; p.busy = false; });
+        await advance(600000);
+        const waiting = { sent: e.sent.length, on: e.state().enabled };
+        p.limited = false; p.pct = 2;
+        for (let i = 0; i < 12 && e.sent.length < 2; i += 1) await advance(10000);
+        return expect({ worked: [e.worked, true], 'sent at the limit': [waiting.sent, 1], on: [waiting.on, true], 'sent after the reset': [e.sent.length, 2], closings: [e.closings(), 0] });
+      });
+      await test('W4 closing switched off by the user: no closing, no other model', async () => {
+        const p = limitedPage();
+        const e = p.open(mount({ adapter: p.adapter }));
+        e.openDrawer();
+        const box = e.shadow.find(x => x.tagName === 'LABEL' && /Auto wrap-up/.test(x.textContent)).find(x => x.tagName === 'INPUT');
+        box.checked = false;
+        (box.listeners.change || []).forEach(f => f({ isTrusted: true, target: box, stopPropagation() {} }));
+        e.ctl.configure({ enabled: true });
+        await advance(8000);
+        p.pct = 100; p.limited = true;
+        e.answer(NEXT_REPLY);
+        await advance(30000);
+        return expect({ closings: [e.sent.filter(isAnyClosing).length, 0], picks: [p.picks, []] });
+      });
+      await test('W5 the assistant repeats itself: one closing, then Auto stops', async () => {
+        const p = limitedPage();
+        const same = 'I will continue with step 2 next, the same way as before, one file after the other.';
+        const e = p.open(mount({ adapter: p.adapter, turns: [same] }));
+        e.ctl.configure({ enabled: true });
+        for (let i = 0; i < 6 && !e.sent.some(isAnyClosing) && e.state().enabled; i += 1) { await advance(10000); if (!e.sent.some(isAnyClosing)) e.answer(same); }
+        const closings = e.sent.filter(isAnyClosing).length;
+        e.answer(same);
+        await advance(20000);
+        return expect({ closings: [closings, 1], 'closings in total': [e.sent.filter(isAnyClosing).length, 1], on: [e.state().enabled, false] });
+      });
+      await test('W6 the limit falls on the closing itself, left without an answer: it goes out again on a free model', async () => {
+        const p = limitedPage();
+        const e = await workThen(p, x => { p.pct = 93; x.answer(NEXT_REPLY); });
+        const first = e.closings();
+        p.pct = 100; p.limited = true; p.busy = false;
+        await advance(30000);
+        const again = { closings: e.closings(), model: p.model };
+        e.answer(DONE_REPLY);
+        await advance(20000);
+        return expect({ first: [first, 1], 'after the limit': [again.closings, 2], model: [again.model, 'auto'], 'closings in total': [e.closings(), 2], 'model at the end': [p.model, 'neon'] });
+      });
+      await test('W6 the closing is left without an answer and no free model is left: it goes out again after the reset', async () => {
+        const p = limitedPage({ usable: [] });
+        const e = await workThen(p, x => { p.pct = 93; x.answer(NEXT_REPLY); });
+        p.pct = 100; p.limited = true; p.busy = false;
+        await advance(600000);
+        const waiting = { closings: e.closings(), on: e.state().enabled, why: e.state().statusReason.includes(RESET) };
+        p.limited = false; p.pct = 2;
+        for (let i = 0; i < 60 && e.closings() < 2; i += 1) await advance(10000);
+        return expect({ 'closings at the limit': [waiting.closings, 1], on: [waiting.on, true], 'reset shown': [waiting.why, true], 'closings after the reset': [e.closings(), 2], 'messages in total': [e.sent.length, 3] });
+      });
+      await test('W6 the closing was answered and the limit falls after it: Auto stops, nothing more is sent', async () => {
+        const p = limitedPage();
+        const e = await workThen(p, x => { p.pct = 93; x.answer(NEXT_REPLY); });
+        p.pct = 100; p.limited = true;
+        e.answer('State saved, step 3 comes next.');
+        await advance(30000);
+        return expect({ closings: [e.closings(), 1], picks: [p.picks, []], on: [e.state().enabled, false] });
+      });
+      await test('W7 Safe mode: the model is never changed for the user', async () => {
+        const p = limitedPage({ pct: 100, limited: true });
+        const e = p.open(mount({ adapter: p.adapter }));
+        e.ctl.configure({ safeMode: true, enabled: true });
+        await advance(30000);
+        return expect({ picks: [p.picks, []], sent: [e.sent.length, 0] });
+      });
+      await test('W8 the last allowed turn is the closing, even when a Continue button is shown', async () => {
+        const p = limitedPage({ pct: 5 });
+        const PARTS = ['Parser rewritten and its tests are green.', 'Documentation page drafted with two examples.', 'Release notes written, screenshots attached.', 'State saved for next time.'];
+        let clicks = 0;
+        const more = h('button', {}, 'Continue');
+        more.addEventListener('click', () => { clicks += 1; p.busy = true; });
+        const e = p.open(mount({ adapter: env => Object.assign(p.adapter(env), { findContinueButton: () => more }) }));
+        e.ctl.configure({ maxTurns: 3, enabled: true });
+        for (let i = 0; i < 4; i += 1) { await advance(10000); e.answer(PARTS[i]); }
+        await advance(20000);
+        return expect({ clicks: [clicks, 2], closings: [e.sent.filter(isAnyClosing).length, 1], sent: [e.sent.length, 1] });
+      });
+      await test('W9 the site moves to a lower model: the closing goes out before Auto stops', async () => {
+        const p = limitedPage();
+        const e = await workThen(p, x => { p.downgrade = { downgraded: true, detail: 'x', reason: 'model_downgraded (x)' }; x.answer(NEXT_REPLY); });
+        const closings = e.closings();
+        e.answer('State saved, step 3 comes next.');
+        await advance(20000);
+        return expect({ closings: [closings, 1], 'messages in total': [e.sent.length, 2], on: [e.state().enabled, false] });
+      });
+      await test('W11 every work message asks to note the state and the lessons before saying it is done', async () => {
+        const texts = ['Step 1 done, I will continue with step 2 next.', '\u00c9tape 1 termin\u00e9e, je continue avec la suite.']
+          .map(lastTurnText => ACS.buildContinuationPrompt({ lastTurnText }, { maxConsecutive: 8, promptPreset: 'dev' }, 1));
+        const known = texts.map(x => ACS.isStaleAutoContinueText(x, 'other', '', []));
+        return expect({ en: [/finished \(state and lessons noted\)/.test(texts[0]), true], fr: [/une fois fini \(\u00e9tat et le\u00e7ons not\u00e9s\)/.test(texts[1]), true], 'known as ours': [known, [true, true]] });
+      });
+      await test('W10 the site answers the closing with an error: the closing goes out again, then Auto stops', async () => {
+        const p = limitedPage();
+        const e = await workThen(p, x => { p.pct = 95; x.answer(NEXT_REPLY); });
+        const first = e.closings();
+        p.error = 'Something went wrong. Please try again.';
+        e.answer('Something went wrong.');
+        await advance(60000);
+        const second = e.closings();
+        p.error = '';
+        e.answer('State saved, step 3 comes next.');
+        await advance(20000);
+        return expect({ first: [first, 1], 'after the error': [second > 1, true], 'only closings': [e.sent.length - e.closings(), 1], on: [e.state().enabled, false] });
+      });
+
       // --- B4: the panel is redrawn after a checkbox is ticked ---
       await test('B4 the panel is redrawn after a checkbox click, not while text is typed', async () => {
         const e = mount({});

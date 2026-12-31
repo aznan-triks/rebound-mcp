@@ -3,6 +3,21 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.66.1] - 2027-01-01 — No Automatic Stop Without the Closing Message
+
+### Fixed
+
+**Plain** :
+- **Auto-Continue no longer stops before its closing message**: when the quota jumped to 98-100% during one long answer, it switched off at once, with nothing saved. It now sends the closing first, then stops.
+- **At "Limit reached" on Gemini, the closing goes out anyway**: Rebound takes a free model that still answers (never a paid one), has the session saved, then puts your model back. If none answers, it waits for the reset and goes on.
+- The closing also goes out before Auto stops for repeated answers, too many errors or a lower model, and again if it got no answer.
+- A message swallowed by the limit no longer leaves Auto waiting for ever after the reset.
+
+**Technical** :
+- `extensions/aistudio-bridge/autocontinue.js`: `closingBeforeStop()` is applied to every decision of `classifyTurnState()`; the last allowed turn is always the closing.
+- `takeFreeModel()` / `putModelBack()` drive the Gemini model menu and check that the banner is gone before anything is sent; one search per limit, none in Safe mode or when the closing is switched off.
+- Work messages ask to note the state and the lessons before `[REBOUND_DONE]`.
+
 ## [3.66.0] - 2026-12-31 — Agents Open Their Tabs Where You Say
 
 ### Added
