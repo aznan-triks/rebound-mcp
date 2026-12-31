@@ -301,6 +301,21 @@ fn every_rust_file_is_published() {
     assert!(missing.is_empty(), "missing from publish.json: {missing:?}");
 }
 
+/// The publication refuses a file holding someone's own folder; say so here, before anything is sent.
+#[test]
+fn no_published_file_names_a_personal_folder() {
+    let root = repo_root();
+    let personal = Regex::new(r"(?i)[a-z]:[\\/]+(?:Users[\\/]+|IA[\\/]+projets)|/(?:home|Users)/[a-z0-9._-]+/").unwrap();
+    let mut found = Vec::new();
+    for rel in published_files(&root) {
+        let Ok(text) = fs::read_to_string(root.join(&rel)) else { continue };
+        for (i, line) in text.lines().enumerate().filter(|(_, l)| personal.is_match(l)) {
+            found.push(format!("{rel}:{}: {}", i + 1, line.trim().chars().take(120).collect::<String>()));
+        }
+    }
+    assert!(found.is_empty(), "personal folder in a published file (use a neutral path):\n{}", found.join("\n"));
+}
+
 #[test]
 fn textes_json_has_balanced_fr_en_keys_and_placeholders() {
     let root = repo_root();

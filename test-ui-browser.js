@@ -271,6 +271,8 @@ const OUTILS_PAGE = `window.QA = (() => {
       routes.unshift({ re, si: (corps, c) => !vu && (!si || si(corps, c)), fn: async (corps, c, v) => { vu = true; const r = await v(c, corps); await porte; return r; } });
       return { lacher: async () => { lache(); await outils.pause(60); }, parti: () => outils.att(() => vu) };
     },
+    // The end of an opening animation, however slow the computer is.
+    pose: async el => { await outils.pause(80); return outils.att(() => !el.getAnimations().some(a => a.playState === 'running' || a.pending)); },
     figer: () => { for (const re of [/^mcp(\\?|$)/, /^scene(\\?|$)/, /^etat$/]) outils.on(re, () => new Promise(() => {})); },
     taper: (s, texte) => { const el = q(s); el.focus(); el.value = texte; el.dispatchEvent(new Event('input', { bubbles: true })); return el; },
     touche: (s, key, plus = {}) => q(s).dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...plus })),
@@ -994,17 +996,19 @@ async function controlesDefauts({ cdp, ok, ui, mcpA, mcpB, projA, projB, nouveau
     const zone = QA.q('#sessions-pilules');
     await QA.att(() => !zone.hidden && zone.querySelector('.sessions-menu-pop'));
     zone.querySelector('button').click();
-    await QA.pause(80);
+    await QA.pose(zone.querySelector('.sessions-menu-pop'));
     const ecart = () => { const p = zone.querySelector('.sessions-menu-pop'), b = zone.querySelector('button').getBoundingClientRect(), r = p.getBoundingClientRect(); return p.hidden ? 'ferme' : Math.abs(r.top - (b.bottom + 6)); };
     const vu = { ouvert: ecart() };
     afficherMcp({ ...mcp, sessions: sess(2) });
     await QA.pause(300);
+    await QA.pose(zone.querySelector('.sessions-menu-pop'));
     vu.redessine = ecart();
     fermerTousMenus();
     majPlanStudio({ hasPlan: true, title: 'qa', totalSteps: 1, doneSteps: 0, steps: [{ id: '1', title: 'pas', status: 'in_progress' }] });
     const pop = QA.q('#live-plan-pop'), pilule = QA.q('#live-plan-pill');
     pilule.click();
     await QA.pause(300);
+    await QA.pose(pop);
     const r = pop.getBoundingClientRect();
     vu.plan = pop.hidden ? 'ferme' : Math.abs(r.top - (pilule.getBoundingClientRect().bottom + 6));
     fermerTousMenus();
@@ -2558,23 +2562,23 @@ async function controlesDefauts({ cdp, ok, ui, mcpA, mcpB, projA, projB, nouveau
     );
 
     // 6b2. Reduced motion: the system setting applies live (no reload) and no panel stays stuck at opacity 0
-    const motionState = `(async () => {
+    const motionState = reduced => `(async () => {
       document.querySelector('[data-onglet="reglages"]')?.click();
       await new Promise(r => setTimeout(r, 80));
       document.querySelector('[data-onglet="studio"]')?.click();
       let opacity = 0;
-      for (let i = 0; i < 24; i++) {
+      for (let i = 0; i < 60; i++) {
         await new Promise(r => setTimeout(r, 50));
         const panel = document.querySelector('.panneau:not([hidden])');
         opacity = panel ? Number(getComputedStyle(panel).opacity) : 0;
-        if (opacity >= 0.99) break;
+        if (opacity >= 0.99 && document.body.classList.contains('animations-reduites') === ${reduced}) break;
       }
       return { reduced: document.body.classList.contains('animations-reduites'), opacity };
     })()`;
     await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
-    const motionOff = await cdp.evalJson(motionState);
+    const motionOff = await cdp.evalJson(motionState(true));
     await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
-    const motionOn = await cdp.evalJson(motionState);
+    const motionOn = await cdp.evalJson(motionState(false));
     ok(
       '6b2. System reduced-motion toggles live and panels stay visible',
       motionOff.reduced === true && motionOff.opacity >= 0.99 && motionOn.reduced === false && motionOn.opacity >= 0.99,
@@ -2603,6 +2607,8 @@ async function controlesDefauts({ cdp, ok, ui, mcpA, mcpB, projA, projB, nouveau
 
     // 6c. Changelog modal: technical details unchecked by default, tech block hidden, summaries present,
     // no internal decision IDs (D-0xxx) in non-technical view, pagination & < 100ms open/filter perf on 50 releases
+    // 100 ms on a real computer, checked before every push; GitHub's shared machines are slower (a Mac took 160 ms).
+    const budgetMs = process.env.CI ? 300 : 100;
     const changelogRes = await cdp.evalJson(`(async () => {
       localStorage.removeItem('changelog_tech');
       const releases = [];
@@ -2726,8 +2732,8 @@ async function controlesDefauts({ cdp, ok, ui, mcpA, mcpB, projA, projB, nouveau
         changelogRes.hasLoadMore &&
         changelogRes.cardsAfterMore > changelogRes.initialCards &&
         !changelogRes.hasDecisionIdInVisible &&
-        changelogRes.openMs < 100 &&
-        changelogRes.filterMs < 100 &&
+        changelogRes.openMs < budgetMs &&
+        changelogRes.filterMs < budgetMs &&
         changelogRes.filteredCards === 1 &&
         changelogRes.techVisibleAfterToggle &&
         changelogRes.closed,
@@ -2844,9 +2850,20 @@ async function controlesDefauts({ cdp, ok, ui, mcpA, mcpB, projA, projB, nouveau
           const r = el ? el.getBoundingClientRect() : null;
           return [sel, r ? { x: r.x, y: r.y, right: r.right, w: r.width, h: r.height } : null];
         }));
+        // Measured once the bar has settled: the same places six frames in a row.
+        const settled = async () => {
+          let last = '', same = 0;
+          for (let i = 0; i < 240 && same < 6; i++) {
+            await new Promise(r => requestAnimationFrame(() => r()));
+            const now = JSON.stringify(snap());
+            same = now === last ? same + 1 : 0;
+            last = now;
+          }
+          return snap();
+        };
         document.querySelector('#studio-vue-solo')?.click();
         await wait(140);
-        const soloRects = snap();
+        const soloRects = await settled();
         const soloOverflow = document.documentElement.scrollWidth - window.innerWidth;
         const offscreenSolo = ids.filter(sel => !soloRects[sel] || soloRects[sel].x < -1 || soloRects[sel].right > window.innerWidth + 1);
 
@@ -2871,7 +2888,7 @@ async function controlesDefauts({ cdp, ok, ui, mcpA, mcpB, projA, projB, nouveau
 
         document.querySelector('#studio-vue-multi')?.click();
         await wait(160);
-        const multiRects = snap();
+        const multiRects = await settled();
         const multiOverflow = document.documentElement.scrollWidth - window.innerWidth;
         const anchorShift = ids.filter(sel => {
           const a = soloRects[sel], b = multiRects[sel];

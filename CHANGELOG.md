@@ -3,24 +3,31 @@
 
 All notable changes to this project are documented in this file.
 
-## [3.65.1] - 2026-12-31 -- Settings Sections Stay the Way You Left Them
+## [3.65.1] - 2026-12-31 — Your Browser Asks Once, and You Keep Your Window
+
+### Security
+
+**Plain** :
+- Rebound only answers the "Allow remote debugging?" question of the browser it is connecting to, never another one's.
+
+**Technical** :
+- `rust/src/aistudio/windows_cdp.rs`: the approver always filters on the target process, and brings the prompt in front only when the user is at rest.
 
 ### Fixed
 
 **Plain** :
-- **A settings section you open while something is being saved no longer closes on you**: it folded back and the cursor left the field you were typing in.
-- **A blocked name no longer blocks a whole project**: with `private` in your blocked names, a project stored below a folder called `private` was refused entirely (always the case in the temporary folder of a Mac). Names are now looked for inside the project; a rule written as a full path still applies everywhere.
-- A read-only file can also be named by its full path.
-- **Rebound now remembers each settings section you fold or open**: it used to note the state of the last one instead.
-- The advanced sections, folded the first time, no longer open by themselves after the next refresh.
-- The public source is complete again: six test files were missing from 3.65.0, so its tests did not build. The programs to download were not affected.
+- **Chrome and Brave ask "Allow remote debugging?" once, no longer at every restart or update of Rebound**: a small helper keeps the approved connection for 10 minutes at most while Rebound is away. **Disconnect** closes it at once.
+- **The browser no longer jumps in front of what you are doing** when it asks, or when an agent opens a tab or a page: your window comes back. Automatic connections wait for a quiet moment and leave a second browser started by a tool alone.
+- **Settings sections stay the way you left them**: opening one during a save no longer closes it, each is remembered on its own, and the advanced ones no longer open by themselves.
+- **A blocked name no longer blocks a whole project** stored below a folder of that name; a read-only file can be named by its full path. The public source has all its test files again.
 
 **Technical** :
+- `rust/src/aistudio/browser_link.rs`: the hidden command `browser-link` owns the WebSocket to a prompted browser and relays it to one app at a time over loopback (random token, `Origin` refused); a close frame ends it.
+- `rust/src/aistudio.rs`: `choose_background_prompt()` decides whether the watcher may ask; `Target.createTarget` gets `background: true` unless the user clicked. `rust/src/focus_guard.rs` gives the front window back (Windows only).
 - `rust/src/security.rs`: `matches_rule_pattern()` ignores a match that comes only from the folders above the project (`root_above()`), except for full paths.
-- `interface/app.js`: `garderPliage()` saves the folded sections one write at a time, each from its own state; `chargerConfig()` ignores a list read before the last change was saved; drawing the form no longer saves anything (`sectionsParDefaut`).
-- `.github/workflows/ci.yml`: a run goes to its end and shows every failure.
-- `rust/tests/repo_guards.rs`: `every_rust_file_is_published` refuses a Rust file missing from `publish.json`.
-- `test-ui-browser.js`: waits for the empty page before the next one (Chrome 159 never sends a navigation asked too early); `web_agent_sessions/page_tests.rs` starts on a page of its own.
+- `interface/app.js`: `garderPliage()` saves the folded sections one write at a time; `chargerConfig()` ignores a list read before the last change was saved; drawing the form saves nothing (`sectionsParDefaut`).
+- `rust/tests/repo_guards.rs`: `every_rust_file_is_published`; `.github/workflows/ci.yml`: a run goes to its end and shows every failure.
+- `test-ui-browser.js`, `rust/tests/web_agent_extension.rs`: checks wait for the page and for the end of animations; macOS settings folder.
 
 ## [3.65.0] - 2026-12-31 -- A Full Check-up: Nothing Lost in Silence, Nothing Sent to the Wrong Place
 

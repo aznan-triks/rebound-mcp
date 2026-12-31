@@ -1270,6 +1270,8 @@ fn build_aistudio_surface_url(surface: &str, account_prefix: &str, model: Option
 
 pub(crate) mod ws;
 use ws::*;
+mod browser_link;
+pub use browser_link::run_browser_link;
 
 mod discovery;
 pub use discovery::*;
@@ -3992,6 +3994,8 @@ struct PendingCreateTab {
     opener: String,
     /// Browser profile the tab must open in; empty when the browser does not tell.
     profile_ctx: String,
+    /// The user clicked for it: the tab shows itself. Otherwise it opens behind, without a sound.
+    in_front: bool,
     clicked_at: Option<Instant>,
     url: String,
     seed_payload: Option<SeedTabPayload>,
@@ -4308,7 +4312,8 @@ fn watcher_failure_backoff_secs(ep_source: &str, err_msg: &str) -> u64 {
 ///   explicitly opted into BOTH per-browser Auto-link (`autoLinkBrowsers`) AND auto-approving the
 ///   CDP prompt (`autoApproveCdpPrompt`), and no unpacked extension is already serving that family.
 ///   Combined with 24h per-PID backoff on failure, drop, or manual Unlink, this allows at most one
-///   automatic background attach per browser PID (zero modal spam).
+///   automatic background attach per browser PID (zero modal spam). Which browser may ask, and when,
+///   is decided by `choose_background_prompt`.
 pub(crate) fn should_watcher_attach_endpoint(
     ep_source: &str,
     has_live_ext: bool,
@@ -4369,6 +4374,46 @@ pub(crate) fn has_unattached_wanted_chromium_listener(
         }
     }
     false
+}
+
+/// Commands after which Chromium brings its window in front of whatever the user is doing.
+/// (`userGesture`: a click played in a page, which opens a tab the way the user would.)
+fn raises_browser(method: &str, params: &Value) -> bool {
+    matches!(method, "Target.createTarget" | "Target.activateTarget" | "Page.bringToFront")
+        || (method == "Runtime.evaluate" && params["userGesture"] == true)
+}
+
+/// A tab opened for an agent stays behind unless the agent says otherwise.
+fn stay_in_background(method: &str, params: &mut Value) {
+    if method == "Target.createTarget" && params.is_object() && params.get("background").is_none() {
+        params["background"] = json!(true);
+    }
+}
+
+/// Agents drive the browser; the user keeps the window they are working in.
+fn keep_browser_behind(ep: &CdpEndpoint) {
+    use crate::focus_guard::{guard_for, Whose};
+    guard_for(ep.pid.filter(|p| *p > 0).map_or(Whose::AnyBrowser, Whose::Pid), Duration::from_millis(1500));
+}
+
+/// What the background watcher does about a browser that would ask its owner.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PromptChoice {
+    Ask,
+    /// Not now: the user is at the keyboard, or something is full screen.
+    Later,
+    /// Not this one: this browser is already linked, or it is not the user's everyday one.
+    Never,
+}
+
+pub(crate) fn choose_background_prompt(family_linked: bool, everyday_browser: bool, user_at_rest: bool) -> PromptChoice {
+    if family_linked || !everyday_browser {
+        PromptChoice::Never
+    } else if !user_at_rest {
+        PromptChoice::Later
+    } else {
+        PromptChoice::Ask
+    }
 }
 
 fn should_watcher_run_discovery(
@@ -5238,17 +5283,19 @@ impl AiStudioManager {
         false
     }
 
-    fn all_wanted_browsers_have_active_slots(&self, prefs: &AiStudioPrefs) -> bool {
+    fn has_active_family(&self, fam: &str) -> bool {
         let map = self.connections.lock().unwrap_or_else(|e| e.into_inner());
-        let has_family = |fam: &str| -> bool {
-            map.values().any(|slot| {
-                if slot.family != fam {
-                    return false;
-                }
-                let st = slot.status.lock().unwrap_or_else(|e| e.into_inner());
-                st.running || st.connected || st.phase == "connecting" || st.phase == "reconnecting"
-            })
-        };
+        map.values().any(|slot| {
+            if slot.family != fam {
+                return false;
+            }
+            let st = slot.status.lock().unwrap_or_else(|e| e.into_inner());
+            st.running || st.connected || st.phase == "connecting" || st.phase == "reconnecting"
+        })
+    }
+
+    fn all_wanted_browsers_have_active_slots(&self, prefs: &AiStudioPrefs) -> bool {
+        let has_family = |fam: &str| self.has_active_family(fam);
         if !prefs.auto_link_browsers.is_empty() {
             return prefs.auto_link_browsers.iter().all(|b| has_family(b));
         }
@@ -5624,6 +5671,7 @@ impl AiStudioManager {
         let acct_prefix = self.active_google_account_prefix(Some(&selected));
         tx.send(CdpControlCmd::OpenTab(Box::new(PendingCreateTab {
             url: build_aistudio_surface_url(surface, &acct_prefix, None),
+            in_front: true,
             seed_payload,
             reply: Some(rtx),
             ..Default::default()
@@ -5856,12 +5904,16 @@ impl AiStudioManager {
                     }
                     let fam = normalize_browser_family(&ep.browser);
                     let explicitly_auto_linked = prefs.auto_link_browsers.iter().any(|b| b == &fam);
-                    if !should_watcher_attach_endpoint(
-                        &ep.source,
-                        mgr.has_live_extension_for_family(&fam),
-                        explicitly_auto_linked,
-                        prefs.auto_approve_cdp_prompt,
-                    ) {
+                    // A link this browser already approved is taken back without asking anyone.
+                    let prompts = browser_link::would_prompt(&ep);
+                    if (prompts || !ep.source.eq("DevToolsActivePort"))
+                        && !should_watcher_attach_endpoint(
+                            &ep.source,
+                            mgr.has_live_extension_for_family(&fam),
+                            explicitly_auto_linked,
+                            prefs.auto_approve_cdp_prompt,
+                        )
+                    {
                         continue;
                     }
                     let wanted = if !prefs.auto_link_browsers.is_empty() {
@@ -5892,6 +5944,24 @@ impl AiStudioManager {
                         .unwrap_or(false);
                     if in_backoff {
                         continue;
+                    }
+                    if prompts {
+                        match choose_background_prompt(
+                            mgr.has_active_family(&fam),
+                            ep.pid.is_none_or(crate::platform::is_everyday_chromium_pid),
+                            crate::focus_guard::user_is_at_rest(),
+                        ) {
+                            PromptChoice::Ask => {}
+                            PromptChoice::Later => continue,
+                            PromptChoice::Never => {
+                                // Looked at again later without a word to the browser; Connect still works.
+                                mgr.failed_backoff
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(key, Instant::now() + Duration::from_secs(600));
+                                continue;
+                            }
+                        }
                     }
                     let ep_source = ep.source.clone();
                     let res = mgr
@@ -6525,7 +6595,10 @@ async fn run_cdp_bridge_loop(
     if stop.is_cancelled() {
         bail!("CDP bridge stopped before connecting.");
     }
-    let ws_res = if ep.source == "DevToolsActivePort" {
+    let approved = if ep.source == "DevToolsActivePort" { browser_link::rejoin(&ep).await } else { None };
+    let ws_res = if let Some(pair) = approved {
+        Ok(pair)
+    } else if ep.source == "DevToolsActivePort" {
         // Serialize prompted handshakes & UIA modal approvals across browsers so simultaneous
         // Chrome + Brave connects never race SetForegroundWindow or UIA focus.
         let _approval_guard = tokio::select! {
@@ -6540,9 +6613,16 @@ async fn run_cdp_bridge_loop(
         } else {
             None
         };
+        // The browser raises its window to ask. Nobody has to answer when the approver does it: the user
+        // keeps their window (four times at most: as a last resort the approver needs the prompt in front).
+        let _focus = approver.is_some().then(|| {
+            use crate::focus_guard::{guard, Whose};
+            let whose = ep.pid.filter(|p| *p > 0).map_or(Whose::AnyBrowser, Whose::Pid);
+            guard(whose, Duration::from_millis(1500), Duration::from_secs(26), 4)
+        });
         let res = tokio::select! {
             _ = stop.cancelled() => Err(anyhow!("CDP bridge stopped while waiting for remote debugging approval.")),
-            res = tokio::time::timeout(Duration::from_secs(24), connect_loopback_ws(ep.port, &ep.ws_path)) => {
+            res = tokio::time::timeout(Duration::from_secs(24), browser_link::open(&ep)) => {
                 res.unwrap_or_else(|_| Err(anyhow!(
                     "Timeout waiting for CDP WebSocket handshake (if your browser displayed a remote-debugging approval dialog, click Allow and retry)"
                 )))
@@ -6565,7 +6645,7 @@ async fn run_cdp_bridge_loop(
     if load_aistudio_prefs().hide_remote_debugging_banner {
         let _ = spawn_cdp_banner_dismisser(&ep.browser, ep.pid);
     }
-    let mut cdp_id: u64 = 1;
+    let mut cdp_id: u64 = browser_link::first_command_id();
     let mut next_id = || {
         let cur = cdp_id;
         cdp_id += 1;
@@ -7030,6 +7110,10 @@ async fn run_cdp_bridge_loop(
                         req_tab.profile_ctx = profile_of(&req_tab.opener);
                         let cid = next_id();
                         let mut params = json!({ "url": req_tab.url });
+                        if !req_tab.in_front {
+                            params["background"] = json!(true);
+                            keep_browser_behind(&ep);
+                        }
                         if !req_tab.profile_ctx.is_empty() {
                             params["browserContextId"] = json!(req_tab.profile_ctx);
                         }
@@ -7051,10 +7135,14 @@ async fn run_cdp_bridge_loop(
                     CdpControlCmd::SendRaw {
                         session_id,
                         method,
-                        params,
+                        mut params,
                         wait_for_event,
                         reply,
                     } => {
+                        if raises_browser(&method, &params) {
+                            stay_in_background(&method, &mut params);
+                            keep_browser_behind(&ep);
+                        }
                         let cid = next_id();
                         let mut req = json!({
                             "id": cid,
@@ -7349,6 +7437,9 @@ async fn run_cdp_bridge_loop(
                                             "userGesture": true
                                         }
                                     });
+                                    if !pc.in_front {
+                                        keep_browser_behind(&ep);
+                                    }
                                     pc.clicked_at = Some(Instant::now());
                                     pending_siblings.push(pc);
                                     let _ = ws_tx.send_text(&click.to_string()).await;

@@ -1167,6 +1167,35 @@ pub fn parse_user_data_dir_from_args(args: &[String]) -> Option<std::path::PathB
     None
 }
 
+/// `norm`: lowercase path with forward slashes.
+fn is_standard_user_data_dir(norm: &str) -> bool {
+    [
+        "/google/chrome/user data",
+        "/google/chrome beta/user data",
+        "/google/chrome sxs/user data",
+        "/bravesoftware/brave-browser/user data",
+        "/microsoft/edge/user data",
+        "/vivaldi/user data",
+        "/application support/google/chrome",
+        "/.config/google-chrome",
+        "/.config/bravesoftware/brave-browser",
+    ]
+    .iter()
+    .any(|d| norm.contains(d))
+}
+
+/// True for the browser the user opens every day: started without a data folder of its own, or on the
+/// standard one. Any other instance (test, second agent, isolated tool) belongs to whoever started it.
+pub fn is_everyday_chromium_args(args: &[String]) -> bool {
+    parse_user_data_dir_from_args(args)
+        .is_none_or(|dir| is_standard_user_data_dir(&dir.to_string_lossy().replace('\\', "/").to_ascii_lowercase()))
+}
+
+/// Same for a running browser; one whose command line cannot be read counts as everyday.
+pub fn is_everyday_chromium_pid(pid: u32) -> bool {
+    is_everyday_chromium_args(&chromium_args_of(pid))
+}
+
 /// Returns true when a Chromium process command line belongs to a third-party automation/test
 /// browser (e.g. headless, Playwright/Puppeteer, BladeBro, scratch temp profiles, or custom
 /// `--disable-extensions` profiles outside standard user profiles and rebound-mcp's own
@@ -1192,16 +1221,7 @@ pub fn is_third_party_automation_chromium_args(args: &[String]) -> bool {
     if norm.contains("aistudio-browser") {
         return false;
     }
-    let is_standard_user_dir = norm.contains("/google/chrome/user data")
-        || norm.contains("/google/chrome beta/user data")
-        || norm.contains("/google/chrome sxs/user data")
-        || norm.contains("/bravesoftware/brave-browser/user data")
-        || norm.contains("/microsoft/edge/user data")
-        || norm.contains("/vivaldi/user data")
-        || norm.contains("/application support/google/chrome")
-        || norm.contains("/.config/google-chrome")
-        || norm.contains("/.config/bravesoftware/brave-browser");
-    if is_standard_user_dir {
+    if is_standard_user_data_dir(&norm) {
         return false;
     }
     let automation_dir_markers = [
@@ -1239,10 +1259,10 @@ pub fn is_third_party_automation_chromium_args(args: &[String]) -> bool {
         .any(|a| a.trim().eq_ignore_ascii_case("--disable-extensions"))
 }
 
-/// Checks whether a running Chromium PID was launched as a third-party automation/test browser.
-pub fn is_third_party_automation_chromium_pid(pid: u32) -> bool {
+/// Command line of a running browser, empty when it cannot be read.
+fn chromium_args_of(pid: u32) -> Vec<String> {
     if pid == 0 {
-        return false;
+        return Vec::new();
     }
     let mut cache = sys_cache().lock().unwrap();
     let p = Pid::from_u32(pid);
@@ -1251,18 +1271,16 @@ pub fn is_third_party_automation_chromium_pid(pid: u32) -> bool {
         true,
         ProcessRefreshKind::nothing().with_cmd(UpdateKind::OnlyIfNotSet),
     );
-    let Some(proc_info) = cache.sys.process(p) else {
-        return false;
-    };
-    let args: Vec<String> = proc_info
-        .cmd()
-        .iter()
-        .map(|s| s.to_string_lossy().into_owned())
-        .collect();
-    if args.is_empty() {
-        return false;
-    }
-    is_third_party_automation_chromium_args(&args)
+    cache
+        .sys
+        .process(p)
+        .map(|proc_info| proc_info.cmd().iter().map(|s| s.to_string_lossy().into_owned()).collect())
+        .unwrap_or_default()
+}
+
+/// Checks whether a running Chromium PID was launched as a third-party automation/test browser.
+pub fn is_third_party_automation_chromium_pid(pid: u32) -> bool {
+    is_third_party_automation_chromium_args(&chromium_args_of(pid))
 }
 
 /// Discovers custom `--user-data-dir` directories of currently running Chromium main processes

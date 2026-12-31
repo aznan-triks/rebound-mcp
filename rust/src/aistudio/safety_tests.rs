@@ -793,3 +793,117 @@ fn an_edited_profile_changes_the_settings_signature() {
     };
     assert_ne!(sig("one"), sig("two"));
 }
+
+// ---- The user keeps their window ----
+
+#[tokio::test]
+async fn a_tab_opened_for_an_agent_stays_behind_and_a_click_shows_it() {
+    let br = FakeBrowser::start(vec![page("A", "https://aistudio.google.com/prompts/1")]).await;
+    let mgr = br.connect().await;
+    br.wait_for(3000, |c| c["sessionId"] == "S-A").await.unwrap();
+    br.context("S-A", 1, "https://aistudio.google.com");
+    br.call("S-A", 1, "handoff", json!({ "type": "OPEN_HANDOFF_TAB", "prompt": "continue" }));
+    let by_page = br.wait_for(3000, |c| c["method"] == "Target.createTarget").await.unwrap();
+    assert_eq!(by_page["params"]["background"], true);
+
+    // Raw command of an agent: behind too, unless it says otherwise.
+    for (asked, expected) in [(json!({ "url": "https://a.example" }), true), (json!({ "url": "https://b.example", "background": false }), false)] {
+        let url = asked["url"].clone();
+        let _ = mgr
+            .send_raw_cdp_command(None, None, "Target.createTarget".into(), asked, None, Duration::from_secs(3))
+            .await;
+        let sent = br.wait_for(3000, |c| c["params"]["url"] == url).await.unwrap();
+        assert_eq!(sent["params"]["background"], expected);
+    }
+
+    // The user's own click in the app.
+    let _ = mgr.open_surface_tab("chat", None).await;
+    let clicked = br
+        .wait_for(3000, |c| c["method"] == "Target.createTarget" && c["params"].get("background").is_none())
+        .await;
+    assert!(clicked.is_some());
+    mgr.disconnect();
+}
+
+// ---- One approval per browser start ----
+
+async fn start_link(br: &FakeBrowser, name: &str, idle: Duration) -> (PathBuf, tokio::task::JoinHandle<Result<()>>) {
+    let file = std::env::temp_dir().join(format!("rebound-link-{name}-{}.json", std::process::id()));
+    let _ = fs::remove_file(&file);
+    let spec = browser_link::LinkSpec { port: br.port, ws_path: "/devtools/browser/mock".into(), file: file.clone() };
+    let task = tokio::spawn(async move { browser_link::hold_link(&spec, idle).await });
+    (file, task)
+}
+
+async fn link_door(file: &Path) -> (u16, String) {
+    for _ in 0..200 {
+        if let Some(v) = fs::read(file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+            return (v["linkPort"].as_u64().unwrap() as u16, format!("/{}", v["token"].as_str().unwrap()));
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    panic!("the link never opened");
+}
+
+async fn ask(rx: &mut WsReader, tx: &mut WsWriter, id: u64) -> Value {
+    tx.send_text(&json!({ "id": id, "method": "Target.getTargets", "params": {} }).to_string()).await.unwrap();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(3), rx.next_event()).await.unwrap().unwrap();
+        let WsEvent::Text(t) = ev else { panic!("closed instead of answering") };
+        let v: Value = serde_json::from_str(&t).unwrap();
+        assert!(v["id"].as_u64().unwrap_or(0) < 1_500_000_000, "an answer meant for the link itself: {v}");
+        if v["id"] == id {
+            return v;
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_app_that_vanishes_finds_its_approved_link_back() {
+    // This fake browser takes a single connection: a second one would wait for ever, like a prompt.
+    let br = FakeBrowser::start(vec![page("A", "https://claude.ai/new")]).await;
+    let (file, link) = start_link(&br, "back", Duration::from_secs(60)).await;
+    let (port, path) = link_door(&file).await;
+
+    let (mut rx, mut tx) = connect_loopback_ws(port, &path).await.unwrap();
+    assert_eq!(ask(&mut rx, &mut tx, 7).await["result"]["targetInfos"][0]["targetId"], "A");
+    br.event("", "Target.attachedToTarget", json!({ "sessionId": "S-old" }));
+    ask(&mut rx, &mut tx, 8).await;
+    drop((rx, tx));
+    // Its pages are released, exactly as when the connection itself ended.
+    let released = br.wait_for(3000, |c| c["method"] == "Target.detachFromTarget" && c["params"]["sessionId"] == "S-old").await;
+    assert!(released.is_some());
+
+    let (mut rx, mut tx) = connect_loopback_ws(port, &path).await.unwrap();
+    ask(&mut rx, &mut tx, 9).await;
+
+    // A newcomer replaces an app that hangs.
+    let (mut rx2, mut tx2) = connect_loopback_ws(port, &path).await.unwrap();
+    ask(&mut rx2, &mut tx2, 10).await;
+    assert!(matches!(tokio::time::timeout(Duration::from_secs(3), rx.next_event()).await, Ok(Ok(WsEvent::Closed))));
+
+    // Disconnect frees the browser at once.
+    tx2.send_close().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), link).await.expect("still holding the browser").unwrap().unwrap();
+    assert!(!file.exists());
+}
+
+#[tokio::test]
+async fn a_link_opens_to_its_app_only_and_never_outlives_it_for_long() {
+    let br = FakeBrowser::start(Vec::new()).await;
+    let (file, link) = start_link(&br, "door", Duration::from_millis(900)).await;
+    let (port, path) = link_door(&file).await;
+    assert!(connect_loopback_ws(port, "/").await.is_err());
+    assert!(connect_loopback_ws(port, &format!("{}0", &path[..path.len() - 1])).await.is_err() || path.ends_with('0'));
+    // A web page that would have learnt the address: browsers always send their origin.
+    let mut page = TcpStream::connect((LOOPBACK_HOST, port)).await.unwrap();
+    page.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\nOrigin: https://evil.example\r\nUpgrade: websocket\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut answer = [0u8; 12];
+    page.read_exact(&mut answer).await.unwrap();
+    assert_eq!(&answer, b"HTTP/1.1 403");
+    // Nobody comes back: the browser is freed.
+    tokio::time::timeout(Duration::from_secs(4), link).await.expect("held for ever").unwrap().unwrap();
+    assert!(!file.exists());
+}

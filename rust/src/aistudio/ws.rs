@@ -81,6 +81,7 @@ pub(crate) struct WsReader {
     pos: usize,
     frag_buf: Vec<u8>,
     in_frag: bool,
+    goodbye: bool,
 }
 
 pub(crate) enum WsEvent {
@@ -89,7 +90,19 @@ pub(crate) enum WsEvent {
     Closed,
 }
 
+/// Both ends of an open WebSocket; `leftover` came right behind the handshake.
+pub(super) fn ws_pair(stream: TcpStream, leftover: Vec<u8>) -> (WsReader, WsWriter) {
+    let (rx, tx) = stream.into_split();
+    let rx = WsReader { rx, buf: leftover, pos: 0, frag_buf: Vec::new(), in_frag: false, goodbye: false };
+    (rx, WsWriter { tx })
+}
+
 impl WsReader {
+    /// True when the other end closed on purpose (close frame), false when it just vanished.
+    pub(super) fn said_goodbye(&self) -> bool {
+        self.goodbye
+    }
+
     /// Buffers at least `n` unread bytes and returns them without consuming them.
     async fn fill(&mut self, n: usize) -> Result<&[u8]> {
         while self.buf.len() - self.pos < n {
@@ -159,6 +172,7 @@ impl WsReader {
             };
             match opcode {
                 0x8 => {
+                    self.goodbye = true;
                     self.frag_buf.clear();
                     self.in_frag = false;
                     return Ok(WsEvent::Closed);
@@ -241,18 +255,7 @@ pub(crate) async fn connect_loopback_ws(port: u16, ws_path: &str) -> Result<(WsR
     if !status_line.contains(" 101 ") {
         bail!("CDP WebSocket handshake rejected: {status_line}");
     }
-    let leftover = header_buf[header_end..].to_vec();
-    let (rx, tx) = stream.into_split();
-    Ok((
-        WsReader {
-            rx,
-            buf: leftover,
-            pos: 0,
-            frag_buf: Vec::new(),
-            in_frag: false,
-        },
-        WsWriter { tx },
-    ))
+    Ok(ws_pair(stream, header_buf[header_end..].to_vec()))
 }
 
 // ---- Single-Owner CDP Client (UI-owned proxy reuse + process-local pooled WS) ----
@@ -595,9 +598,13 @@ impl CdpSessionClient {
         &mut self,
         session_id: Option<&str>,
         method: &str,
-        params: Value,
+        mut params: Value,
         timeout: Duration,
     ) -> Result<Value> {
+        if matches!(self, Self::Direct { .. }) && raises_browser(method, &params) {
+            stay_in_background(method, &mut params);
+            crate::focus_guard::guard_for(crate::focus_guard::Whose::AnyBrowser, Duration::from_millis(1500));
+        }
         match self {
             Self::UiProxy {
                 ui_port,

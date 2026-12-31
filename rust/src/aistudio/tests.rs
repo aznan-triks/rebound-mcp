@@ -2123,6 +2123,9 @@ fn cdp_prompt_spam_guards_and_approver_focus_activation_fix() {
     assert!(s.contains("AttachThreadInput"));
     assert!(s.contains("Start-Sleep -Milliseconds 560"));
     assert!(s.contains("Restore-PrevWindow"));
+    // Only the prompt of the browser we asked, never another one's; in front only while the user is at rest.
+    assert!(s.contains("if($targetPid -gt 0 -and $pid0 -ne $targetPid){continue}"));
+    assert!(s.contains("elseif($attempts -eq 2 -or -not (User-AtRest))"));
     assert!(s.contains("finally{{Restore-PrevWindow;}}") || s.contains("finally{Restore-PrevWindow;}"));
     assert!(!s.contains("Start-Sleep -Milliseconds 40; try{[void][ReboundCdpWin32]::SetForegroundWindow($prevFg)}"));
 }
@@ -2753,6 +2756,18 @@ fn multi_profile_watcher_detects_new_chromium_instances_and_promptless_http_with
     assert!(should_watcher_attach_endpoint("DevToolsActivePort", false, true, true));
     assert!(should_watcher_attach_endpoint("http:9222", false, false, false));
     assert!(should_watcher_attach_endpoint("http:9222", true, false, false));
+
+    // Even then the browser is asked for its owner's first everyday window only, and at a quiet moment.
+    assert_eq!(choose_background_prompt(false, true, true), PromptChoice::Ask);
+    assert_eq!(choose_background_prompt(false, true, false), PromptChoice::Later);
+    assert_eq!(choose_background_prompt(true, true, true), PromptChoice::Never);
+    assert_eq!(choose_background_prompt(false, false, true), PromptChoice::Never);
+    let everyday = |args: &[&str]| {
+        crate::platform::is_everyday_chromium_args(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+    };
+    assert!(everyday(&["chrome.exe", "--profile-directory=Profile 29"]));
+    assert!(everyday(&["chrome.exe", r"--user-data-dir=C:\Profiles\Demo\AppData\Local\Google\Chrome\User Data"]));
+    assert!(!everyday(&["chrome.exe", r"--user-data-dir=D:\agents\second-browser"]));
 
     let mut prefs = AiStudioPrefs::default();
     prefs.persistent = true;

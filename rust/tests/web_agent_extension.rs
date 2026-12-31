@@ -57,7 +57,8 @@ async fn start(name: &str, proj: TempDir, answer: impl Fn(&Value) -> Value + Sen
     let srv = TestServer::start_with(name, proj, ServerOptions::default()).await;
     let record = json!({ "pid": std::process::id(), "port": port, "token": "test" }).to_string();
     srv.home.write("easy-mcp-interface.json", &record); // Windows
-    srv.home.write("easy-mcp/easy-mcp-interface.json", &record);
+    srv.home.write("easy-mcp/easy-mcp-interface.json", &record); // Linux
+    srv.home.write("Library/Application Support/easy-mcp/easy-mcp-interface.json", &record); // macOS
     (srv, app)
 }
 

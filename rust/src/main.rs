@@ -2,6 +2,7 @@ mod aistudio;
 mod browser_upload;
 mod config;
 mod debug_log;
+mod focus_guard;
 mod harness;
 mod history;
 mod hooks;
@@ -59,6 +60,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Keeps the approved browser connection open while the app restarts (started by the app itself)
+    #[command(hide = true)]
+    BrowserLink,
     /// Start the MCP server for a project folder
     Serve {
         /// Project folder to share with the AI
@@ -290,6 +294,9 @@ fn main() -> Result<()> {
             unsafe { std::env::remove_var("EASY_MCP_TOKEN") };
         }
     }
+    if matches!(cli.command, Some(Commands::BrowserLink)) {
+        return aistudio::run_browser_link();
+    }
     if let Some(prev_pid) = cli.wait_pid {
         updater::wait_for_pid_exit(prev_pid, std::time::Duration::from_secs(12));
     }
@@ -318,6 +325,7 @@ fn main() -> Result<()> {
         | Some(Commands::Init { .. })
         | Some(Commands::Aistudio { .. })
         | Some(Commands::Cdp { .. })
+        | Some(Commands::BrowserLink)
         | Some(Commands::Update { .. }) => 2,
         Some(Commands::Serve { .. }) | Some(Commands::Sandbox { .. }) => 4,
     };
@@ -369,6 +377,7 @@ fn main() -> Result<()> {
 
     rt.block_on(async move {
         match cli.command {
+            Some(Commands::BrowserLink) => unreachable!("handled before the runtime starts"),
             None => ui::run_ui_server(true).await,
             Some(Commands::Ui { no_browser, .. }) => {
                 let headless = no_browser || !platform::has_gui_display();

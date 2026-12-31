@@ -3248,6 +3248,7 @@ async fn execute_single_tool(
             let cmd = args.get("command").and_then(|v| v.as_str()).context("missing command")?;
             assert_command_allowed(&rules, cmd)?;
             assert_command_respects_cdp_single_owner(cmd, &root)?;
+            crate::focus_guard::keep_behind_command(cmd);
             let hook_note = run_pre_tool_hook(
                 &rules,
                 "Bash",
@@ -3291,6 +3292,7 @@ async fn execute_single_tool(
             let cmd = args.get("command").and_then(|v| v.as_str()).context("missing command")?;
             assert_command_allowed(&rules, cmd)?;
             assert_command_respects_cdp_single_owner(cmd, &root)?;
+            crate::focus_guard::keep_behind_command(cmd);
             let hook_note = run_pre_tool_hook(
                 &rules,
                 "Bash",
