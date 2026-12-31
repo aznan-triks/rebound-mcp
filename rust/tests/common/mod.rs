@@ -111,9 +111,37 @@ impl Default for ServerOptions {
 impl TestServer {
     pub async fn start_with(prefix: &str, proj: TempDir, opts: ServerOptions) -> Self {
         let home = TempDir::new(&format!("{prefix}-home"));
+        let client = Client::builder()
+            // Cold CI runners can take well over 15 s to start the first hook or shell.
+            .timeout(Duration::from_secs(60))
+            .build()
+            .expect("failed to build reqwest client");
         let port = free_port();
+        let child = Self::launch(port, &proj, &home, &opts);
         let base_url = format!("http://127.0.0.1:{port}");
+        let mut srv = Self {
+            child,
+            port,
+            base_url,
+            token: opts.token.clone(),
+            proj,
+            home,
+            client,
+        };
+        // A free port is only free until another test connects from it: the server then stops at once, so take another.
+        for _ in 0..5 {
+            if srv.wait_ready(opts.wait_admin_file).await {
+                return srv;
+            }
+            srv.port = free_port();
+            srv.base_url = format!("http://127.0.0.1:{}", srv.port);
+            srv.child = Self::launch(srv.port, &srv.proj, &srv.home, &opts);
+        }
+        let said = fs::read_to_string(srv.home.path.join("server.err")).unwrap_or_default();
+        panic!("the server keeps stopping by itself: {said}");
+    }
 
+    fn launch(port: u16, proj: &TempDir, home: &TempDir, opts: &ServerOptions) -> Child {
         let mut cmd = Command::new(easy_mcp_bin());
         cmd.arg("serve")
             .arg(&proj.path)
@@ -143,31 +171,16 @@ impl TestServer {
             .env("XDG_CONFIG_HOME", &home.path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(
+                fs::File::create(home.path.join("server.err"))
+                    .expect("failed to create server.err"),
+            );
 
         for (k, v) in &opts.extra_env {
             cmd.env(k, v);
         }
 
-        let child = cmd.spawn().expect("failed to spawn easy-mcp binary");
-        let client = Client::builder()
-            // Cold CI runners can take well over 15 s to start the first hook or shell.
-            .timeout(Duration::from_secs(60))
-            .build()
-            .expect("failed to build reqwest client");
-
-        let srv = Self {
-            child,
-            port,
-            base_url,
-            token: opts.token,
-            proj,
-            home,
-            client,
-        };
-
-        srv.wait_ready(opts.wait_admin_file).await;
-        srv
+        cmd.spawn().expect("failed to spawn easy-mcp binary")
     }
 
     pub async fn start(prefix: &str) -> Self {
@@ -175,18 +188,36 @@ impl TestServer {
         Self::start_with(prefix, proj, ServerOptions::default()).await
     }
 
-    async fn wait_ready(&self, wait_admin: bool) {
+    /// `false` when the server stopped by itself.
+    async fn wait_ready(&mut self, wait_admin: bool) -> bool {
         let deadline = Instant::now() + Duration::from_secs(45);
         let adm_path = self.admin_file_path();
         while Instant::now() < deadline {
-            if let Ok(resp) = self.client.get(format!("{}/", self.base_url)).send().await {
+            if self
+                .child
+                .try_wait()
+                .expect("failed to look at the server")
+                .is_some()
+            {
+                return false;
+            }
+            // Short: whoever took the port may never answer, and the server that stopped must still be seen.
+            let ask = self
+                .client
+                .get(format!("{}/", self.base_url))
+                .timeout(Duration::from_secs(5));
+            if let Ok(resp) = ask.send().await {
                 if resp.status().as_u16() > 0 && (!wait_admin || adm_path.exists()) {
-                    return;
+                    return true;
                 }
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
-        panic!("easy-mcp server on port {} did not become ready", self.port);
+        let said = fs::read_to_string(self.home.path.join("server.err")).unwrap_or_default();
+        panic!(
+            "easy-mcp server on port {} did not become ready: {said}",
+            self.port
+        );
     }
 
     pub fn admin_file_path(&self) -> PathBuf {

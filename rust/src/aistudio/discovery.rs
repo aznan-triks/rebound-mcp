@@ -169,6 +169,21 @@ pub(super) fn candidate_devtools_active_port_files() -> Vec<(String, PathBuf)> {
     out
 }
 
+/// Folder where the browser behind this endpoint keeps its profiles.
+pub fn browser_data_dir_of(ep: &CdpEndpoint) -> Option<PathBuf> {
+    candidate_devtools_active_port_files().into_iter().find_map(|(_, file)| {
+        let (port, path) = parse_devtools_active_port(&std::fs::read_to_string(&file).ok()?)?;
+        (port == ep.port && path == ep.ws_path).then(|| file.parent().map(PathBuf::from))?
+    })
+}
+
+/// Same folder for every browser the user may have, running or not (Rebound's own windows left out).
+pub fn browser_data_dirs() -> Vec<PathBuf> {
+    let ours = easy_mcp_home();
+    let all = candidate_devtools_active_port_files().into_iter().filter_map(|(_, f)| f.parent().map(PathBuf::from));
+    all.filter(|d| !d.starts_with(&ours)).collect()
+}
+
 /// Validates that a live process owning a `DevToolsActivePort` TCP port actually belongs to a
 /// Chromium-family browser (and matches the expected browser family when specific), rejecting
 /// stale `DevToolsActivePort` files whose ephemeral port was later recycled by an unrelated app.

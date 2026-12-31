@@ -218,6 +218,9 @@ async fn ui_server_core_settings_ide_mode_and_permanent_folders() {
         ("easy:ui.trayIcon", "False", "True"),
         ("easy:tailscaleRefreshOnLaunch", "False", "True"),
         ("easy:autoCleanDeadRootFunnel", "True", "False"),
+        // A profile this computer does not have stays shown as chosen, and a number stays a name.
+        ("easy:agentTabsProfile", "Agents of mine", ""),
+        ("easy:agentTabsProfile", "29", ""),
     ] {
         assert_eq!(ui.post_json("/api/reglages", json!({ key: v1 })).await["ok"], Value::Bool(true));
         let c1 = ui.get_json("/api/config").await;

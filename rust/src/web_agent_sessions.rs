@@ -14,6 +14,9 @@ use crate::aistudio::ws::{
 use crate::aistudio::{discover_cdp_endpoints, probe_http_cdp_port, CdpEndpoint};
 use crate::config::RulesConfig;
 
+mod profiles;
+pub use profiles::profile_names;
+
 pub const MAX_CONCURRENT_CHILDREN: usize = 3;
 pub const MAX_SPAWN_DEPTH: u8 = 1;
 pub const DEFAULT_EFFORT: &str = "high";
@@ -3345,6 +3348,24 @@ async fn poll_new_tab_after_open(
     None
 }
 
+/// Opens `url` in a tab behind an open page, in the same profile and window (a click cannot leave them).
+async fn open_behind_page(
+    cdp: &mut CdpClient,
+    ep: &CdpEndpoint,
+    page: &CdpTab,
+    before_ids: &HashSet<String>,
+    url: &str,
+    step_timeout: Duration,
+) -> Option<CdpTab> {
+    let sid = attach_tab(cdp, &page.target_id, step_timeout, false).await.ok()?;
+    let click = json!({ "expression": js_open_sibling_tab_script(url, true), "returnByValue": true, "userGesture": true });
+    let _ = cdp.send_cmd(Some(&sid), "Runtime.evaluate", click, step_timeout).await;
+    let within = Duration::from_millis(4000);
+    let child = poll_new_tab_after_open(cdp, ep, before_ids, &page.browser_context_id, url, within, step_timeout).await;
+    detach_tab(cdp, &sid).await;
+    child
+}
+
 /// Opens a new tab inside the parent tab's EXACT Chromium profile & window.
 /// Uses an in-page background Ctrl/Cmd+Click on `<a target="_blank" rel="noopener noreferrer">`
 /// with `userGesture: true` because Chromium's `Target.createTarget` opens in the default profile
@@ -3364,51 +3385,11 @@ async fn spawn_tab_in_parent_profile(
         .unwrap_or("");
 
     if let Some(parent) = parent_tab {
+        // Attempt 1: background Ctrl/Cmd+Click inside the parent tab (keeps parent visible & same profile/window).
+        if let Some(child) = open_behind_page(cdp, ep, parent, &before_ids, new_url, step_timeout).await {
+            return Ok((child.target_id, child.browser_context_id, "parent_anchor_background".to_string()));
+        }
         if let Ok(parent_sid) = attach_tab(cdp, &parent.target_id, step_timeout, false).await {
-            // Attempt 1: background Ctrl/Cmd+Click inside the parent tab (keeps parent visible & same profile/window).
-            let expr_bg = js_open_sibling_tab_script(new_url, true);
-            let _ = cdp
-                .send_cmd(
-                    Some(&parent_sid),
-                    "Runtime.evaluate",
-                    json!({
-                        "expression": expr_bg,
-                        "returnByValue": true,
-                        "userGesture": true
-                    }),
-                    step_timeout,
-                )
-                .await;
-            if let Some(child) = poll_new_tab_after_open(
-                cdp,
-                ep,
-                &before_ids,
-                parent_ctx,
-                new_url,
-                Duration::from_millis(4000),
-                step_timeout,
-            )
-            .await
-            {
-                detach_tab(cdp, &parent_sid).await;
-                if let Err(err) = verify_spawned_profile(parent_ctx, &child.browser_context_id) {
-                    let _ = cdp
-                        .send_cmd(
-                            None,
-                            "Target.closeTarget",
-                            json!({ "targetId": child.target_id }),
-                            Duration::from_secs(2),
-                        )
-                        .await;
-                    return Err(err);
-                }
-                return Ok((
-                    child.target_id,
-                    child.browser_context_id,
-                    "parent_anchor_background".to_string(),
-                ));
-            }
-
             // Attempt 2: plain anchor click inside the parent tab, then re-activate parent tab.
             let expr_fg = js_open_sibling_tab_script(new_url, false);
             let _ = cdp
@@ -4065,6 +4046,9 @@ async fn try_execute_web_agent_sessions_via_extension(
                 let surface = surface_arg
                     .or_else(|| parent_tab_opt.as_ref().and_then(|t| t.surface))
                     .unwrap_or(WebSurfaceKind::GeminiWeb);
+                if let Some(profile) = profiles::wanted(args, surface) {
+                    return Err(profiles::refuse_extension_only(&profile));
+                }
                 let role = args.get("role").and_then(|v| v.as_str()).unwrap_or("worker").trim().to_string();
                 let one_shot = args.get("one_shot").and_then(|v| v.as_bool()).unwrap_or(false);
                 let bundle_paths: Vec<String> = args
@@ -4930,7 +4914,9 @@ pub async fn execute_web_agent_sessions(
     let mut resolved_cdp_target: Option<String> = None;
 
     // Fast-path extension-only execution when targeting an explicit `ext:` tab.
-    let needs_hybrid_scan = needs_hybrid_scan(&action, cdp_port, target_id.or(parent_target_id));
+    // A tab wanted in another profile is out of reach of the extension: look at every browser.
+    let elsewhere = action == "spawn" && profiles::may_choose(args);
+    let needs_hybrid_scan = elsewhere || needs_hybrid_scan(&action, cdp_port, target_id.or(parent_target_id));
 
     if !needs_hybrid_scan {
         if let Some(ext_res) = try_execute_web_agent_sessions_via_extension(
@@ -5287,14 +5273,18 @@ pub async fn execute_web_agent_sessions(
             let picked_res = resolve_spawn_parent_index(
                 &merged_tabs,
                 &spawned_ids,
-                None,
+                parent_target_id.or(target_id),
                 browser_filter,
                 browser_context_id,
                 url_contains,
                 title,
                 total_browsers,
             );
+            let picked_surface = picked_res.as_ref().ok().copied().flatten().and_then(|i| merged_tabs[i].surface);
+            let child = surface_arg.or(picked_surface).unwrap_or(WebSurfaceKind::GeminiWeb);
             match picked_res {
+                // Opened by the browser itself, not beside the chat.
+                _ if profiles::wanted(args, child).is_some() => {}
                 Err(e) => {
                     close_all_browsers(browsers).await;
                     return Err(e);
@@ -5556,7 +5546,7 @@ pub async fn execute_web_agent_sessions(
                     .or(target_id);
                 let depth = spawn_depth(args, explicit_parent);
                 let slot = SpawnSlot::reserve(depth)?;
-                let parent_idx = resolve_spawn_parent_index(
+                let parent_found = resolve_spawn_parent_index(
                     &flat_tabs,
                     &spawned_ids,
                     explicit_parent,
@@ -5565,16 +5555,24 @@ pub async fn execute_web_agent_sessions(
                     url_contains,
                     title,
                     browsers.len(),
-                )?;
-
-                let (b_idx, parent_tab_opt) = match parent_idx {
-                    Some(idx) => (tab_owner[idx], Some(flat_tabs[idx].clone())),
-                    None => (0usize, None),
-                };
-
+                );
+                let known_parent = parent_found.as_ref().ok().copied().flatten();
                 let surface = surface_arg
-                    .or_else(|| parent_tab_opt.as_ref().and_then(|t| t.surface))
+                    .or_else(|| known_parent.and_then(|i| flat_tabs[i].surface))
                     .unwrap_or(WebSurfaceKind::GeminiWeb);
+                let profile = match profiles::wanted(args, surface) {
+                    Some(name) => {
+                        let eps: Vec<CdpEndpoint> = browsers.iter().map(|b| b.ep.clone()).collect();
+                        Some(profiles::find(&eps, &name, known_parent.map(|i| tab_owner[i]))?)
+                    }
+                    None => None,
+                };
+                // A profile of its own needs no parent tab; otherwise the parent decides where to open.
+                let parent_idx = if profile.is_some() { known_parent } else { parent_found? };
+                let parent_tab_opt = parent_idx.map(|idx| flat_tabs[idx].clone());
+                let b_idx = profile.as_ref().map(|p| p.browser).or(parent_idx.map(|idx| tab_owner[idx])).unwrap_or(0);
+                // Account and connector of the chat are only worth something in its own profile.
+                let beside = parent_tab_opt.as_ref().filter(|_| profile.is_none());
                 let role = args
                     .get("role")
                     .and_then(|v| v.as_str())
@@ -5624,19 +5622,20 @@ pub async fn execute_web_agent_sessions(
                 } else {
                     None
                 };
-                let acct_prefix = spawn_account_prefix(args, parent_tab_opt.as_ref());
+                let acct_prefix = spawn_account_prefix(args, beside);
                 let guard_prof =
                     account_guard_profile(&browsers[b_idx].ep.browser, &build_new_chat_url(surface, &acct_prefix, None));
+                let child_context = match &profile {
+                    Some(p) => profiles::known_context(&browsers[b_idx].ep, &p.folder),
+                    None => beside.map(|t| t.browser_context_id.clone()).filter(|c| !c.is_empty()),
+                };
                 let active_on_surface = flat_tabs
                     .iter()
                     .filter(|t| {
                         t.surface == Some(surface)
                             && t.browser.eq_ignore_ascii_case(&browsers[b_idx].ep.browser)
                             && (spawned_ids.contains(&t.target_id) || t.streaming == Some(true))
-                            && (parent_tab_opt
-                                .as_ref()
-                                .map(|p| p.browser_context_id.is_empty() || t.browser_context_id == p.browser_context_id)
-                                .unwrap_or(true))
+                            && child_context.as_ref().is_none_or(|c| t.browser_context_id == *c)
                     })
                     .count();
                 crate::aistudio::check_account_guard_for_spawn_or_send(
@@ -5646,8 +5645,7 @@ pub async fn execute_web_agent_sessions(
                     true,
                 )?;
 
-                let mut parent_connector = parent_tab_opt
-                    .as_ref()
+                let mut parent_connector = beside
                     .map(|t| t.mcp_connector.trim().to_string())
                     .filter(|s| !s.is_empty());
                 if surface == WebSurfaceKind::GeminiWeb
@@ -5655,7 +5653,7 @@ pub async fn execute_web_agent_sessions(
                     && seed_prompt.is_some()
                     && parent_connector.is_none()
                 {
-                    if let Some(ref pt) = parent_tab_opt {
+                    if let Some(pt) = beside {
                         if pt.surface == Some(WebSurfaceKind::GeminiWeb) {
                             let mut p_needles = Vec::new();
                             if !ctx.project_slug.is_empty() {
@@ -5697,14 +5695,16 @@ pub async fn execute_web_agent_sessions(
 
                 let new_url = build_new_chat_url(surface, &acct_prefix, model_arg);
                 let ep_clone = browsers[b_idx].ep.clone();
-                let (new_tid, child_ctx, spawn_method) = spawn_tab_in_parent_profile(
-                    &mut browsers[b_idx].cdp,
-                    &ep_clone,
-                    parent_tab_opt.as_ref(),
-                    &new_url,
-                    step_timeout,
-                )
-                .await?;
+                let cdp = &mut browsers[b_idx].cdp;
+                let (new_tid, child_ctx, spawn_method) = match &profile {
+                    Some(p) => {
+                        let ask = |page: &str| profiles::ask_browser(&ep_clone, &p.folder, page);
+                        profiles::open(cdp, &ep_clone, &p.folder, &new_url, step_timeout, ask).await?
+                    }
+                    None => {
+                        spawn_tab_in_parent_profile(cdp, &ep_clone, parent_tab_opt.as_ref(), &new_url, step_timeout).await?
+                    }
+                };
 
                 let parent_tid_str = parent_tab_opt
                     .as_ref()
@@ -5714,9 +5714,10 @@ pub async fn execute_web_agent_sessions(
                     .as_ref()
                     .map(|t| t.browser_context_id.clone())
                     .unwrap_or_default();
-                let same_profile_verified = !parent_ctx_str.is_empty()
-                    && !child_ctx.is_empty()
-                    && parent_ctx_str == child_ctx;
+                // Null when another profile was wanted: the difference is then the point, not a fault.
+                let same_profile_verified = profile
+                    .is_none()
+                    .then(|| !parent_ctx_str.is_empty() && !child_ctx.is_empty() && parent_ctx_str == child_ctx);
 
                 slot.register(SpawnedChild {
                     target_id: new_tid.clone(),
@@ -5922,13 +5923,14 @@ pub async fn execute_web_agent_sessions(
                     "parentTargetId": parent_tid_str,
                     "browserContextId": child_ctx,
                     "sameProfileVerified": same_profile_verified,
+                    "profile": profile.as_ref().map(|p| json!({ "name": p.name, "folder": p.folder })),
                     "spawnMethod": spawn_method,
                     "browser": ep_clone.browser,
                     "cdpPort": ep_clone.port,
                     "surface": surface.as_str(),
                     "url": new_url,
                     "accountPrefix": acct_prefix,
-                    "accountLabel": parent_tab_opt.as_ref().map(|t| t.account_label.as_str()).unwrap_or(""),
+                    "accountLabel": beside.map(|t| t.account_label.as_str()).unwrap_or(""),
                     "role": role,
                     "requestedModel": model_arg.unwrap_or(""),
                     "requestedEffort": effort_arg,

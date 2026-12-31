@@ -53,6 +53,26 @@ const START_WAIT: Duration = Duration::from_secs(90);
 /// wipes what the test has written (seen on a slow Mac).
 const START: &str = "data:text/html,%3Ctitle%3Eready%3C/title%3E";
 
+/// Port of a small web server for the tests: a page that loads keeps its address, while one that
+/// could not be reached loses it a moment later.
+fn local_site() -> u16 {
+    static PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *PORT.get_or_init(|| {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let _ = s.read(&mut [0u8; 4096]);
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 11\r\nConnection: close\r\n\r\n<p>site</p>");
+                });
+            }
+        });
+        port
+    })
+}
+
 impl Page {
     /// `None` when no browser is installed.
     async fn open(html: &str) -> Option<Self> {
@@ -65,7 +85,8 @@ impl Page {
         let child = Command::new(exe)
             .args(["--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check"])
             .args(["--disable-extensions", "--remote-debugging-port=0", "--window-size=1200,900"])
-            .arg("--host-resolver-rules=MAP * ~NOTFOUND") // no site is ever reached
+            // Sites in `.test` are served here, no other is ever reached.
+            .arg(format!("--host-resolver-rules=MAP *.test 127.0.0.1:{}, MAP * ~NOTFOUND", local_site()))
             .args(if cfg!(target_os = "linux") { &["--no-sandbox", "--disable-dev-shm-usage"][..] } else { &[] })
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg(START)
@@ -321,11 +342,11 @@ async fn only_the_page_asked_for_is_taken_as_the_child() {
     let ep = page.ep.clone();
     let before: HashSet<String> =
         list_page_tabs(&mut page.cdp, &ep, WAIT).await.unwrap().into_iter().map(|t| t.target_id).collect();
-    let wanted = "https://gemini.google.com/app";
+    let wanted = "http://chat.test/app";
     let short = Duration::from_millis(1200);
 
     // The user opens a tab of their own at the same moment.
-    page.cdp.send_cmd(None, "Target.createTarget", json!({ "url": "https://example.com/mine" }), WAIT).await.unwrap();
+    page.cdp.send_cmd(None, "Target.createTarget", json!({ "url": "http://mine.test/" }), WAIT).await.unwrap();
     let got = poll_new_tab_after_open(&mut page.cdp, &ep, &before, "", wanted, short, WAIT).await;
     assert!(got.is_none(), "the user's tab was taken: {:?}", got.map(|t| t.url));
 
@@ -345,4 +366,80 @@ async fn a_finished_request_leaves_no_session_on_the_tab() {
     let after = page.cdp.send_cmd(None, "Target.getTargets", json!({}), WAIT).await.unwrap();
     let info = after["targetInfos"].as_array().unwrap().iter().find(|t| t["targetId"] == tid.as_str()).unwrap().clone();
     assert_eq!(info["attached"], false, "{info}");
+}
+
+#[tokio::test]
+async fn an_agent_tab_opens_in_the_profile_that_was_asked_for() {
+    let Some(mut page) = Page::open("<p>the chat, in another profile</p>").await else { return };
+    let ep = page.ep.clone();
+    let made = page.cdp.send_cmd(None, "Target.createBrowserContext", json!({}), WAIT).await.unwrap();
+    let agents = made["browserContextId"].as_str().unwrap().to_string();
+    let site = "http://chat.test/prompts/new_chat";
+
+    // Plays the browser asked to show a page in a profile, while the user opens the same site elsewhere.
+    let (at, there) = (ep.clone(), agents.clone());
+    let ask = |mark: &str| {
+        let mark = mark.to_string();
+        tokio::spawn(async move {
+            let mut browser = CdpClient::connect_for_endpoint(&at).await.unwrap();
+            browser.send_cmd(None, "Target.createTarget", json!({ "url": site }), WAIT).await.unwrap();
+            let asked = json!({ "url": mark, "browserContextId": there });
+            browser.send_cmd(None, "Target.createTarget", asked, WAIT).await.unwrap();
+        });
+        Ok(())
+    };
+    let (tid, ctx, how) = profiles::open(&mut page.cdp, &ep, "Profile 29", site, WAIT, ask).await.unwrap();
+    assert_eq!((ctx.as_str(), how.as_str()), (agents.as_str(), "profile_launch"));
+    // The list of tabs shows no address for a moment while the site takes the place of our page.
+    let mut shown = String::new();
+    for _ in 0..100 {
+        let tabs = list_page_tabs(&mut page.cdp, &ep, WAIT).await.unwrap();
+        shown = tabs.into_iter().find(|t| t.target_id == tid && t.browser_context_id == agents).map(|t| t.url).unwrap_or_default();
+        if shown == site {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(shown, site);
+
+    // The profile is known now: the next tab opens behind that page, the browser is not asked again.
+    let again = |_: &str| panic!("the browser was asked again");
+    let (second, ctx, how) = profiles::open(&mut page.cdp, &ep, "Profile 29", site, WAIT, again).await.unwrap();
+    assert_ne!(second, tid);
+    assert_eq!((ctx.as_str(), how.as_str()), (agents.as_str(), "profile_anchor_background"));
+}
+
+#[tokio::test]
+async fn a_tab_that_cannot_open_in_its_profile_opens_nowhere() {
+    let Some(mut page) = Page::open("<p>x</p>").await else { return };
+    let ep = page.ep.clone();
+    let before = list_page_tabs(&mut page.cdp, &ep, WAIT).await.unwrap().len();
+    let refused = |_: &str| anyhow::bail!("no such program");
+    let got = profiles::open(&mut page.cdp, &ep, "Profile 29", "https://aistudio.google.com/", WAIT, refused).await;
+    assert!(got.unwrap_err().to_string().contains("no such program"));
+    assert_eq!(list_page_tabs(&mut page.cdp, &ep, WAIT).await.unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn a_profile_that_does_not_exist_never_becomes_a_tab_beside_the_chat() {
+    let Some(mut page) = Page::open("<p>the chat</p>").await else { return };
+    let ep = page.ep.clone();
+    // A browser that only shows our own start page is not taken for the user's.
+    let chat = page.cdp.send_cmd(None, "Target.createTarget", json!({ "url": "http://chat.test/" }), WAIT).await.unwrap();
+    let before = list_page_tabs(&mut page.cdp, &ep, WAIT).await.unwrap();
+    let args = json!({
+        "action": "spawn", "surface": "ai_studio", "profile": "Nobody here",
+        "cdp_port": ep.port, "parent_target_id": chat["targetId"],
+    });
+    // A computer busy starting several browsers may not get their answer in time: ask again.
+    let started = Instant::now();
+    let err = loop {
+        let got = execute_web_agent_sessions(&args, &WebSessionContext::default(), WAIT).await;
+        let err = got.expect_err("the tab must not open").to_string();
+        if !err.starts_with("No Chromium CDP endpoint") || started.elapsed() > START_WAIT {
+            break err;
+        }
+    };
+    assert!(err.contains("has a profile named 'Nobody here'"), "{err}");
+    assert_eq!(list_page_tabs(&mut page.cdp, &ep, WAIT).await.unwrap().len(), before.len());
 }

@@ -3,6 +3,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.66.0] - 2026-12-31 — Agents Open Their Tabs Where You Say
+
+### Added
+
+**Plain** :
+- **Choose the browser profile where agents open their tabs**: until now a tab always opened in the profile of the chat that asked for it. **Settings > AI rules > Browser profile for agents' tabs** sends AI Studio, DeepSeek and Qwen tabs to the profile you pick.
+- If that profile cannot be found, nothing opens and the agent is told so: never a tab in another profile instead. Gemini, Claude and ChatGPT workers stay beside their chat, where their connector is set up.
+
+**Technical** :
+- `rust/src/web_agent_sessions/profiles.rs`: setting `agentTabsProfile` and `profile` argument of `web_agent_sessions` (`spawn`); the name is looked up in the browser's `Local State`, and the answer names the profile used.
+- The first tab goes through the running browser (`--profile-directory`) with a marked page, so no other new tab can be taken for it; the next ones open in the background behind a page of that profile.
+
 ## [3.65.1] - 2026-12-31 — Your Browser Asks Once, and You Keep Your Window
 
 ### Security

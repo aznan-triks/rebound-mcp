@@ -1093,6 +1093,15 @@ pub fn process_name_for_pid(pid: u32) -> Option<String> {
     if stem.is_empty() { None } else { Some(stem) }
 }
 
+/// Program file of a running process.
+pub fn process_exe_for_pid(pid: u32) -> Option<std::path::PathBuf> {
+    let p = Pid::from_u32(pid);
+    let mut cache = sys_cache().lock().unwrap();
+    let what = ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet);
+    cache.sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[p]), true, what);
+    cache.sys.process(p)?.exe().filter(|e| e.is_file()).map(Into::into)
+}
+
 /// Maps a Chromium-family process stem to a human-readable browser label.
 pub fn chromium_browser_label_from_proc_name(name: &str) -> Option<&'static str> {
     let low = name.trim().to_ascii_lowercase();

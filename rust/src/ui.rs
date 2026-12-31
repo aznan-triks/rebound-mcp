@@ -2065,6 +2065,24 @@ fn handle_ui_config(state: &UiState, query: &HashMap<String, String>) -> Respons
             "essentiel",
             json!({}),
         ));
+        let chosen = get_val(&easy, "agentTabsProfile");
+        let mut names = crate::web_agent_sessions::profile_names();
+        if !chosen.is_empty() && !names.contains(&chosen) {
+            names.push(chosen.clone());
+        }
+        let mut choices = vec![json!({ "v": "", "l": state.t("cfg.agent_tabs_profile.beside", &[]) })];
+        choices.extend(names.iter().map(|n| json!({ "v": n, "l": n })));
+        champs.push(field(
+            "easy:agentTabsProfile",
+            "cfg.group.rules",
+            "cfg.agent_tabs_profile.label",
+            &state.t("cfg.agent_tabs_profile.help", &[]),
+            "choix",
+            chosen,
+            None,
+            "essentiel",
+            json!({ "choix": choices }),
+        ));
     }
 
     // 5. Automation & Drive Sync (global only)
@@ -2729,7 +2747,8 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
                 Value::Array(items)
             } else if matches!(
                 rest,
-                "rules.extraInstructions"
+                "agentTabsProfile"
+                    | "rules.extraInstructions"
                     | "rules.preToolHook"
                     | "rules.postToolHook"
                     | "registre"
