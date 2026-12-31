@@ -9,12 +9,16 @@ All notable changes to this project are documented in this file.
 
 **Plain** :
 - **A settings section you open while something is being saved no longer closes on you**: it folded back and the cursor left the field you were typing in.
+- **A blocked name no longer blocks a whole project**: with `private` in your blocked names, a project stored below a folder called `private` was refused entirely (always the case in the temporary folder of a Mac). Names are now looked for inside the project; a rule written as a full path still applies everywhere.
+- A read-only file can also be named by its full path.
 - **Rebound now remembers each settings section you fold or open**: it used to note the state of the last one instead.
 - The advanced sections, folded the first time, no longer open by themselves after the next refresh.
 - The public source is complete again: six test files were missing from 3.65.0, so its tests did not build. The programs to download were not affected.
 
 **Technical** :
+- `rust/src/security.rs`: `matches_rule_pattern()` ignores a match that comes only from the folders above the project (`root_above()`), except for full paths.
 - `interface/app.js`: `garderPliage()` saves the folded sections one write at a time, each from its own state; `chargerConfig()` ignores a list read before the last change was saved; drawing the form no longer saves anything (`sectionsParDefaut`).
+- `.github/workflows/ci.yml`: a run goes to its end and shows every failure.
 - `rust/tests/repo_guards.rs`: `every_rust_file_is_published` refuses a Rust file missing from `publish.json`.
 - `test-ui-browser.js`: waits for the empty page before the next one (Chrome 159 never sends a navigation asked too early); `web_agent_sessions/page_tests.rs` starts on a page of its own.
 

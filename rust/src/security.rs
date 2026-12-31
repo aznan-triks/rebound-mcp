@@ -363,25 +363,55 @@ pub fn host_allowed(host: &str, port: u16, public_url: &str) -> bool {
     false
 }
 
-fn matches_glob_pattern(pattern: &str, rel_n: &str, abs_n: &str) -> bool {
+fn matches_glob_pattern(pattern: &str, path: &str) -> bool {
     let norm_pat = pattern.replace('\\', "/");
     let Ok(glob) = GlobBuilder::new(&norm_pat).case_insensitive(true).build() else {
         return false;
     };
     let matcher = glob.compile_matcher();
-    if matcher.is_match(rel_n) || matcher.is_match(abs_n) {
-        return true;
-    }
-    if !norm_pat.contains('/') {
-        if let Some(fname) = rel_n.rsplit('/').next() {
-            if matcher.is_match(fname) {
-                return true;
-            }
-        }
-    }
-    false
+    matcher.is_match(path) || (!norm_pat.contains('/') && path.rsplit('/').next().is_some_and(|name| matcher.is_match(name)))
 }
 
+fn rule_matches_path(p: &str, path: &str, allow_substring: bool) -> bool {
+    let has_regex_special = p
+        .chars()
+        .any(|c| matches!(c, '+' | '^' | '$' | '{' | '}' | '(' | ')' | '|' | '[' | ']' | '\\'));
+    let looks_like_glob = p.contains("**")
+        || (p.contains('*') && !has_regex_special && !p.contains(".*"));
+    if looks_like_glob && matches_glob_pattern(p, path) {
+        return true;
+    }
+    let pl = p.replace('\\', "/").to_ascii_lowercase();
+    let path_l = path.to_ascii_lowercase();
+    if is_full_path(p) && (path_l == pl || (allow_substring && path_l.contains(&pl))) {
+        return true; // a Windows path is no regular expression
+    }
+    if has_regex_special || p.contains('*') || p.contains('?') {
+        if let Ok(re) = RegexBuilder::new(p).case_insensitive(true).build() {
+            return re.is_match(path);
+        }
+        if matches_glob_pattern(p, path) {
+            return true;
+        }
+    }
+    path_l == pl || path_l.ends_with(&format!("/{pl}")) || (allow_substring && path_l.contains(&pl))
+}
+
+fn is_full_path(p: &str) -> bool {
+    p.starts_with(['/', '\\']) || p.as_bytes().get(1) == Some(&b':')
+}
+
+/// The project folder (or the lent folder `@name`), with its final slash, when `rel` is inside it.
+fn root_above(rel: &str, abs: &str) -> Option<String> {
+    let lent = rel.strip_prefix('@').map(|r| r.split_once('/').map_or("", |(_, inside)| inside));
+    [Some(if rel == "." { "" } else { rel }), lent].into_iter().flatten().find_map(|inside| match inside {
+        "" => Some(format!("{abs}/")),
+        _ => abs.strip_suffix(inside).filter(|root| root.ends_with('/')).map(str::to_string),
+    })
+}
+
+/// A rule is about what is inside the project: a folder above it with the same name would block everything.
+/// Only a rule written as a full path looks above.
 pub fn matches_rule_pattern(pattern: &str, rel: &str, abs: &str, allow_substring: bool) -> bool {
     let p = pattern.trim();
     if p.is_empty() {
@@ -389,33 +419,17 @@ pub fn matches_rule_pattern(pattern: &str, rel: &str, abs: &str, allow_substring
     }
     let rel_n = rel.replace('\\', "/");
     let abs_n = abs.replace('\\', "/");
-    let has_regex_special = p
-        .chars()
-        .any(|c| matches!(c, '+' | '^' | '$' | '{' | '}' | '(' | ')' | '|' | '[' | ']' | '\\'));
-    let looks_like_glob = p.contains("**")
-        || (p.contains('*') && !has_regex_special && !p.contains(".*"));
-    if looks_like_glob && matches_glob_pattern(p, &rel_n, &abs_n) {
+    if rule_matches_path(p, &rel_n, allow_substring) {
         return true;
     }
-    let has_meta = has_regex_special || p.contains('*') || p.contains('?');
-    if has_meta {
-        if let Ok(re) = RegexBuilder::new(p).case_insensitive(true).build() {
-            return re.is_match(&rel_n) || re.is_match(&abs_n);
-        }
-        if matches_glob_pattern(p, &rel_n, &abs_n) {
-            return true;
-        }
+    if !rule_matches_path(p, &abs_n, allow_substring) {
+        return false;
     }
-    let pl = p.replace('\\', "/").to_ascii_lowercase();
-    let rl = rel_n.to_ascii_lowercase();
-    let al = abs_n.to_ascii_lowercase();
-    if allow_substring {
-        return rl == pl
-            || rl.split('/').any(|seg| seg == pl)
-            || rl.contains(&pl)
-            || al.contains(&pl);
+    match root_above(&rel_n, &abs_n) {
+        // Would it match any file of the project? Then it is about the folders above.
+        Some(root) if !is_full_path(p) => !rule_matches_path(p, &format!("{root}\u{1}"), allow_substring),
+        _ => true,
     }
-    rl == pl || rl.ends_with(&format!("/{pl}")) || al.ends_with(&format!("/{pl}"))
 }
 
 pub fn is_path_blocked_by_rules(rules: &RulesConfig, rel: &str, abs: &Path) -> bool {
@@ -1079,6 +1093,37 @@ mod rules_tests {
         assert!(!is_secret_segment(".env.example"));
         assert!(!is_secret_segment(".env.sample"));
         assert!(!is_secret_segment(".env.template"));
+    }
+
+    #[test]
+    fn a_rule_is_not_about_the_folders_above_the_project() {
+        let hit = |pat: &str, rel: &str, abs: &str| matches_rule_pattern(pat, rel, abs, true);
+        // The project sits below a folder that has the name of the rule (every temporary folder of a Mac is below /private).
+        for (pat, rel, abs) in [
+            ("private", "LOCKED.md", "/private/var/T/p/LOCKED.md"),
+            ("private", ".", "/private/var/T/p"),
+            ("private", "@ref/a.txt", "/private/ref/a.txt"),
+            ("private", "@ref", "/private/ref"),
+            ("projects", "src/a.rs", "D:/work/projects/x/src/a.rs"),
+            ("**/private/**", "a.txt", "/private/var/T/p/a.txt"),
+            ("priv.te/+", "a.txt", "/private/var/T/p/a.txt"),
+        ] {
+            assert!(!hit(pat, rel, abs), "{pat} blocks {abs}");
+        }
+        // Inside the project, across its own name, or written as a full path: still blocked.
+        for (pat, rel, abs) in [
+            ("private", "private/a.txt", "/private/var/T/p/private/a.txt"),
+            ("private", "@ref/private/a.txt", "/data/ref/private/a.txt"),
+            ("x/private", "private/a.txt", "D:/work/projects/x/private/a.txt"),
+            ("**/private/**", "sub/private/a.txt", "/private/var/T/p/sub/private/a.txt"),
+            ("D:/work/projects", "src/a.rs", "D:/work/projects/x/src/a.rs"),
+            (r"D:\work\projects\x\src", "src/a.rs", "D:/work/projects/x/src/a.rs"),
+            ("/private/var", "a.txt", "/private/var/T/p/a.txt"),
+            ("private", "/private/other/a.txt", "/private/other/a.txt"),
+        ] {
+            assert!(hit(pat, rel, abs), "{pat} lets {abs} through");
+        }
+        assert!(matches_rule_pattern("D:/p/KEEP.md", "KEEP.md", "D:/p/KEEP.md", false), "a read-only file named by its full path");
     }
 
     #[test]

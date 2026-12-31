@@ -53,8 +53,9 @@ jobs:
       - name: Build & test Rust binary and integration suites (Linux)
         run: |
           cargo build --release --manifest-path rust/Cargo.toml
-          cargo test --release --manifest-path rust/Cargo.toml
+          cargo test --release --no-fail-fast --manifest-path rust/Cargo.toml
       - name: Browser UI & extension JS tests
+        if: ${{ !cancelled() }} # one run shows every failure of a system
         run: |
           node test-scene.js
           node test-aistudio-bridge.js
@@ -80,8 +81,9 @@ jobs:
       - name: Build & test Rust binary and integration suites (macOS)
         run: |
           cargo build --release --manifest-path rust/Cargo.toml
-          cargo test --release --manifest-path rust/Cargo.toml
+          cargo test --release --no-fail-fast --manifest-path rust/Cargo.toml
       - name: Browser UI & extension JS tests
+        if: ${{ !cancelled() }} # one run shows every failure of a system
         run: |
           node test-scene.js
           node test-aistudio-bridge.js
@@ -104,8 +106,9 @@ jobs:
       - name: Build & test Rust binary and integration suites (Windows)
         run: |
           cargo build --release --manifest-path rust/Cargo.toml
-          cargo test --release --manifest-path rust/Cargo.toml
+          cargo test --release --no-fail-fast --manifest-path rust/Cargo.toml
       - name: Browser UI & extension JS tests
+        if: ${{ !cancelled() }} # one run shows every failure of a system
         run: |
           node test-scene.js
           node test-aistudio-bridge.js
