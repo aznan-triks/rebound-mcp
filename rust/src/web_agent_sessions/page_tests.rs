@@ -103,9 +103,18 @@ impl Page {
         };
         let sid = attach_tab(&mut cdp, &tid, WAIT, true).await.unwrap();
         let mut page = Self { cdp, sid, ep, child, profile };
-        let started = Instant::now();
-        while page.eval("document.title + document.readyState").await != "readycomplete" {
-            assert!(started.elapsed() < WAIT, "the first page did not load");
+        // Four cold browsers at once: the page is as slow as the start, and a page asked too early can be lost, so ask again.
+        let (started, mut asked) = (Instant::now(), Instant::now());
+        loop {
+            let seen = page.eval("document.title + document.readyState + ' ' + location.href").await;
+            if seen.as_str().is_some_and(|s| s.starts_with("readycomplete ")) {
+                break;
+            }
+            assert!(started.elapsed() < START_WAIT, "the first page did not load: {seen}");
+            if asked.elapsed() > Duration::from_secs(10) {
+                asked = Instant::now();
+                let _ = page.cdp.send_cmd(Some(&page.sid), "Page.navigate", json!({ "url": START }), WAIT).await;
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         page.eval(&format!("(() => {{ document.open(); document.write({}); document.close(); return 1; }})()", json!(html)))
