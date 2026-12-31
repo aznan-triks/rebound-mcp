@@ -20,10 +20,10 @@ function findBrowser() {
   }
   const cands = process.platform === 'win32'
     ? [
-        'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-        'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
         'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
         'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+        'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+        'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
         'C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe',
       ]
     : process.platform === 'darwin'
@@ -313,7 +313,9 @@ async function controlesDefauts({ cdp, ok, ui, mcpA, mcpB, projA, projB, nouveau
   const seulement = process.env.REBOUND_QA_ONLY ? new RegExp(process.env.REBOUND_QA_ONLY) : null;
   const dans = (fn, ...args) => cdp.evalJson(`(${fn})(...${JSON.stringify(args)})`);
   const page = async (suffixe = `&instance=${mcpA.port}`, port = mcpA.port) => {
+    // Chrome 159 never sends a navigation asked while the empty page is still settling: wait for it.
     await cdp.send('Page.navigate', { url: 'about:blank' });
+    await waitFor(() => cdp.evalJson(`location.href === 'about:blank' && document.readyState === 'complete'`).catch(() => false), 5000, 20);
     await cdp.send('Page.navigate', { url: ui.url + suffixe });
     await waitFor(() => cdp.evalJson(`typeof instancesConnues !== 'undefined' && instancesConnues.length >= 2 && document.readyState === 'complete' && Object.keys(TEXTES.en || {}).length > 50`).catch(() => false), 10000, 40);
     await cdp.evalJson(OUTILS_PAGE);
@@ -755,6 +757,62 @@ async function controlesDefauts({ cdp, ok, ui, mcpA, mcpB, projA, projB, nouveau
     await chargerListeSessionsArchive();
     vu.seances = document.body.textContent.includes('qa-panne');
     return Object.values(vu).every(Boolean) || vu;
+  }));
+
+  await cas('#25b a settings section opened during a save stays open, with the cursor in it', async () => dans(async a => {
+    ouvrirOnglet('reglages');
+    reglagesProjet = instancesConnues.find(i => i.port === a).dossier;
+    await chargerConfig();
+    [...document.querySelectorAll('#reglages-niveau-switch button')].at(-1).click();
+    await QA.pause(80);
+    for (const d of document.querySelectorAll('#formulaire details')) d.open = true;
+    const champ = [...document.querySelectorAll('#formulaire details input[type="number"]')].find(x => x.id && x.checkVisibility());
+    const section = () => document.getElementById(champ.id).closest('details');
+    section().open = false;
+    await QA.pause(250);
+    const r = QA.retenir(/^config/);
+    const relu = chargerConfig();
+    await r.parti();
+    await QA.pause(150);
+    section().open = true;
+    QA.taper(document.getElementById(champ.id), '77');
+    await QA.pause(60);
+    await r.lacher();
+    await relu;
+    await QA.pause(60);
+    const vu = { ouverte: section().open, curseur: document.activeElement?.id === champ.id };
+    champsEnCoursEdition.clear();
+    return Object.values(vu).every(Boolean) || vu;
+  }, mcpA.port));
+
+  await cas('#25d each settings section is remembered as it was left, not as the last one', async () => dans(async () => {
+    ouvrirOnglet('reglages');
+    reglagesProjet = '';
+    await chargerConfig();
+    await QA.pause(80);
+    const etats = () => [...document.querySelectorAll('#formulaire details.groupe-reglages')].map(d => d.open);
+    for (const reste of [0, 1]) {   // both ways: the last section is open, then folded
+      const voulu = etats().map((_, i) => i % 2 === reste);
+      document.querySelectorAll('#formulaire details.groupe-reglages').forEach((d, i) => { d.open = voulu[i]; });
+      await QA.pause(300);
+      await chargerConfig();
+      await QA.pause(60);
+      const vu = etats();
+      if (vu.length < 3 || vu.join() !== voulu.join()) return { vu, voulu };
+    }
+    return true;
+  }));
+
+  await cas('#25c sections folded by default stay folded, and drawing the page saves nothing', async () => dans(async () => {
+    ouvrirOnglet('reglages');
+    reglagesProjet = '';
+    QA.on(/^config/, async (corps, c, vrai) => { const v = await vrai(c, corps); if (v.prefs) delete v.prefs.collapsedSections; return v; });
+    sectionsRepliees = null;
+    QA.journal.length = 0;
+    for (let i = 0; i < 2; i++) { await chargerConfig(); await QA.pause(150); }
+    const avancees = [...document.querySelectorAll('#formulaire details')].filter(d => ['cfg.group.rules', 'cfg.group.auto'].includes(d.dataset.groupeCle));
+    const vu = { trouvees: avancees.length > 0, repliees: avancees.every(d => !d.open), envois: QA.envois(/^prefs$/, x => x.collapsedSections).length };
+    return (vu.trouvees && vu.repliees && !vu.envois) || vu;
   }));
 
   await cas('#25 #26 #76 project settings: typing in the next field survives, a removed folder is really removed', async () => dans(async a => {

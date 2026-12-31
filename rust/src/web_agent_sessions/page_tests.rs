@@ -47,6 +47,9 @@ fn browser_binary() -> Option<PathBuf> {
 }
 
 const WAIT: Duration = Duration::from_secs(20);
+/// A page of its own: `about:blank` looks loaded before the browser really opens it, which then
+/// wipes what the test has written (seen on a slow Mac).
+const START: &str = "data:text/html,%3Ctitle%3Eready%3C/title%3E";
 
 impl Page {
     /// `None` when no browser is installed.
@@ -63,7 +66,7 @@ impl Page {
             .arg("--host-resolver-rules=MAP * ~NOTFOUND") // no site is ever reached
             .args(if cfg!(target_os = "linux") { &["--no-sandbox", "--disable-dev-shm-usage"][..] } else { &[] })
             .arg(format!("--user-data-dir={}", profile.display()))
-            .arg("about:blank")
+            .arg(START)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -98,6 +101,10 @@ impl Page {
         };
         let sid = attach_tab(&mut cdp, &tid, WAIT, true).await.unwrap();
         let mut page = Self { cdp, sid, ep, child, profile };
+        while page.eval("document.title + document.readyState").await != "readycomplete" {
+            assert!(started.elapsed() < WAIT, "the first page did not load");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         page.eval(&format!("(() => {{ document.open(); document.write({}); document.close(); return 1; }})()", json!(html)))
             .await;
         for _ in 0..100 {

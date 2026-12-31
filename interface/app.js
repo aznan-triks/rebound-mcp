@@ -12556,6 +12556,22 @@ const champsEnCoursEdition = new Set();
 function majBandeauNonEnregistre() {
   if ($('#bandeau-non-enregistre')) $('#bandeau-non-enregistre').hidden = champsEnCoursEdition.size === 0;
 }
+const sectionsParDefaut = new Set();   // folded until the user decides
+// The page decides what is folded: an answer read before the last change was saved does not undo it.
+let pliageVersion = 0, pliageEnvoi = false, pliageAEnvoyer = false;
+async function garderPliage(liste) {
+  sectionsRepliees = liste;
+  localStorage.setItem('sections_repliees', JSON.stringify(liste));
+  pliageVersion++;
+  pliageAEnvoyer = true;
+  if (pliageEnvoi) return;   // one at a time: the last state is the one kept
+  pliageEnvoi = true;
+  while (pliageAEnvoyer) {
+    pliageAEnvoyer = false;
+    await garderPreference('prefs', { collapsedSections: sectionsRepliees });
+  }
+  pliageEnvoi = false;
+}
 
 let formulaireEnCours = false;   // the form is being rebuilt: removing a focused field makes the browser fire its events
 // Rows holding text not saved yet, by setting key: a rebuild puts them back as they are.
@@ -12614,7 +12630,8 @@ function remplirFormulaire(f, champs, portee, gardees) {
       count = 0;
       const gKey = (c.groupeCle || c.k.split(':')[0] || '') + ':' + groupe;
       const isAdvancedDefault = c.groupeCle === 'cfg.group.rules' || c.groupeCle === 'cfg.group.auto';
-      const shouldOpen = hasCustomCollapse ? !collapsedSet.has(gKey) : !isAdvancedDefault;
+      if (isAdvancedDefault) sectionsParDefaut.add(gKey);
+      const shouldOpen = !(hasCustomCollapse ? collapsedSet : sectionsParDefaut).has(gKey);
       carte = Object.assign(document.createElement('details'), { className: 'carte groupe-reglages', open: shouldOpen });
       carte.dataset.groupe = groupe;
       if (c.groupeCle) carte.dataset.groupeCle = c.groupeCle;
@@ -12635,13 +12652,13 @@ function remplirFormulaire(f, champs, portee, gardees) {
         const envBox = Object.assign(document.createElement('div'), { className: 'sandbox-env-box', id: 'sandbox-env-box' });
         carte.append(envBox);
       }
-      carte.addEventListener('toggle', () => {
-        const cur = new Set(Array.isArray(sectionsRepliees) ? sectionsRepliees : []);
-        if (carte.open) cur.delete(gKey);
+      carte.addEventListener('toggle', e => {
+        const { open } = e.currentTarget;   // `carte` is the last section by then
+        const cur = new Set(Array.isArray(sectionsRepliees) ? sectionsRepliees : sectionsParDefaut);
+        if (open === !cur.has(gKey)) return;   // drawn that way: nobody folded or opened it
+        if (open) cur.delete(gKey);
         else cur.add(gKey);
-        sectionsRepliees = [...cur];
-        localStorage.setItem('sections_repliees', JSON.stringify(sectionsRepliees));
-        garderPreference('prefs', { collapsedSections: sectionsRepliees });
+        garderPliage([...cur]);
       });
       f.append(carte);
     }
@@ -15431,7 +15448,7 @@ function majBarrePorteeReglages(cfg) {
 
 let configDemandee = 0;
 async function chargerConfig() {
-  const demande = ++configDemandee;
+  const demande = ++configDemandee, pliageVu = pliageEnvoi ? -1 : pliageVersion;
   const scrollSnap = getScrollPanneauActif();
   const endpoint = reglagesProjet ? `config?project=${encodeURIComponent(reglagesProjet)}` : 'config';
   const cfg = await api(endpoint);
@@ -15566,7 +15583,7 @@ async function chargerConfig() {
     if (typeof p.callsFilter === 'string' && ['all', 'errors', 'read', 'write'].includes(p.callsFilter)) {
       setFiltreAppels(p.callsFilter, false);
     }
-    if (Array.isArray(p.collapsedSections)) {
+    if (Array.isArray(p.collapsedSections) && pliageVu === pliageVersion) {
       sectionsRepliees = p.collapsedSections;
       localStorage.setItem('sections_repliees', JSON.stringify(sectionsRepliees));
     }
