@@ -50,8 +50,11 @@ const freePort = () => new Promise((res, rej) => {
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+// A shared build machine stalls for seconds at a time: every wait of the checks is that much longer there.
+const PATIENCE = process.env.CI ? 3 : 1;
+
 async function waitFor(fn, timeoutMs = 15000, stepMs = 120) {
-  const deadline = Date.now() + timeoutMs;
+  const deadline = Date.now() + timeoutMs * PATIENCE;
   let lastErr = null;
   while (Date.now() < deadline) {
     try {
@@ -184,7 +187,7 @@ class CdpClient {
           this.pending.delete(id);
           reject(new Error(`CDP timeout on ${method}`));
         }
-      }, 15000);
+      }, 15000 * PATIENCE);
       this.pending.set(id, {
         resolve: v => { clearTimeout(timer); resolve(v); },
         reject: e => { clearTimeout(timer); reject(e); },
@@ -259,10 +262,10 @@ const OUTILS_PAGE = `window.QA = (() => {
     journal, toasts, q,
     on: (re, fn, si) => routes.unshift({ re, fn, si }),
     envois: (re, si = () => true) => journal.filter(j => j.corps && re.test(j.c) && si(j.corps)),
-    pause: ms => new Promise(r => setTimeout(r, ms)),
+    pause: ms => new Promise(r => setTimeout(r, ms * ${PATIENCE})),
     att: async (cond, ms = 2500) => {
-      const fin = Date.now() + ms;
-      for (;;) { const v = await cond(); if (v) return v; if (Date.now() > fin) return false; await outils.pause(25); }
+      const fin = Date.now() + ms * ${PATIENCE};
+      for (;;) { const v = await cond(); if (v) return v; if (Date.now() > fin) return false; await new Promise(r => setTimeout(r, 25)); }
     },
     // Holds the next real answer of a route until the returned function is called.
     retenir: (re, si) => {
@@ -289,7 +292,9 @@ const OUTILS_PAGE = `window.QA = (() => {
       ouvrirFichierParChemin(chemin);
       await outils.att(() => fichierAffiche && fichierAffiche.chemin === chemin && (!q('#ide-editor-wrap').hidden || !q('#ide-switch-edit').hidden));
       if (q('#ide-editor-wrap').hidden) q('#ide-switch-edit').click();   // a changed file opens on its diff
-      return outils.att(() => fichierAffiche && fichierAffiche.chemin === chemin && !q('#ide-editor-wrap').hidden && ideDrafts.get(chemin) && q('#ide-textarea').value === ideDrafts.get(chemin).text);
+      const ouvert = await outils.att(() => fichierAffiche && fichierAffiche.chemin === chemin && !q('#ide-editor-wrap').hidden && ideDrafts.get(chemin) && q('#ide-textarea').value === ideDrafts.get(chemin).text);
+      if (!ouvert) throw new Error('the editor never opened ' + chemin);   // typing into a closed editor proves nothing
+      return true;
     },
     multi: async () => { basculerVueMulti(true); return outils.att(() => vueMultiActive && multiTileEls.size >= 2); },
     // Contrast of a node's text on everything painted under it (WCAG ratio).
