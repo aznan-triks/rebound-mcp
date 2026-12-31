@@ -1564,8 +1564,51 @@ fn reap(child: std::io::Result<std::process::Child>) {
     }
 }
 
+/// A past alert. `key` is the one the dashboard banners use; `session` is the MCP session id,
+/// or the exact chat title when the alert comes from a web chat.
+struct Notice {
+    id: u64,
+    title: String,
+    body: String,
+    key: String,
+    session: String,
+}
+
+/// Latest alerts (`id` = unix ms, unique and increasing): the window shows why it flashed.
+static RECENT_NOTICES: std::sync::Mutex<std::collections::VecDeque<Notice>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+pub fn record_notice(title: &str, body: &str, key: &str, session: &str) {
+    let title = notification_text(title, 120);
+    let body = notification_text(body, 280);
+    if title.is_empty() && body.is_empty() {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut list = RECENT_NOTICES.lock().unwrap_or_else(|e| e.into_inner());
+    let id = now.max(list.back().map_or(0, |n| n.id + 1));
+    list.push_back(Notice { id, title, body, key: key.to_string(), session: session.to_string() });
+    if list.len() > 20 {
+        list.pop_front();
+    }
+}
+
+pub fn recent_notices() -> serde_json::Value {
+    let list = RECENT_NOTICES.lock().unwrap_or_else(|e| e.into_inner());
+    list.iter()
+        .map(|n| serde_json::json!({ "id": n.id, "title": n.title, "body": n.body, "key": n.key, "session": n.session }))
+        .collect::<Vec<_>>()
+        .into()
+}
+
 /// Sends a non-blocking native OS desktop notification (Windows Toast/Balloon, macOS Notification Center, Linux notify-send).
 pub fn send_os_notification(title: &str, body: &str) {
+    if std::env::var_os("EASY_MCP_NO_OS_NOTIFY").is_some() {
+        return;
+    }
     let clean_title = notification_text(title, 120);
     let clean_body = notification_text(body, 280);
     if clean_title.is_empty() && clean_body.is_empty() {

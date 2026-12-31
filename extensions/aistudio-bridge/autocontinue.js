@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.63.6';
+  const AUTOCONTINUE_VERSION = '3.64.0';
 
   function compareSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
@@ -3084,8 +3084,11 @@
         if (gt.serverName && String(gt.serverName).trim()) mcpMention = '@Rebound Mcp/' + String(gt.serverName).trim();
         else if (Array.isArray(gt.servers) && gt.servers.length === 1 && gt.servers[0] && gt.servers[0].name) mcpMention = '@Rebound Mcp/' + String(gt.servers[0].name).trim();
       }
-      const nextPromptFr = mcpMention ? ('donne un prompt court et simple pr\u00eat \u00e0 copier-coller pour la prochaine session en mentionnant bien le MCP (' + mcpMention + '), puis termine par [REBOUND_DONE].') : 'donne un prompt court et simple pr\u00eat \u00e0 copier-coller pour la prochaine session en mentionnant bien le MCP (ex. @Rebound Mcp/<projet>), puis termine par [REBOUND_DONE].';
-      const nextPromptEn = mcpMention ? ('give a short, simple copy-paste prompt for the next session that explicitly mentions the MCP (' + mcpMention + '), then end with [REBOUND_DONE].') : 'give a short, simple copy-paste prompt for the next session that explicitly mentions the MCP (e.g. @Rebound Mcp/<project>), then end with [REBOUND_DONE].';
+      // Every closing message goes through these two endings: the next session must not pay for the same mistake twice.
+      const lessonsFr = 'note ce que cette session a appris (chaque erreur non triviale corrig\u00e9e : cause, quoi faire, preuve) avec la comp\u00e9tence `learn` si elle existe, sinon dans le fichier de pi\u00e8ges du projet ou AGENTS.md (rien de neuf : dis-le), ';
+      const lessonsEn = 'record what this session learned (each non-trivial error fixed: cause, what to do, evidence) with the `learn` skill if available, otherwise in the project pitfalls file or AGENTS.md (nothing new: say so), ';
+      const nextPromptFr = lessonsFr + (mcpMention ? ('donne un prompt court et simple pr\u00eat \u00e0 copier-coller pour la prochaine session en mentionnant bien le MCP (' + mcpMention + '), puis termine par [REBOUND_DONE].') : 'donne un prompt court et simple pr\u00eat \u00e0 copier-coller pour la prochaine session en mentionnant bien le MCP (ex. @Rebound Mcp/<projet>), puis termine par [REBOUND_DONE].');
+      const nextPromptEn = lessonsEn + (mcpMention ? ('give a short, simple copy-paste prompt for the next session that explicitly mentions the MCP (' + mcpMention + '), then end with [REBOUND_DONE].') : 'give a short, simple copy-paste prompt for the next session that explicitly mentions the MCP (e.g. @Rebound Mcp/<project>), then end with [REBOUND_DONE].');
       if (quotaEval.source === 'claude_banner') {
         return isFrench
           ? `Cl\u00f4ture auto de session (alerte quota Claude ${quotaPct}% >= ${wrapThreshold}% \u2014 ARR\u00caT OBLIGATOIRE / anti-d\u00e9gradation) : n'ouvre aucun nouveau chantier et ne lance aucune \u00e9tape longue ; sauvegarde imm\u00e9diatement l'\u00e9tat exact et les prochaines \u00e9tapes dans NEXT_SESSION.md et plan_manage, puis ${nextPromptFr}`

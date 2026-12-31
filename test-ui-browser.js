@@ -82,6 +82,7 @@ function makeEnv(homeDir) {
     EASY_MCP_TUNNEL: 'none',
     EASY_MCP_NO_TS_BOUNCE: '1',
     EASY_MCP_NO_UPDATE_CHECK: '1',
+    EASY_MCP_NO_OS_NOTIFY: '1',
   };
 }
 
@@ -1545,14 +1546,15 @@ function killProc(p) {
       fs.writeFileSync(path.join(dir, 'big.rs'), 'fn big() {}\n'.repeat(20000));
     }
     const viewer = await cdp.evalJson(`(async () => {
-      const open = async chemin => {
+      // Waits for the content itself: slow CI runners need more than a fixed delay.
+      const open = async (chemin, pret) => {
         await afficherFichierEditeur({ chemin, existe: true, avant: null, apres: null, outil: 'read_file', etat: 'r' }, false);
-        await new Promise(r => setTimeout(r, 700));
+        for (let i = 0; i < 80 && !pret(); i++) await new Promise(r => setTimeout(r, 100));
       };
       document.querySelector('[data-onglet="studio"]')?.click();
-      await open('pic.png');
+      await open('pic.png', () => document.querySelector('#ed-code img')?.naturalWidth > 0);
       const imageWidth = document.querySelector('#ed-code img')?.naturalWidth || 0;
-      await open('big.rs');
+      await open('big.rs', () => document.querySelector('#ed-code').textContent.includes('big'));
       const text = document.querySelector('#ed-code').textContent;
       return { imageWidth, rustShown: text.includes('big'), start: text.slice(0, 120) };
     })()`);
@@ -2773,6 +2775,78 @@ function killProc(p) {
         idleAlertRes.liveWarnCleared10m
       ),
       JSON.stringify(idleAlertRes)
+    );
+
+    // 6i. In-window notices, driven like a user: real /api/notify, real clicks
+    const uiToken = new URL(ui.url).searchParams.get('t');
+    const notify = (body, extra = {}) => fetch(`http://127.0.0.1:${ui.port}/api/notify`, {
+      method: 'POST',
+      headers: { 'X-Token': uiToken, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'QA alert', body, ...extra }),
+    });
+    const noticesVues = () => cdp.evalJson(`[...document.querySelectorAll('#notices .notice')].map(e => (e.textContent.match(/notice-\\d/) || [''])[0]).filter(Boolean)`);
+    const clicNotice = n => cdp.evalJson(`(() => { [...document.querySelectorAll('#notices .notice')].find(e => e.textContent.includes('notice-${n}'))?.querySelector('button').click(); return true; })()`);
+    for (let i = 1; i <= 5; i++) await notify(`notice-${i}`);
+    const vues5 = await waitFor(async () => { const v = await noticesVues(); return v.includes('notice-5') ? v : null; }, 9000, 200);
+    await clicNotice(5);
+    await sleep(150);
+    const apresFermeture = await noticesVues();
+    const recouverts = await cdp.evalJson(`(() => {
+      const z = document.querySelector('#notices').getBoundingClientRect();
+      return [...document.querySelectorAll('button, a, input, select, textarea')]
+        .filter(e => !e.closest('#notices') && e.checkVisibility())
+        .filter(e => { const r = e.getBoundingClientRect(); return r.width && r.right > z.left + 1 && r.left < z.right - 1 && r.bottom > z.top + 1 && r.top < z.bottom - 1; })
+        .map(e => e.id || e.className);
+    })()`);
+    await cdp.send('Page.reload');
+    const apresRechargement = await waitFor(async () => { const v = await noticesVues().catch(() => []); return v.length ? v : null; }, 15000, 200);
+    ok(
+      '6i. In-window notices: newest first, closing one keeps the older ones, none covers a control, a reload keeps them',
+      vues5[0] === 'notice-5' && apresFermeture.join() === 'notice-4,notice-3,notice-2' && recouverts.length === 0
+        && apresRechargement.join() === apresFermeture.join(),
+      JSON.stringify({ vues5, apresFermeture, recouverts, apresRechargement })
+    );
+
+    // 6j. The outlined card is the agent the alert is about, not one whose name looks alike
+    await notify("Menu 2 n'a plus agi", { session: 'qa-sid-2' });
+    await waitFor(() => cdp.evalJson(`(document.querySelector('#notices')?.textContent || '').includes('Menu 2')`), 9000, 200);
+    const marquees = await cdp.evalJson(`(() => {
+      for (const [sid, title] of [['qa-sid-1', 'Menu'], ['qa-sid-2', 'Menu 2']]) {
+        sessionMetaMap.set(sid, { id: sid, title, label: title, idleSec: 600 });
+        const el = document.createElement('div');
+        el.dataset.sid = sid;
+        document.body.append(el);
+      }
+      marquerAgents();
+      const res = [...document.querySelectorAll('.alerte-agent')].map(e => e.dataset.sid);
+      for (const sid of ['qa-sid-1', 'qa-sid-2']) { sessionMetaMap.delete(sid); document.querySelector('[data-sid="' + sid + '"]').remove(); }
+      return res;
+    })()`);
+    ok('6j. An alert outlines only its own agent, even with look-alike names', marquees.join() === 'qa-sid-2', JSON.stringify(marquees));
+
+    // 6k. An alert already shown by a top banner is not repeated below, and is over once seen
+    const doublon = await cdp.evalJson(`(() => {
+      const mcp = { enMarche: true, dossier: 'D:/qa', port: 1, enCours: [], derniers: [], sessions: [{ id: 'qa-idle', label: 'QA', calls: 2, active: 0, idleSec: 900, lastTool: 'grep' }] };
+      const focus = document.hasFocus;
+      const essai = vu => {
+        const id = Date.now() + (vu ? 1 : 0);
+        document.hasFocus = () => vu;
+        noticesServeur = [{ id, title: 'idle', body: 'b', key: 'idle:1:qa-idle:2', session: 'qa-idle' }];
+        evaluerAlertesBlocage(mcp);
+        const pendant = noticesOuvertes().filter(n => n.id === id).length;
+        evaluerAlertesBlocage({ enMarche: false });
+        return [pendant, noticesOuvertes().filter(n => n.id === id).length];
+      };
+      const res = { absent: essai(false), vu: essai(true) };
+      document.hasFocus = focus;
+      noticesServeur = [];
+      evaluerAlertesBlocage(dernierMcp);
+      return res;
+    })()`);
+    ok(
+      '6k. A notice waits while its banner shows, comes back if nobody saw it, and is over once seen',
+      doublon.absent.join() === '0,1' && doublon.vu.join() === '0,0',
+      JSON.stringify(doublon)
     );
 
     // 7. Zero uncaught exceptions, console errors, or failed HTTP requests

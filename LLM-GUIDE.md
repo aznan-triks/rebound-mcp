@@ -1,4 +1,4 @@
-# LLM Guide — Installing, Configuring, and Operating `rebound-mcp` (v3.45.0)
+# LLM Guide — Installing, Configuring, and Operating `rebound-mcp`
 
 Authoritative reference for AI agents (Claude Code, Codex, Gemini CLI, Cursor, or any connected web AI) delegated setup, configuration, verification, or project work through **`rebound-mcp`** (hardened MIT fork of `mrkaylabs/easy-mcp`). Compact index: [llms.txt](llms.txt).
 
@@ -37,7 +37,7 @@ Verify every **Done when** check from real command output, never by assumption.
 - **Windows:** download `rebound-mcp-windows-x64.exe` + `SHA256SUMS.txt` from GitHub Releases (or run `INSTALLER.cmd`).
 - **Build from source:** `cd rust && cargo build --release` (Debian/Ubuntu deps: `pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev bubblewrap`).
 
-**Done when:** `rebound-mcp --version` prints `rebound-mcp 3.45.0`.
+**Done when:** `rebound-mcp --version` prints the version of the latest GitHub release.
 
 ### Step 2 — Golden One-Shot Setup (`doctor` + `init`)
 
@@ -74,10 +74,12 @@ rebound-mcp init \
 - `rebound-mcp serve <project> [--port 9494] [--funnel | --cloudflare | --no-tunnel] [--path-slug slug] [--read-only] [--worktree-isolation] [--sandbox-bwrap | --sandbox-wsl distro] [--sandbox-net none|shared] [--trust-mode standard|undoable|full] [--rotate-token]`
 - `rebound-mcp aistudio [--browser auto|chrome|brave|edge|vivaldi|chromium|port:NNNN] [--cdp-port N] [--launch] [--auto-approve-prompt]`
 - `rebound-mcp sandbox start|stop|rotate-key|check-bwrap|check-wsl|setup-wsl`
+- `rebound-mcp update` (check, verify, install or roll back releases)
 
 ### Step 4 — Client Attachment & Smoke Test
 
 - **Supported MCP clients:** Claude.ai, Claude Desktop, Claude Code, Grok, ChatGPT, Mistral Le Chat, Perplexity, Gemini Web, Google AI Studio, Gemini CLI, Cursor, VS Code, Codex (Streamable HTTP `2025-11-25`, `HEAD` probes, `POST` SSE, `x-api-key`, legacy `/sse/<token>`).
+- **Claude Desktop:** add the public HTTPS link under **Settings > Connectors**. It ignores URL entries in `claude_desktop_config.json`, and `127.0.0.1` is not reachable from a connector.
 - **Gemini Web eligibility:** personal Google account, 18+, English language (`myaccount.google.com/language`), Gemini activity enabled (`myactivity.google.com/product/gemini`), and "Add custom app" visible at `gemini.google.com/customize/connectors`.
 - **Tailscale Funnel:** owner signs in (`tailscale up`), enables Funnel + HTTPS on first `tailscale funnel --bg 9494`, then cleans up with `tailscale funnel reset`. Use `--path-slug` (or permanent projects in the **Projects** tab) so multiple folders share port 443 cleanly (`https://<host>.ts.net/<slug>/mcp/<token>`). First `.ts.net` propagation can take up to 10 min.
 - **Attach:** start the project in **Projects**, wait for the green tunnel badge, click **Copy MCP link** (or **Integrate**), paste with **Authentication = None**, then create and `undo_change` a test file.
@@ -172,23 +174,19 @@ Key options:
 
 ## 5. Verification Suite (Editing or Auditing `rebound-mcp`)
 
-> **Warning:** tests bind fixed ports (`9494`, `9511`) and start/stop local servers. Ensure no live session is active on the same checkout.
+Same commands as CI (`.github/workflows/ci.yml`), run from the repository root:
 
 ```bash
-node test-couches.js && node test-langue.js && node test-durci.js && node test-historique.js && node test-git-lecture.js && node test-multi.js && node test-batch.js && node test-correctifs.js && node test-scene.js && node test-aistudio-bridge.js && node test-compat-agents.js && node test-multisession.js
-cargo build --release --manifest-path rust/Cargo.toml && cargo test --release --manifest-path rust/Cargo.toml
-node test-rust.js
+cargo build --release --manifest-path rust/Cargo.toml
+cargo test --release --manifest-path rust/Cargo.toml
+node test-scene.js
+node test-aistudio-bridge.js
+node test-ui-browser.js
 ```
 
-Windows PowerShell suites:
-```powershell
-pwsh -NoProfile -File superviseur/test-logique.ps1
-pwsh -NoProfile -File test-fermeture.ps1
-pwsh -NoProfile -File reglages/test-donnees.ps1
-pwsh -NoProfile -File interface/test-serveur.ps1
-```
+The browser suites need Node.js 22+ and a Chromium-based browser.
 
-**Done when:** every command exits `0` with zero `FAIL` lines.
+**Done when:** every command exits `0`.
 
 ---
 

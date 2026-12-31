@@ -546,7 +546,7 @@ async fn run_ui_server_inner(
             let mut first = true;
             loop {
                 let prefs = load_update_prefs();
-                if prefs.auto_check && prefs.check_interval_hours > 0 {
+                if prefs.auto_check && prefs.check_interval_hours > 0 && std::env::var_os("EASY_MCP_NO_UPDATE_CHECK").is_none() {
                     let mut info = check_for_update_with_prefs(&st.http_client, false, &prefs).await;
                     let juf = st.just_updated_from.read().unwrap().clone();
                     enrich_update_info(&mut info, &juf);
@@ -599,6 +599,7 @@ async fn run_ui_server_inner(
                 };
                 st_ask.t(fallback_key, &[])
             };
+            crate::platform::record_notice(&title, &body, "", &ev.chat_title);
             let native = notify_native_ui(NativeUiCommand::NotifyAttention {
                 title: title.clone(),
                 body: body.clone(),
@@ -1437,6 +1438,7 @@ async fn handle_ui_request(
             let native = notify_native_ui(NativeUiCommand::ShowWindow);
             Json(json!({ "ok": true, "native": native })).into_response()
         }
+        "/api/notices" => Json(json!({ "notices": crate::platform::recent_notices() })).into_response(),
         "/api/notify" => {
             let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let title = payload
@@ -1463,6 +1465,8 @@ async fn handle_ui_request(
                 .get("force")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let short = |k: &str| payload.get(k).and_then(|v| v.as_str()).unwrap_or("").chars().take(300).collect::<String>();
+            crate::platform::record_notice(&title, &text, &short("key"), &short("session"));
             let native = notify_native_ui(NativeUiCommand::NotifyAttention {
                 title: title.clone(),
                 body: text.clone(),

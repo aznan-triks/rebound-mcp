@@ -24,7 +24,7 @@ use crate::config::{
     display_path, easy_mcp_home, load_config, load_json_object, local_state_dir, save_config_patch,
     ui_server_file,
 };
-use crate::platform::{confirm_yes_no, send_os_notification};
+use crate::platform::{confirm_yes_no, record_notice, send_os_notification};
 use crate::supervisor::read_box_state;
 use crate::ui::{
     clear_native_ui_handler, copy_active_mcp_link, list_running_instances, poll_background_alerts,
@@ -689,7 +689,8 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
                 let (pending_count, alerts) = poll_background_alerts(&lang).await;
                 seen_alerts.retain(|_, seen| seen.elapsed() < Duration::from_secs(60));
                 for alert in alerts {
-                    if seen_alerts.insert(alert.key, Instant::now()).is_none() {
+                    if seen_alerts.insert(alert.key.clone(), Instant::now()).is_none() {
+                        record_notice(&alert.title, &alert.body, &alert.key, &alert.session);
                         if proxy_tip
                             .send_event(UserEvent::NotifyAttention {
                                 title: alert.title,

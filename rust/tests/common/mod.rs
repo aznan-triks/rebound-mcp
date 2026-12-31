@@ -145,7 +145,8 @@ impl TestServer {
 
         let child = cmd.spawn().expect("failed to spawn easy-mcp binary");
         let client = Client::builder()
-            .timeout(Duration::from_secs(15))
+            // Cold CI runners can take well over 15 s to start the first hook or shell.
+            .timeout(Duration::from_secs(60))
             .build()
             .expect("failed to build reqwest client");
 
@@ -169,7 +170,7 @@ impl TestServer {
     }
 
     async fn wait_ready(&self, wait_admin: bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(45);
         let adm_path = self.admin_file_path();
         while Instant::now() < deadline {
             if let Ok(resp) = self.client.get(format!("{}/", self.base_url)).send().await {

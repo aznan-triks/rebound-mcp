@@ -6515,6 +6515,9 @@ function envoyerNotificationAlerte(key, title, body, opts = {}) {
   const critical = !!opts.critical;
   // Native window: the Rust tray monitor is the only OS notification emitter.
   if (NATIVE_MODE) return;
+  const session = opts.session || '';
+  noticesPage.push({ id: Date.now(), title, body, key, session });
+  if (noticesPage.length > 20) noticesPage.shift();
   const horsFocus = document.hidden || !document.hasFocus();
   if (!horsFocus && !opts.forceOs) return;
   // Browser mode: one channel only, the browser notification or else the server relay.
@@ -6525,22 +6528,112 @@ function envoyerNotificationAlerte(key, title, body, opts = {}) {
       Notification.requestPermission().catch(() => {});
     }
   }
-  if (!readOnlyAuthMode) api('notify', { title, body, critical }).catch(() => {});
+  if (readOnlyAuthMode) return;
+  // The server records this alert too: keep its copy only.
+  api('notify', { title, body, critical, key, session }).then(() => {
+    const i = noticesPage.findIndex(n => n.key === key);
+    if (i >= 0) noticesPage.splice(i, 1);
+  }).catch(() => {});
 }
+
+// In-window notices: each stays on screen until closed, so a flashing window says why.
+const NOTICES_VISIBLES = 3;
+let noticesServeur = [];
+const noticesPage = []; // raised by this page when no native window records them
+const alertesBandeau = new Map(); // alert key -> { title, session }, as shown by the top banners
+let noticesFermees = new Set();
+try { noticesFermees = new Set(JSON.parse(localStorage.getItem('rebound.noticesFermees') || '[]')); } catch {}
+
+function fermerNotices(liste) {
+  for (const n of liste) noticesFermees.add(n.id);
+  noticesFermees = new Set([...noticesFermees].sort((a, b) => a - b).slice(-80));
+  try { localStorage.setItem('rebound.noticesFermees', JSON.stringify([...noticesFermees])); } catch {}
+}
+
+// Newest first. A notice whose banner is on screen waits, and is over once the user has seen that banner.
+function noticesOuvertes() {
+  const ouvertes = [...noticesServeur, ...noticesPage].filter(n => !noticesFermees.has(n.id));
+  const auBandeau = ouvertes.filter(n => n.key && alertesBandeau.has(n.key));
+  if (auBandeau.length && document.hasFocus()) fermerNotices(auBandeau);
+  return ouvertes.filter(n => !auBandeau.includes(n)).sort((a, b) => b.id - a.id);
+}
+
+function afficherNotices() {
+  const zone = $('#notices');
+  if (!zone) return;
+  const ouvertes = noticesOuvertes();
+  const signature = ouvertes.map(n => n.id).join() + '|' + langue;
+  if (zone.dataset.sig === signature) return;
+  zone.dataset.sig = signature;
+  zone.hidden = !ouvertes.length;
+  const bouton = (texte, liste) => {
+    const b = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: texte });
+    b.addEventListener('click', () => { fermerNotices(liste); afficherNotices(); marquerAgents(); });
+    return b;
+  };
+  const lignes = ouvertes.slice(0, NOTICES_VISIBLES).map(n => {
+    const ligne = Object.assign(document.createElement('div'), { className: 'bloque-item notice' });
+    const texte = Object.assign(document.createElement('div'), { className: 'notice-txt' });
+    texte.append(
+      Object.assign(document.createElement('strong'), { textContent: `${new Date(n.id).toLocaleTimeString()} · ${n.title}` }),
+      Object.assign(document.createElement('span'), { textContent: n.body })
+    );
+    ligne.append(texte, bouton(t('ui.notices.close'), [n]));
+    return ligne;
+  });
+  if (ouvertes.length > 1) {
+    const pied = Object.assign(document.createElement('div'), { className: 'bloque-item' });
+    const reste = ouvertes.length - lignes.length;
+    pied.append(
+      Object.assign(document.createElement('span'), { className: 'doux', textContent: reste > 0 ? t('ui.notices.more', { count: reste }) : '' }),
+      bouton(t('ui.notices.close_all', { count: ouvertes.length }), ouvertes)
+    );
+    lignes.push(pied);
+  }
+  zone.replaceChildren(...lignes);
+}
+
+// Outlines the card of the agent an alert is about: while its banner shows, or until the agent acts again.
+function marquerAgents() {
+  const ouvertes = noticesOuvertes();
+  const bandeaux = [...alertesBandeau.values()];
+  for (const el of document.querySelectorAll('[data-sid]')) {
+    const sid = el.dataset.sid;
+    const meta = sessionMetaMap.get(sid) || {};
+    const titre = String(meta.title || '').trim().toLowerCase();
+    const reprise = Date.now() - (Number(meta.idleSec) || 0) * 1000;
+    const alerte = bandeaux.find(a => a.session === sid)
+      || ouvertes.find(n => n.session && reprise <= n.id + 5000 && (n.session === sid || n.session.trim().toLowerCase() === titre));
+    el.classList.toggle('alerte-agent', Boolean(alerte));
+    if (alerte) el.dataset.alerte = `\u23f3 ${alerte.title}`;
+    else delete el.dataset.alerte;
+  }
+}
+
+setInterval(() => {
+  if (document.hidden || EMBED_MODE || readOnlyAuthMode) return;
+  api('notices').then(r => {
+    noticesServeur = r.notices || [];
+    afficherNotices();
+    marquerAgents();
+  }).catch(() => {});
+}, 3000);
 
 // Same key from the solo and multi views: one request alerts once.
 function notifierDemandesAcces(port, projet, demandes, sessions) {
   const actives = new Set();
+  for (const k of alertesBandeau.keys()) if (k.startsWith(`access:${port}:`)) alertesBandeau.delete(k);
   for (const r of demandes) {
     const cle = `access:${port}:${r.id}`;
     actives.add(cle);
+    alertesBandeau.set(cle, { title: t('ui.notif.access_title', { project: projet }), session: r.sessionId || '' });
     if (!notifAgentAsk) continue;
     const agent = libelleSessionAlerte(r.sessionId || '', r, sessions);
     envoyerNotificationAlerte(
       cle,
       t('ui.notif.access_title', { project: projet }),
       t('ui.notif.access_body', { agent, kind: r.kind, target: r.target }),
-      { kind: 'access', critical: true }
+      { kind: 'access', critical: true, session: r.sessionId || '' }
     );
   }
   for (const k of [...notifsEnvoyees]) {
@@ -6573,6 +6666,7 @@ function majTitreFenetre() {
 function evaluerAlertesBlocage(m) {
   const box = $('#bandeau-bloque');
   if (!box) return;
+  for (const k of alertesBandeau.keys()) if (!k.startsWith('access:')) alertesBandeau.delete(k);
   if (!m || !m.enMarche) {
     blockingAlertsCount = 0;
     box.hidden = true;
@@ -6621,6 +6715,7 @@ function evaluerAlertesBlocage(m) {
           action: 'terminal',
           notifTitle: t('ui.notif.blocked_title', { project: `${proj} · ${agent}` }),
           critical: false,
+          session: a.sessionId || '',
         });
       }
     }
@@ -6658,7 +6753,8 @@ function evaluerAlertesBlocage(m) {
           action: 'seance',
           notifTitle: t('ui.notif.blocked_title', { project: `${proj} · ${agent}` }),
           critical: true,
-          notifKey: `errstreak:${portKey}:${sid}`,
+          notifKey: `errstreak:${portKey}:${realSid}`,
+          session: realSid,
         });
       }
     }
@@ -6703,6 +6799,7 @@ function evaluerAlertesBlocage(m) {
           action: '',
           notifTitle: t('ui.notif.agent_idle_title', { project: src.proj }),
           critical: false,
+          session: s.id || '',
         });
       }
     }
@@ -6718,7 +6815,8 @@ function evaluerAlertesBlocage(m) {
     }
   }
   for (const a of alertes) {
-    envoyerNotificationAlerte(a.notifKey || a.key, a.notifTitle, a.msg, { kind: 'blocked', critical: a.critical });
+    alertesBandeau.set(a.notifKey || a.key, { title: a.notifTitle, session: a.session || '' });
+    envoyerNotificationAlerte(a.notifKey || a.key, a.notifTitle, a.msg, { kind: 'blocked', critical: a.critical, session: a.session });
   }
 
   const sig = alertes.map(a => `${a.key}:${a.msg}`).join('|') + '|' + langue;
@@ -11476,9 +11574,11 @@ function majBandeauSessionsStudio(sessList, enCours = []) {
       ouvrirRenommageSession(s.id);
     });
     card.append(head, act);
+    card.dataset.sid = s.id;
     nodes.push(card);
   }
   strip.replaceChildren(...nodes);
+  marquerAgents();
 }
 if ($('#barre-agents-pill')) {
   $('#barre-agents-pill').addEventListener('click', () => {
@@ -11500,6 +11600,7 @@ function majSessionsSeance(sessList) {
   cont.replaceChildren(...sessList.map(s => {
     const meta = infoSession(s.id);
     const row = Object.assign(document.createElement('div'), { className: 'session-row' + (s.active > 0 ? ' actif' : '') });
+    row.dataset.sid = s.id;
     const info = Object.assign(document.createElement('div'), { className: 'session-row-info' });
     const tag = Object.assign(document.createElement('span'), { className: 'sess-tag', textContent: badgeSessionCourt(meta), title: meta.label });
     tag.style.setProperty('--sess-c', meta.couleur);

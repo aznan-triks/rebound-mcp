@@ -85,6 +85,8 @@ pub struct BackgroundAlert {
     pub title: String,
     pub body: String,
     pub critical: bool,
+    /// MCP session the alert is about; empty when it concerns the whole project.
+    pub session: String,
 }
 
 pub(super) fn format_idle_duration_compact(sec: u64) -> String {
@@ -170,6 +172,7 @@ pub(super) fn evaluate_session_idle_alerts(
             title,
             body,
             critical: false,
+            session: sid.to_string(),
         });
     }
     out
@@ -205,9 +208,9 @@ fn with_agent(item: &Value, names: &HashMap<&str, &str>, body: String) -> String
     }
 }
 
-fn project_alert(lang: &str, title_key: &str, proj: &str, key: String, body: String, critical: bool) -> BackgroundAlert {
+fn project_alert(lang: &str, title_key: &str, proj: &str, key: String, body: String, critical: bool, session: &str) -> BackgroundAlert {
     let title = translate_ui_text(lang, title_key, &[("project", proj.to_string())]);
-    BackgroundAlert { key, title, body, critical }
+    BackgroundAlert { key, title, body, critical, session: session.to_string() }
 }
 
 /// Pending MCP authorization requests (request_access, run_task, ext_call).
@@ -224,7 +227,7 @@ pub(super) fn access_alerts(proj: &str, port: u16, scene: &Value, lang: &str) ->
                 detail = format!("{detail} - {reason}");
             }
             let key = format!("access:{port}:{}", text_of(req, "id"));
-            project_alert(lang, "nat.rs.notif_access_title", proj, key, with_agent(req, &names, detail), true)
+            project_alert(lang, "nat.rs.notif_access_title", proj, key, with_agent(req, &names, detail), true, text_of(req, "sessionId"))
         })
         .collect()
 }
@@ -259,8 +262,10 @@ fn stuck_call_alerts(proj: &str, port: u16, dash: &Value, lang: &str) -> Vec<Bac
                 ("sec", (ms / 1000).to_string()),
             ],
         );
-        let key = format!("stuck:{port}:{id}:{tool}");
-        out.push(project_alert(lang, "nat.rs.notif_stuck_title", proj, key, with_agent(call, &names, body), false));
+        // Same key as the dashboard banner (`evaluerAlertesBlocage`).
+        let sid = text_of(call, "sessionId");
+        let key = if id > 0 { format!("stuck:{port}:{sid}:{id}") } else { format!("stuck:{port}:{sid}:{tool}") };
+        out.push(project_alert(lang, "nat.rs.notif_stuck_title", proj, key, with_agent(call, &names, body), false, sid));
     }
     out
 }
@@ -296,7 +301,7 @@ fn error_streak_alerts(proj: &str, port: u16, dash: &Value, lang: &str) -> Vec<B
         );
         // Keyed by session, not by call: one alert per streak, not one per new failure.
         let key = format!("errstreak:{port}:{sid}");
-        out.push(project_alert(lang, "nat.rs.notif_blocked_title", proj, key, body, true));
+        out.push(project_alert(lang, "nat.rs.notif_blocked_title", proj, key, body, true, sid));
     }
     out
 }
@@ -307,7 +312,7 @@ pub(super) fn dashboard_alerts(proj: &str, port: u16, dash: &Value, idle_alert_m
     let tunnel_error = text_of(dash, "tunnelError").trim();
     if !tunnel_error.is_empty() {
         let key = format!("tunnel:{port}:{tunnel_error}");
-        out.push(project_alert(lang, "nat.rs.notif_blocked_title", proj, key, tunnel_error.to_string(), true));
+        out.push(project_alert(lang, "nat.rs.notif_blocked_title", proj, key, tunnel_error.to_string(), true, ""));
     }
     out.extend(stuck_call_alerts(proj, port, dash, lang));
     out.extend(error_streak_alerts(proj, port, dash, lang));

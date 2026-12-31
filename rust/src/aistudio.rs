@@ -624,7 +624,9 @@ pub(crate) fn handle_notify_agent_ask(msg: &Value, enabled_override: Option<bool
     } else {
         // Only reachable before the UI has registered its translated handler.
         let body = if snippet.is_empty() { &chat_title } else { &snippet };
-        crate::platform::send_os_notification(&format!("rebound-mcp ({source})"), body);
+        let title = format!("rebound-mcp ({source})");
+        crate::platform::record_notice(&title, body, "", &chat_title);
+        crate::platform::send_os_notification(&title, body);
     }
     json!({ "ok": true, "sent": true })
 }

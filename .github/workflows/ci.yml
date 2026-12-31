@@ -28,6 +28,7 @@ env:
 jobs:
   linux:
     name: Linux (x64)
+    if: ${{ !github.event.repository.private }} # hosted minutes are free on public repositories only
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -65,6 +66,7 @@ jobs:
   macos:
     name: macOS (x64)
     if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.base_ref == 'main')
+    if: ${{ !github.event.repository.private }} # hosted minutes are free on public repositories only
     runs-on: macos-15-intel
     timeout-minutes: 45
     steps:
@@ -89,6 +91,7 @@ jobs:
   windows:
     name: Windows (x64)
     if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.base_ref == 'main')
+    if: ${{ !github.event.repository.private }} # hosted minutes are free on public repositories only
     runs-on: windows-latest
     timeout-minutes: 25
     steps:

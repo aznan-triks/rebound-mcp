@@ -986,7 +986,15 @@ mod tests {
         let r2 = interact_with_job(&mgr, &id, Some("bye\n"), true, Duration::from_secs(3))
             .await
             .unwrap();
-        assert!(r2.contains("GOT:bye") && r2.contains("exited"), "unexpected r2: {r2}");
+        assert!(r2.contains("GOT:bye"), "unexpected r2: {r2}");
+        // The reply may come back just before the process ends: wait for the end itself.
+        for _ in 0..100 {
+            if entry.lock().unwrap().status != "running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(entry.lock().unwrap().status, "exited");
     }
 
     #[tokio::test]

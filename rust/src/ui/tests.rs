@@ -480,21 +480,20 @@ fn tray_alerts_cover_access_tunnel_stuck_and_error_streak() {
     let access = super::tray_alerts::access_alerts("proj", 1, &scene, "en");
     assert_eq!(access.len(), 1);
     assert_eq!((access[0].key.as_str(), access[0].body.as_str()), ("access:1:r1", "Gem — [run] x"));
+    assert_eq!(access[0].session, "s1");
 
     let failed = json!({"id": 9, "ts": chrono::Utc::now().to_rfc3339(), "tool": "grep", "ok": false});
     let dash = json!({
         "tunnelError": " down ",
         "activeCalls": [
-            {"id": 1, "tool": "read_file", "ms": 95_000},
+            {"id": 1, "tool": "read_file", "ms": 95_000, "sessionId": "s1"},
             {"id": 2, "tool": "batch", "ms": 95_000}
         ],
         "recentCalls": [failed.clone(), failed.clone(), failed.clone(), failed]
     });
-    let keys: Vec<String> = super::tray_alerts::dashboard_alerts("proj", 1, &dash, 0, "en")
-        .into_iter()
-        .map(|a| a.key)
-        .collect();
-    assert_eq!(keys, ["tunnel:1:down", "stuck:1:1:read_file", "errstreak:1:"]);
+    let alerts = super::tray_alerts::dashboard_alerts("proj", 1, &dash, 0, "en");
+    let keys: Vec<(&str, &str)> = alerts.iter().map(|a| (a.key.as_str(), a.session.as_str())).collect();
+    assert_eq!(keys, [("tunnel:1:down", ""), ("stuck:1:s1:1", "s1"), ("errstreak:1:", "")]);
 }
 
 #[test]

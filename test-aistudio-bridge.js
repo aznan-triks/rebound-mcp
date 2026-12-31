@@ -2092,6 +2092,29 @@ function freePort() {
       JSON.stringify({ hasAutoTurnWrap, hasNativeFcNotice, hasStateTurnOffset, resetsWrapOnUserTurn, turnQuotaNotice: turnQuotaNotice.slice(0, 120) })
     );
 
+    // 114. Every automatic closing message asks for the lessons of the session, once, before the final [REBOUND_DONE]
+    const closeFr = 'Prochaine \u00e9tape : v\u00e9rification des fichiers.';
+    const closings = {
+      turnCap: P.buildTurnLimitWrapUpNotice(50, 50),
+      turnQuota: P.buildSessionQuotaWrapUpNotice(92, 90, 'turns_23_of_25'),
+      contextQuota: P.buildSessionQuotaWrapUpNotice(92, 90, 'context_92pct'),
+    };
+    for (const [lang, lastTurnText] of [['en', 'Step 8 complete.'], ['fr', closeFr]]) {
+      closings['turns_' + lang] = AC.buildContinuationPrompt({ lastTurnText }, { maxConsecutive: 10 }, 9);
+      closings['context_' + lang] = AC.buildContinuationPrompt({ lastTurnText, contextPct: 95 }, { maxConsecutive: 0 }, 2);
+      closings['gemini_' + lang] = AC.buildContinuationPrompt({ lastTurnText, usageQuota: { pct: 93, source: 'gemini_5h' } }, { maxConsecutive: 0 }, 2);
+      closings['claude_' + lang] = AC.buildContinuationPrompt({ lastTurnText, usageQuota: { pct: 93, source: 'claude_banner' } }, { maxConsecutive: 0 }, 2);
+    }
+    const lessonAsk = /(?:what this session learned|ce que cette session a appris)/g;
+    const closingsWithoutLessons = Object.entries(closings)
+      .filter(([, m]) => (m.match(lessonAsk) || []).length !== 1 || m.search(lessonAsk) > m.lastIndexOf('[REBOUND_DONE]') || !/`learn`/.test(m))
+      .map(([k, m]) => k + ': ' + m.slice(0, 60));
+    ok(
+      'every automatic closing (turn cap, turns, context, Gemini, Claude; EN/FR) asks for the session lessons before [REBOUND_DONE]',
+      closingsWithoutLessons.length === 0 && !AC.buildContinuationPrompt({ lastTurnText: 'Step 2 complete.' }, { maxConsecutive: 10 }, 5).match(lessonAsk),
+      JSON.stringify(closingsWithoutLessons)
+    );
+
     // 52. A2 Studio Solo/Multi shared editor helpers (single source of truth for stats, diff lines, and code lines)
     const hasSharedA2 = /function appliquerStatsDiffEl\(/.test(appJs) &&
       /function construireLigneDiffEl\(/.test(appJs) &&

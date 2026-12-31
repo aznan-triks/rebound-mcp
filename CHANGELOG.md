@@ -3,11 +3,34 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.64.0] - 2026-12-31 -- Alerts Say Why, and Closing Sessions Keep What They Learned
+
+### Added
+
+**Plain** :
+- **The window now says why it flashed**: each alert stays under the top bar, with its time and reason, until you close it. Closing one keeps the others, and none covers a button.
+- **The agent's card is outlined** while its alert is active, and only that agent's, even when two conversations have similar names.
+- An alert already shown in the top banner is not repeated; if it ended while you were away, you still find it when you come back.
+- **When a session closes by itself** (usage limit, full context, turn limit), the AI is now asked to write down what it learned: which mistake, why, and what to do instead. The next session does not pay for it twice.
+
+**Technical** :
+- `rust/src/platform.rs`, `rust/src/native_ui.rs`, `rust/src/ui.rs`, `rust/src/ui/tray_alerts.rs`: the last 20 alerts are kept with their banner key and MCP session id, and served by `/api/notices`.
+- `interface/app.js`, `interface/app.css`, `interface/index.html`: `#alertes-page` groups the banners and the notices in the page flow; `marquerAgents()` matches the session id, or the exact chat title.
+- `extensions/aistudio-bridge/autocontinue.js`, `protocol.js`: the eleven closing messages (English and French) start with the lessons step; at the hard turn limit, where tools are off, the lessons go in the reply.
+- `EASY_MCP_NO_OS_NOTIFY=1` turns desktop notifications off and `EASY_MCP_NO_UPDATE_CHECK=1` the periodic update check; the test suites use both.
+- Tests: `test-ui-browser.js` 6i to 6k, `test-aistudio-bridge.js` 114, `rust/src/ui/tests.rs`.
+
+### Fixed
+
+**Plain** :
+- In full-screen Studio, approval requests and alerts were hidden behind the page; they now stay on top.
+
 ## [3.63.7] - 2026-12-30 -- Accurate Browser Targeting for Multi-Browser Sessions
 
 ### Fixed
 
 **Plain** :
+- A missed status read no longer repeats the same alert.
 - **Spawning parallel AI sessions no longer opens in the wrong browser** when Chrome, Brave, Edge, or another browser are open side by side. Asking your active chat to invoke a different AI service (e.g. Claude or DeepSeek from Gemini) stays in your current browser and profile instead of silently falling back to Chrome.
 - **Browsers using Direct CDP are no longer hidden** when another browser has the Rebound extension connected: tab discovery (`detect_surface`, `list`, `browser_upload`) now sees both together and picks the browser you are actually working in.
 - **Brave, Edge, and Vivaldi keep their real browser name** instead of being mislabeled as Chrome over HTTP CDP or inside the MV3 extension service worker.
