@@ -47,6 +47,8 @@ fn browser_binary() -> Option<PathBuf> {
 }
 
 const WAIT: Duration = Duration::from_secs(20);
+/// The first browser of a freshly started computer takes its time (over 20 s seen on a build machine).
+const START_WAIT: Duration = Duration::from_secs(90);
 /// A page of its own: `about:blank` looks loaded before the browser really opens it, which then
 /// wipes what the test has written (seen on a slow Mac).
 const START: &str = "data:text/html,%3Ctitle%3Eready%3C/title%3E";
@@ -87,7 +89,7 @@ impl Page {
                     window_titles: Vec::new(),
                 };
             }
-            assert!(started.elapsed() < WAIT, "the browser did not start");
+            assert!(started.elapsed() < START_WAIT, "the browser did not start");
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
         let mut cdp = CdpClient::connect_for_endpoint(&ep).await.unwrap();
@@ -101,6 +103,7 @@ impl Page {
         };
         let sid = attach_tab(&mut cdp, &tid, WAIT, true).await.unwrap();
         let mut page = Self { cdp, sid, ep, child, profile };
+        let started = Instant::now();
         while page.eval("document.title + document.readyState").await != "readycomplete" {
             assert!(started.elapsed() < WAIT, "the first page did not load");
             tokio::time::sleep(Duration::from_millis(20)).await;

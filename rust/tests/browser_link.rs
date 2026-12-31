@@ -4,11 +4,10 @@
 mod common;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -44,29 +43,29 @@ fn user_data_dir(home: &Path) -> PathBuf {
 }
 
 fn start_app(home: &Path) -> Killed {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_easy-mcp"))
+    let said = home.join("app.log");
+    let out = fs::File::create(&said).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_easy-mcp"))
         .args(["aistudio", "--browser", "chromium"])
         .env_remove("REBOUND_MCP_HOME")
         .env("EASY_MCP_HOME", home.join("data"))
         .env("LOCALAPPDATA", home)
         .env("HOME", home)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(out.try_clone().unwrap())
+        .stdout(out)
         .spawn()
         .unwrap();
-    let out = BufReader::new(child.stdout.take().unwrap());
     let app = Killed(child);
-    let connected = Arc::new(Mutex::new(false));
-    let seen = connected.clone();
-    std::thread::spawn(move || {
-        for line in out.lines().map_while(Result::ok) {
-            if line.starts_with("Connected:") {
-                *seen.lock().unwrap() = true;
-            }
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let text = fs::read_to_string(&said).unwrap_or_default();
+        if text.lines().any(|l| l.starts_with("Connected:")) {
+            break;
         }
-    });
-    wait_until("the app is connected to the browser", 30, || *connected.lock().unwrap());
+        assert!(Instant::now() < until, "the app never reached the browser. It said:\n{text}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     app
 }
 

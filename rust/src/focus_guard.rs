@@ -11,10 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The user is considered at rest after this long without touching the keyboard or the mouse.
-pub const QUIET: Duration = Duration::from_secs(3);
+#[cfg(target_os = "windows")]
+const QUIET: Duration = Duration::from_secs(3);
 
 /// A front window that changes this soon after a click or a key was chosen by the user.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(target_os = "windows")]
 const BY_THE_USER: Duration = Duration::from_millis(700);
 
 /// Watches until dropped (plus `tail`: the browser may still raise its window a moment later).
@@ -36,6 +37,7 @@ pub enum Whose {
 }
 
 /// What to do about the window now in front.
+#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verdict {
     /// Not a browser: this is where the user is now.
@@ -49,6 +51,7 @@ pub enum Verdict {
 }
 
 /// The rule, apart from Windows so it can be tested.
+#[cfg(any(target_os = "windows", test))]
 pub fn judge(is_browser: bool, since_gesture: Option<Duration>, given_back: u32, max: u32, by_user: Duration) -> Verdict {
     if !is_browser {
         Verdict::Follow
