@@ -228,10 +228,46 @@ function sauverPrefs(patch) {
   if (!patch || typeof patch !== 'object' || !Object.keys(patch).length) return;
   garderPreference('prefs', patch);
 }
-// Without a word, a preference that could not be saved would come back to its old value at the next start.
+// What the user just chose, by route and name, with the rank of its save (Infinity until then): an answer asked before
+// that save does not undo it (`avecChoixRecents`).
+const choixRecents = new Map(), envoisReglages = new Map();
+let rangReglages = 0;
 function garderPreference(chemin, corps) {
-  return api(chemin, corps).then(r => { if (r.ok === false) toast(r.message, true); }).catch(() => {});
+  const e = envoisReglages.get(chemin) || { corps: null, parti: null, envoi: null };
+  envoisReglages.set(chemin, e);
+  for (const [nom, valeur] of Object.entries(corps)) choixRecents.set(`${chemin}.${nom}`, { valeur, rang: Infinity });
+  e.corps = { ...e.corps, ...corps };
+  // One at a time: two saves on their way together can arrive in the wrong order, and the older choice would stay.
+  e.envoi ||= (async () => {
+    while (e.corps) {
+      const lot = e.parti = e.corps;
+      e.corps = null;
+      const r = await api(chemin, lot).catch(() => null);
+      // Without a word, a preference that could not be saved would come back to its old value at the next start.
+      if (r && r.ok === false) toast(r.message, true);
+      rangReglages++;
+      for (const [nom, valeur] of Object.entries(lot)) {
+        const choix = choixRecents.get(`${chemin}.${nom}`);
+        if (choix.valeur === valeur) choix.rang = rangReglages;
+      }
+      e.parti = null;
+    }
+    e.envoi = null;
+  })();
+  return e.envoi;
 }
+// `lu`: the settings of `chemin` in an answer asked when the rank was `rangVu`.
+function avecChoixRecents(chemin, lu, rangVu) {
+  const plus = {};
+  for (const [cle, choix] of choixRecents) if (choix.rang > rangVu && cle.startsWith(chemin + '.')) plus[cle.slice(chemin.length + 1)] = choix.valeur;
+  return { ...lu, ...plus };
+}
+// A choice without an answer yet leaves with the page.
+addEventListener('pagehide', () => {
+  for (const [chemin, e] of envoisReglages) {
+    if (e.envoi) fetch('./api/' + chemin, { method: 'POST', keepalive: true, headers: { 'X-Token': JETON, 'Content-Type': 'application/json' }, body: JSON.stringify({ ...e.parti, ...e.corps }) }).catch(() => {});
+  }
+});
 let appVersion = '';
 let dernierUpdate = null;
 let updateDismissedVer = sessionStorage.getItem('upd_dismissed') || '';
@@ -12557,20 +12593,10 @@ function majBandeauNonEnregistre() {
   if ($('#bandeau-non-enregistre')) $('#bandeau-non-enregistre').hidden = champsEnCoursEdition.size === 0;
 }
 const sectionsParDefaut = new Set();   // folded until the user decides
-// The page decides what is folded: an answer read before the last change was saved does not undo it.
-let pliageVersion = 0, pliageEnvoi = false, pliageAEnvoyer = false;
-async function garderPliage(liste) {
+function garderPliage(liste) {
   sectionsRepliees = liste;
   localStorage.setItem('sections_repliees', JSON.stringify(liste));
-  pliageVersion++;
-  pliageAEnvoyer = true;
-  if (pliageEnvoi) return;   // one at a time: the last state is the one kept
-  pliageEnvoi = true;
-  while (pliageAEnvoyer) {
-    pliageAEnvoyer = false;
-    await garderPreference('prefs', { collapsedSections: sectionsRepliees });
-  }
-  pliageEnvoi = false;
+  garderPreference('prefs', { collapsedSections: liste });
 }
 
 let formulaireEnCours = false;   // the form is being rebuilt: removing a focused field makes the browser fire its events
@@ -15448,7 +15474,7 @@ function majBarrePorteeReglages(cfg) {
 
 let configDemandee = 0;
 async function chargerConfig() {
-  const demande = ++configDemandee, pliageVu = pliageEnvoi ? -1 : pliageVersion;
+  const demande = ++configDemandee, rangVu = rangReglages;
   const scrollSnap = getScrollPanneauActif();
   const endpoint = reglagesProjet ? `config?project=${encodeURIComponent(reglagesProjet)}` : 'config';
   const cfg = await api(endpoint);
@@ -15466,13 +15492,16 @@ async function chargerConfig() {
     $('#brand-version').hidden = false;
   }
   aFfmpeg = cfg.ffmpeg;
+  ({ langue: cfg.langue } = avecChoixRecents('langue', { langue: cfg.langue }, rangVu));
+  ({ favoris: cfg.favoris } = avecChoixRecents('favoris', { favoris: cfg.favoris }, rangVu));
+  ({ id: cfg.theme } = avecChoixRecents('theme', { id: cfg.theme }, rangVu));
   if (!URL_LANG && cfg.langue) { langue = cfg.langue; localStorage.setItem('langue', langue); }
   if (Array.isArray(cfg.favoris)) {
     favorisDossiers = cfg.favoris;
     localStorage.setItem('dossiers_favoris', JSON.stringify(favorisDossiers));
   }
   if (cfg.prefs) {
-    const p = cfg.prefs;
+    const p = avecChoixRecents('prefs', cfg.prefs, rangVu);
     if (!prefsInitialisees) {
       prefsInitialisees = true;
       if (!URL_TAB && typeof p.activeTab === 'string' && ORDRE_ONGLETS.includes(p.activeTab)) {
@@ -15583,7 +15612,7 @@ async function chargerConfig() {
     if (typeof p.callsFilter === 'string' && ['all', 'errors', 'read', 'write'].includes(p.callsFilter)) {
       setFiltreAppels(p.callsFilter, false);
     }
-    if (Array.isArray(p.collapsedSections) && pliageVu === pliageVersion) {
+    if (Array.isArray(p.collapsedSections)) {
       sectionsRepliees = p.collapsedSections;
       localStorage.setItem('sections_repliees', JSON.stringify(sectionsRepliees));
     }
@@ -15868,11 +15897,10 @@ async function chargerConfig() {
       const m = obtenirMcpSeance();
       const url = (m && m.lien) ? String(m.lien) : (btn.dataset.copyUrl || '');
       const folderName = nomDossier((m && m.dossier) || '');
+      // Within the click itself: a browser refuses a copy that comes after a slow answer.
+      if (url && navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(url).catch(() => {});
       avecChargement(btn, async () => {
         const r = await api('action', { nom: 'lien', port: targetPort }).catch(e => ({ ok: false, message: e.message }));
-        if (url && navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(url).catch(() => {});
-        }
         if (r.ok) animerCopie(btn);
         toast(r.ok ? t('ui.session.link_copied_proj', { folder: folderName }) : r.message, !r.ok);
       });

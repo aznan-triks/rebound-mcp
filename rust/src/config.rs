@@ -868,7 +868,32 @@ pub fn has_nested_key(obj: &Map<String, Value>, dotted: &str) -> bool {
     cur.is_some()
 }
 
+/// Held from the reading of the settings to their writing, by any thread or program of Rebound: of two changes saved at the same time, both stay.
+/// After two seconds the save goes on without it, since a stuck program must not block the settings.
+pub fn settings_lock() -> Option<fs::File> {
+    let dir = easy_mcp_home();
+    fs::create_dir_all(&dir).ok()?;
+    let file = fs::File::create(dir.join("config.lock")).ok()?;
+    for _ in 0..200 {
+        match file.try_lock() {
+            Ok(()) => return Some(file),
+            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(fs::TryLockError::Error(_)) => return None,
+        }
+    }
+    None
+}
+
 pub fn update_project_overrides(
+    project_root: &Path,
+    updater: impl FnOnce(&mut Map<String, Value>),
+) -> Result<()> {
+    let _lock = settings_lock();
+    update_project_overrides_locked(project_root, updater)
+}
+
+/// For a caller that already holds `settings_lock()`.
+pub fn update_project_overrides_locked(
     project_root: &Path,
     updater: impl FnOnce(&mut Map<String, Value>),
 ) -> Result<()> {
@@ -1053,6 +1078,7 @@ fn default_image_max_bytes() -> u64 {
 }
 
 pub fn save_config_patch(patch: Map<String, Value>) -> Result<()> {
+    let _lock = settings_lock();
     let path = config_file();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;

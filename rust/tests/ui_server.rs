@@ -549,6 +549,33 @@ async fn ui_server_core_settings_ide_mode_and_permanent_folders() {
 }
 
 #[tokio::test]
+async fn settings_saved_at_the_same_time_are_all_kept() {
+    let home = TempDir::new("saves-home");
+    let ui = TestUiServer::start(&home.path);
+    let (rules, tray) = ("easy:rules.instructionsFile", "easy:ui.trayIcon");
+    for round in 0..12 {
+        let file = format!("RULES-{round}.md");
+        let icon = if round % 2 == 0 { "False" } else { "True" };
+        let clean = if round % 3 == 0 { "False" } else { "True" };
+        let answers = futures_util::future::join_all([
+            ui.post_json("/api/reglages", json!({ rules: file })),
+            ui.post_json("/api/reglages", json!({ tray: icon })),
+            ui.post_json("/api/reglages", json!({ "easy:autoCleanDeadRootFunnel": clean })),
+            ui.post_json("/api/prefs", json!({ "showTree": round % 2 == 0 })),
+            ui.post_json("/api/prefs", json!({ "showTerminal": round % 3 == 0 })),
+        ])
+        .await;
+        assert!(answers.iter().all(|a| a["ok"] == true), "{answers:?}");
+        let cfg = ui.get_json("/api/config").await;
+        let kept = |key: &str| cfg["champs"].as_array().unwrap_or_else(|| panic!("round {round}: {cfg}")).iter().find(|c| c["k"] == key).unwrap_or_else(|| panic!("round {round}: no {key}"))["valeur"].clone();
+        let seen = [kept(rules), kept(tray), kept("easy:autoCleanDeadRootFunnel")];
+        assert_eq!(seen, [json!(file), json!(icon), json!(clean)], "round {round}");
+        let disk: Value = serde_json::from_slice(&fs::read(home.path.join(".easy-mcp/interface.json")).unwrap()).unwrap();
+        assert_eq!((&disk["showTree"], &disk["showTerminal"]), (&json!(round % 2 == 0), &json!(round % 3 == 0)), "round {round}");
+    }
+}
+
+#[tokio::test]
 async fn undo_all_reaches_every_change_and_a_damaged_config_never_replaces_its_good_copy() {
     let srv = TestServer::start_with("undo-all", TempDir::new("undo-all-proj"), ServerOptions::default()).await;
     let ui = TestUiServer::start(&srv.home.path);

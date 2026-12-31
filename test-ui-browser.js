@@ -51,7 +51,21 @@ const freePort = () => new Promise((res, rej) => {
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // A shared build machine stalls for seconds at a time: every wait of the checks is that much longer there.
-const PATIENCE = process.env.CI ? 3 : 1;
+const PATIENCE = process.env.CI || process.env.REBOUND_QA_SLOW ? 3 : 1;
+
+// REBOUND_QA_SLOW=<number> holds each answer of the app for a random time, the same ones for the same number:
+// finds here what only a slow computer shows.
+const ANSWERS_SLOWED = seed => `(() => {
+  let s = ${Number(seed) || 1};
+  const rnd = () => { s = (s * 1103515245 + 12345) % 2147483648; return s / 2147483648; };
+  const vrai = window.fetch.bind(window);
+  window.fetch = async (...a) => {
+    const attente = String(a[0]?.url || a[0]).includes('/api/') || String(a[0]).startsWith('./api') ? (rnd() < 0.12 ? 900 : 350) * rnd() : 0;
+    const r = await vrai(...a);
+    if (attente) await new Promise(f => setTimeout(f, attente));
+    return r;
+  };
+})()`;
 
 async function waitFor(fn, timeoutMs = 15000, stepMs = 120) {
   const deadline = Date.now() + timeoutMs * PATIENCE;
@@ -269,10 +283,10 @@ const OUTILS_PAGE = `window.QA = (() => {
     },
     // Holds the next real answer of a route until the returned function is called.
     retenir: (re, si) => {
-      let lache, vu = false;
+      let lache, vu = false, repondu = false;
       const porte = new Promise(r => { lache = r; });
-      routes.unshift({ re, si: (corps, c) => !vu && (!si || si(corps, c)), fn: async (corps, c, v) => { vu = true; const r = await v(c, corps); await porte; return r; } });
-      return { lacher: async () => { lache(); await outils.pause(60); }, parti: () => outils.att(() => vu) };
+      routes.unshift({ re, si: (corps, c) => !vu && (!si || si(corps, c)), fn: async (corps, c, v) => { vu = true; const r = await v(c, corps); repondu = true; await porte; return r; } });
+      return { lacher: async () => { lache(); await outils.pause(60); }, parti: () => outils.att(() => vu), repondu: () => outils.att(() => repondu, 8000) };
     },
     // The end of an opening animation, however slow the computer is.
     pose: async el => { await outils.pause(80); return outils.att(() => !el.getAnimations().some(a => a.playState === 'running' || a.pending)); },
@@ -461,11 +475,15 @@ async function controlesDefauts({ cdp, ok, ui, mcpA, mcpB, projA, projB, nouveau
   await cas('#4b text typed right after a double click on Edit is not wiped by the second load', async () => {
     ecrire(projA, 'double.txt', 'ligne un\n');
     await page();
+    // Shown as changes from the start: followed live as text, the file would already be loaded.
+    await dans(async () => {
+      if (!estModeIdeActif()) { QA.q('#toggle-ide-mode').click(); await QA.att(() => estModeIdeActif()); }
+      modeEditeur = 'diff';
+      return true;
+    });
     await callMcpTool(mcpA.port, mcpA.token, 'write_file', { path: 'double.txt', content: 'ligne un\nligne de l agent\n' });
     return dans(async () => {
-      if (!estModeIdeActif()) { QA.q('#toggle-ide-mode').click(); await QA.att(() => estModeIdeActif()); }
       await QA.att(() => (fichiersTouches.get('double.txt')?.ops || []).length, 6000);
-      modeEditeur = 'diff';
       ouvrirFichierParChemin('double.txt');
       await QA.att(() => fichierAffiche?.chemin === 'double.txt' && !QA.q('#ide-switch-edit').hidden);
       let demandes = 0;
@@ -832,6 +850,79 @@ async function controlesDefauts({ cdp, ok, ui, mcpA, mcpB, projA, projB, nouveau
       if (vu.length < 3 || vu.join() !== voulu.join()) return { vu, voulu };
     }
     return true;
+  }));
+
+  await cas('#25e a choice made while the settings are read back stays, and two quick ones are saved in their order', async () => dans(async () => {
+    ouvrirOnglet('studio');
+    await QA.pause(200);
+    const etat = () => ({ ide: estModeIdeActif(), arbre: voirArbre, favoris: favorisDossiers.join(), sons: notifsActives });
+    const favoris = favorisDossiers.slice(), avant = etat();
+    // Read before the choice, received after it.
+    const lent = QA.retenir(/^config/), lu = chargerConfig();
+    await lent.parti();
+    QA.q('#toggle-ide-mode').click();
+    voirArbre = !voirArbre; sauverPrefs({ showTree: voirArbre });
+    notifsActives = !notifsActives; sauverPrefs({ notifSound: notifsActives });
+    favorisDossiers = [...favoris, 'C:/qa-favori']; garderPreference('favoris', { favoris: favorisDossiers });
+    const voulu = etat();
+    await QA.pause(300);   // all saved by now
+    await lent.lacher(); await lu;
+    const garde = etat();
+    // The first save is slow to leave: the second must not pass it.
+    let envois = 0;
+    QA.on(/^prefs$/, async (corps, c, vrai) => { if (++envois === 1) await QA.pause(300); return vrai(c, corps); });
+    QA.q('#toggle-ide-mode').click();
+    QA.q('#toggle-ide-mode').click();
+    await QA.pause(700);
+    const { prefs } = await api('config');
+    const dernier = { ecran: estModeIdeActif(), serveur: prefs.studioIdeMode };
+    if (estModeIdeActif() !== avant.ide) QA.q('#toggle-ide-mode').click();
+    voirArbre = avant.arbre; notifsActives = avant.sons; favorisDossiers = favoris;
+    sauverPrefs({ showTree: voirArbre, notifSound: notifsActives });
+    await garderPreference('favoris', { favoris });
+    await QA.pause(300);
+    const change = Object.keys(avant).every(k => avant[k] !== voulu[k]);
+    return (change && JSON.stringify(garde) === JSON.stringify(voulu) && dernier.serveur === dernier.ecran) || { avant, voulu, garde, dernier };
+  }));
+
+  await cas('#25f a choice still waiting to be saved leaves with the page', async () => {
+    const voulu = await dans(async () => {
+      QA.on(/^prefs$/, () => new Promise(() => {}));   // the first save is still on its way when the page goes
+      voirArbre = !voirArbre; sauverPrefs({ showTree: voirArbre });
+      voirTerminal = !voirTerminal; sauverPrefs({ showTerminal: voirTerminal });
+      return voirTerminal;
+    });
+    await page();
+    return dans(async v => {
+      const debut = performance.now(), arrive = await QA.att(async () => (await api('config')).prefs.showTerminal === v, 3000);
+      const vu = { arrive, ms: Math.round(performance.now() - debut), voulu: v, serveur: (await api('config')).prefs };
+      sauverPrefs({ showTree: true, showTerminal: true });
+      await QA.pause(200);
+      return vu.arrive || vu;
+    }, voulu);
+  });
+
+  await cas('#22b in the browser panel, the answer to a first choice never undoes the second one', async () => dans(async () => {
+    ouvrirOnglet('integrer');
+    await QA.att(() => document.querySelectorAll('#integrer-blocs .integrer-cat-btn').length > 1, 6000);
+    document.querySelectorAll('#integrer-blocs .integrer-cat-btn')[1].click();
+    const bouton = v => QA.q('#integrer-blocs [data-turns-preset="' + v + '"]');
+    const pret = await QA.att(() => bouton(50) && !bouton(50).disabled, 8000);
+    const choisi = () => document.querySelector('#integrer-blocs [data-turns-preset][aria-pressed="true"]')?.dataset.turnsPreset;
+    const reglage = corps => corps?.nom === 'aistudio-prefs';
+    // The first answer comes back after the second click; the second save is held meanwhile.
+    const premier = QA.retenir(/^action$/, reglage);
+    bouton(50).click();
+    await premier.repondu();
+    const second = QA.retenir(/^action$/, reglage);
+    bouton(0).click();
+    await premier.lacher();
+    await QA.pause(150);
+    const pendant = choisi();
+    await second.parti(); await second.lacher();
+    await QA.pause(300);
+    const vu = { pret: !!pret, pendant, fin: choisi(), serveur: (await api('aistudio/status')).bridgeSettings.maxConsecutiveTurns };
+    return (vu.pret && vu.pendant === '0' && vu.fin === '0' && vu.serveur === 0) || vu;
   }));
 
   await cas('#25c sections folded by default stay folded, and drawing the page saves nothing', async () => dans(async () => {
@@ -1370,6 +1461,7 @@ async function controlesDefauts({ cdp, ok, ui, mcpA, mcpB, projA, projB, nouveau
     await cdp.send('Runtime.enable');
     await cdp.send('Page.enable');
     await cdp.send('Network.enable');
+    if (process.env.REBOUND_QA_SLOW) await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: ANSWERS_SLOWED(process.env.REBOUND_QA_SLOW) });
     // Force prefers-reduced-motion: no-preference so headless Windows Server / macOS CI runners
     // (which inherit OS reduced-motion defaults) still exercise live Studio typing animations.
     await cdp.send('Emulation.setEmulatedMedia', {
@@ -2623,14 +2715,14 @@ async function controlesDefauts({ cdp, ok, ui, mcpA, mcpB, projA, projB, nouveau
       // Waits for the content itself: slow CI runners need more than a fixed delay.
       const open = async (chemin, pret) => {
         await afficherFichierEditeur({ chemin, existe: true, avant: null, apres: null, outil: 'read_file', etat: 'r' }, false);
-        for (let i = 0; i < 80 && !pret(); i++) await new Promise(r => setTimeout(r, 100));
+        for (let i = 0; i < ${80 * PATIENCE} && !pret(); i++) await new Promise(r => setTimeout(r, 100));
       };
       document.querySelector('[data-onglet="studio"]')?.click();
       await open('pic.png', () => document.querySelector('#ed-code img')?.naturalWidth > 0);
       const imageWidth = document.querySelector('#ed-code img')?.naturalWidth || 0;
       await open('big.rs', () => document.querySelector('#ed-code').textContent.includes('big'));
       const text = document.querySelector('#ed-code').textContent;
-      return { imageWidth, rustShown: text.includes('big'), start: text.slice(0, 120) };
+      return { imageWidth, rustShown: text.includes('big'), start: text.slice(0, 120), shown: fichierAffiche?.chemin || '', empty: !document.querySelector('#ed-vide').hidden, edit: estModeIdeActif() };
     })()`);
     ok('6b3. Editor renders an image and a large Rust file', viewer.imageWidth > 0 && viewer.rustShown, JSON.stringify(viewer));
 

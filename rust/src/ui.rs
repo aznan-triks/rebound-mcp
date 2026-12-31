@@ -175,18 +175,16 @@ impl UiState {
         if patch.is_empty() {
             return Ok(());
         }
-        let obj = {
-            let mut w = self.prefs.write().unwrap();
-            for (k, v) in patch {
-                if v.is_null() {
-                    w.remove(&k);
-                } else {
-                    w.insert(k, v);
-                }
+        // Written before the lock is given back: of two saves at the same time, the last one is the one on disk.
+        let mut w = self.prefs.write().unwrap();
+        for (k, v) in patch {
+            if v.is_null() {
+                w.remove(&k);
+            } else {
+                w.insert(k, v);
             }
-            w.clone()
-        };
-        write_atomic(&Self::ui_prefs_path(), &serde_json::to_vec_pretty(&Value::Object(obj))?, false)
+        }
+        write_atomic(&Self::ui_prefs_path(), &serde_json::to_vec_pretty(&*w)?, false)
     }
 
     fn current_lang(&self) -> String {
@@ -2562,6 +2560,7 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
         if !valid {
             return Json(json!({ "ok": false, "erreurs": ["Unknown preset"] })).into_response();
         }
+        let lock = crate::config::settings_lock();
         let mut g = load_json_object(&config_file());
         match preset {
             "audit" => {
@@ -2599,6 +2598,7 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
             }
             crate::config::invalidate_config_caches();
         }
+        drop(lock);
         sync_live_project_settings(state, None).await;
         return Json(json!({
             "ok": true,
@@ -2608,6 +2608,7 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
         .into_response();
     }
 
+    let lock = crate::config::settings_lock();
     let mut easy = load_json_object(&config_file());
     let mut proj_patch_entries: Vec<(String, Value)> = Vec::new();
     let bac_path = crate::config::sandbox_config_file();
@@ -2936,7 +2937,7 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
 
     if touched_easy {
         if let Some(ref proj_p) = project_path {
-            if let Err(e) = crate::config::update_project_overrides(proj_p, |m| {
+            if let Err(e) = crate::config::update_project_overrides_locked(proj_p, |m| {
                 for (rk, rv) in proj_patch_entries {
                     crate::config::set_nested_value(m, &rk, rv);
                 }
@@ -2971,6 +2972,7 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
             }
         }
     }
+    drop(lock);
     if live_sync_needed {
         sync_live_project_settings(state, project_path.as_deref()).await;
     }

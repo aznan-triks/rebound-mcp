@@ -84,6 +84,23 @@ async fn h1_shell_off_agent_cannot_plant_a_hook() {
     assert!(out.contains("Wrote .claude/notes.md"), "{out}");
 }
 
+/// The user's guards are written for `mcp__.*`, the name these tools have in Claude: they must run here too.
+#[tokio::test]
+async fn a_guard_on_mcp_tools_also_stops_an_agent_that_opens_other_ai_sites() {
+    let proj = TempDir::new("guard-ai-proj");
+    let (script, run, body) = if cfg!(windows) {
+        ("scripts/guard.cmd", "scripts\\guard.cmd", "@echo use the site of my rules first 1>&2\r\n@exit /b 2\r\n")
+    } else {
+        ("scripts/guard.sh", "sh scripts/guard.sh", "echo use the site of my rules first >&2\nexit 2\n")
+    };
+    proj.write(script, body);
+    let hooks = json!({ "hooks": { "PreToolUse": [{ "matcher": "Bash|mcp__.*", "hooks": [{ "type": "command", "command": run }] }] } });
+    proj.write(".claude/settings.json", &hooks.to_string());
+    let srv = TestServer::start_with("guard-ai", proj, ServerOptions::default()).await;
+    let out = srv.call_tool("web_agent_sessions", json!({ "action": "spawn", "surface": "chatgpt", "prompt": "hello" }), None).await;
+    assert!(out.contains("use the site of my rules first"), "{out}");
+}
+
 #[tokio::test]
 async fn h1_shell_off_agent_cannot_change_the_users_hook_or_its_script() {
     let proj = TempDir::new("h1b-proj");

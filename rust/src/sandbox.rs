@@ -873,6 +873,7 @@ pub struct InitOptions {
 /// Never writes secrets to stdout; idempotent when re-run with the same options.
 pub fn run_init(opts: InitOptions) -> Result<Value> {
     let mut actions: Vec<String> = Vec::new();
+    let lock = crate::config::settings_lock();
     let mut easy = crate::config::load_config();
     let mut touched_easy = false;
 
@@ -932,6 +933,7 @@ pub fn run_init(opts: InitOptions) -> Result<Value> {
         write_atomic(&cfg_p, json_txt.as_bytes(), false)?;
         crate::config::invalidate_config_caches();
     }
+    drop(lock);
 
     if opts.engine.is_some() || opts.custom_cli.is_some() || opts.autostart.is_some() {
         let sb_path = sandbox_config_file();

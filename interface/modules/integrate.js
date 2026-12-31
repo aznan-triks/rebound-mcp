@@ -310,8 +310,14 @@ export async function rendrePanneauIntegrer(ctx) {
     const wrap = Object.assign(document.createElement('div'), { className: 'integrer-stack ais-flow' });
     let lastStatus = null;
     // Every action answers: a refused or lost one is said, and the controls go back to what is really saved.
+    // Settings leave one at a time, in the order of the clicks; until the last one is answered, the controls keep what the user chose.
+    let reglagesDemandes = 0, reglagesFinis = 0, fileReglages = Promise.resolve();
     const agir = async corps => {
-      const r = await api('action', corps).catch(e => ({ ok: false, error: e.message }));
+      const demander = () => api('action', corps).catch(e => ({ ok: false, error: e.message }));
+      const reglage = corps.nom === 'aistudio-prefs';
+      if (reglage) { reglagesDemandes++; fileReglages = fileReglages.then(demander); }
+      const r = await (reglage ? fileReglages : demander());
+      if (reglage) reglagesFinis++;
       const rate = !r || r.ok === false;
       paintStatus((r && r.status) || (rate ? lastStatus : null), rate);
       if (!rate) return r;
@@ -740,7 +746,8 @@ export async function rendrePanneauIntegrer(ctx) {
       if (!st) return;
       lastStatus = st;
       for (const el of reglagesPont) el.disabled = false;
-      syncBrowserSelect(st, force); renderBrowserDiag(st); renderAttachedTabs(st);
+      if (reglagesDemandes === reglagesFinis) { syncBrowserSelect(st, force); renderBrowserDiag(st); }
+      renderAttachedTabs(st);
       if (st.connected) {
         const tel = st.telemetry || {};
         const used = Number(tel.totalTokens || 0);
@@ -781,7 +788,10 @@ export async function rendrePanneauIntegrer(ctx) {
       dErr.textContent = st.error || ''; dErr.hidden = !st.error;
     };
     const refreshDirect = async () => {
-      try { paintStatus(await api('aistudio/status')); }
+      try {
+        const vu = reglagesDemandes, st = await api('aistudio/status');
+        if (vu === reglagesDemandes) paintStatus(st);   // otherwise the answer to that change paints a newer one
+      }
       catch (e) { dState.textContent = t('ui.integrate.aistudio_status_idle'); dErr.textContent = e.message; dErr.hidden = false; }
     };
     const savePrefsOnly = () => agir({ nom: 'aistudio-prefs', browser: bSel.value || 'auto', persistent: !!pCb.checked, autoApproveCdpPrompt: !!aaCb.checked, autoLinkBrowsers: currentAutoLink });

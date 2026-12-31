@@ -267,6 +267,18 @@ pub fn matcher_matches_tool(matcher: &str, tool_name: &str) -> bool {
         .any(|tok| tok == "*" || tok.eq_ignore_ascii_case(tool_name))
 }
 
+/// The name under which a hook listens to this tool. A tool with no built-in twin (`web_agent_sessions`) also goes by the name
+/// that Claude gives to the tools of a server, so a hook on `mcp__.*` guards it too.
+fn heard_as(matcher: &str, tool_name: &str) -> Option<String> {
+    let served = format!("mcp__rebound__{tool_name}");
+    let own = tool_name.starts_with(|c: char| c.is_ascii_lowercase()) && !tool_name.starts_with("mcp__");
+    if matcher_matches_tool(matcher, tool_name) {
+        Some(tool_name.to_string())
+    } else {
+        (own && matcher_matches_tool(matcher, &served)).then_some(served)
+    }
+}
+
 fn map_event_key(key: &str) -> Option<HookEvent> {
     match key.trim().to_ascii_lowercase().as_str() {
         "sessionstart" | "session_start" | "startup" => Some(HookEvent::SessionStart),
@@ -907,7 +919,7 @@ pub async fn run_pre_tool_hooks(
 ) -> Result<String> {
     let hooks: Vec<DiscoveredHook> = discover_hooks_for_project(project_root, rules)
         .into_iter()
-        .filter(|h| h.event == HookEvent::PreToolUse && matcher_matches_tool(&h.matcher, tool_name))
+        .filter(|h| h.event == HookEvent::PreToolUse && heard_as(&h.matcher, tool_name).is_some())
         .collect();
     let (hooks, changed) = refuse_changed_hooks(hooks, project_root);
     if let Some(h) = changed.first() {
@@ -921,7 +933,7 @@ pub async fn run_pre_tool_hooks(
     for h in &hooks {
         let note = run_single_pre_hook(
             h,
-            tool_name,
+            &heard_as(&h.matcher, tool_name).unwrap_or_else(|| tool_name.to_string()),
             &tool_input,
             project_root,
             session_id,
@@ -1030,7 +1042,7 @@ pub async fn run_post_tool_hooks(
 ) -> String {
     let hooks: Vec<DiscoveredHook> = discover_hooks_for_project(project_root, rules)
         .into_iter()
-        .filter(|h| h.event == HookEvent::PostToolUse && matcher_matches_tool(&h.matcher, tool_name))
+        .filter(|h| h.event == HookEvent::PostToolUse && heard_as(&h.matcher, tool_name).is_some())
         .collect();
     let (hooks, changed) = refuse_changed_hooks(hooks, project_root);
     let mut notes: Vec<String> = changed.iter().map(changed_hook_message).collect();
@@ -1041,7 +1053,7 @@ pub async fn run_post_tool_hooks(
     for h in &hooks {
         let note = run_single_post_hook(
             h,
-            tool_name,
+            &heard_as(&h.matcher, tool_name).unwrap_or_else(|| tool_name.to_string()),
             &tool_input,
             tool_response,
             project_root,
@@ -1739,6 +1751,17 @@ mod tests {
         assert!(!matcher_matches_tool("Edit|Write|NotebookEdit", "Read"));
         assert!(matcher_matches_tool("Read|Bash|mcp__.*", "mcp__demo__ping"));
         assert!(!matcher_matches_tool("Read|Bash|mcp__.*", "Write"));
+    }
+
+    #[test]
+    fn a_hook_on_mcp_tools_also_hears_the_tools_of_rebound() {
+        let mcp = "Read|Bash|mcp__.*";
+        assert_eq!(heard_as(mcp, "web_agent_sessions").as_deref(), Some("mcp__rebound__web_agent_sessions"));
+        assert_eq!(heard_as("web_agent_sessions", "web_agent_sessions").as_deref(), Some("web_agent_sessions"));
+        assert_eq!(heard_as(mcp, "mcp__demo__ping").as_deref(), Some("mcp__demo__ping"));
+        assert_eq!(heard_as(mcp, "Bash").as_deref(), Some("Bash"));
+        assert_eq!(heard_as(mcp, "Write"), None);
+        assert_eq!(heard_as("Edit|Write", "browser_upload"), None);
     }
 
     #[test]
