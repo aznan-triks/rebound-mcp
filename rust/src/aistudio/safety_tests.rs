@@ -907,3 +907,38 @@ async fn a_link_opens_to_its_app_only_and_never_outlives_it_for_long() {
     tokio::time::timeout(Duration::from_secs(4), link).await.expect("held for ever").unwrap().unwrap();
     assert!(!file.exists());
 }
+
+/// A browser window that closes while a script looks through it: reading the next control fails for ever.
+#[cfg(target_os = "windows")]
+#[test]
+fn a_window_that_closes_during_the_scan_never_holds_the_script() {
+    let fake = r#"Add-Type -TypeDefinition 'using System;
+public class FakeInfo { public int ProcessId = System.Diagnostics.Process.GetCurrentProcess().Id; public int NativeWindowHandle = 0;
+  public object ControlType = "Pane"; public string ClassName = "View"; public string Name = ""; public string AutomationId = ""; public bool IsEnabled = true; }
+public class FakeNode { public FakeInfo Current = new FakeInfo(); public object[] FindAll(object scope, object what) { return new object[] { new FakeNode() }; } }
+public class GoneNode { public FakeInfo Current { get { throw new Exception("the control is gone"); } } }
+public class FakeWalker { int n; public object GetFirstChild(object from) { return ++n % 3 == 0 ? (object)new GoneNode() : new FakeNode(); }
+  public object GetParent(object n) { return null; }
+  public object GetNextSibling(object n) { throw new Exception("the window is gone"); } }';"#;
+    // Each one goes on to its own end: the approver used to stop at the first control that vanished, and the
+    // question of the browser stayed without an answer.
+    let scripts = [
+        (build_windows_hide_banner_script_with_timeout("chrome", None, 1), "NO_BANNER:1"),
+        (build_windows_cdp_approver_script("chrome").replace("AddSeconds(20)", "AddSeconds(2)"), "TIMEOUT:1:tries=0"),
+    ];
+    for (script, last_word) in scripts {
+        let mut faked = script
+            .replace("[System.Windows.Automation.TreeWalker]::ControlViewWalker", "New-Object FakeWalker")
+            .replace("[System.Windows.Automation.AutomationElement]::RootElement", "New-Object FakeNode");
+        assert_eq!(faked.matches("New-Object Fake").count(), 2, "the script reads the screen another way: adapt this test");
+        let at = faked.find("$procCache=@{}").expect("the script has changed: adapt this test");
+        faked.insert_str(at, "$reProc='.';");
+        let said = windows_cdp::run_hidden_powershell(&format!("{fake}{faked}"), Duration::from_secs(20));
+        assert_eq!(said.as_deref().map(str::trim).ok(), Some(last_word), "{said:?}");
+    }
+    let begun = Instant::now();
+    assert!(windows_cdp::run_hidden_powershell("while($true){}", Duration::from_secs(2)).is_err());
+    assert!(begun.elapsed() < Duration::from_secs(8));
+    let long = windows_cdp::run_hidden_powershell("[Console]::Out.Write('x' * 300000)", Duration::from_secs(20)).unwrap();
+    assert_eq!(long.len(), 300_000);
+}

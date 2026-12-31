@@ -16355,21 +16355,24 @@ async function chargerConfig() {
       if (!draft) {
         const r = await api('scene-file' + mcpQuery(`path=${encodeURIComponent(e.chemin)}&raw=1`)).catch(() => null);
         if (fichierAffiche !== e) return true;
-        if (!r || !r.ok || typeof r.texte !== 'string') {
+        draft = ideDrafts.get(e.chemin);   // loaded twice: the first answer may already hold what was typed since
+        if (!draft && (!r || !r.ok || typeof r.texte !== 'string')) {
           wrap.hidden = true;
           ed.hidden = false;
           toast(t('ui.studio.ide_too_large'), true);
           majModeIdeUI();
           return false;
         }
-        draft = {
-          baseText: r.texte,
-          baseHash: r.hash || '',
-          text: r.texte,
-          dirty: false,
-          conflict: false,
-        };
-        ideDrafts.set(e.chemin, draft);
+        if (!draft) {
+          draft = {
+            baseText: r.texte,
+            baseHash: r.hash || '',
+            text: r.texte,
+            dirty: false,
+            conflict: false,
+          };
+          ideDrafts.set(e.chemin, draft);
+        }
       }
       ed.hidden = true;
       wrap.hidden = false;

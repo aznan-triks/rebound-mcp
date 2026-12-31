@@ -9,25 +9,27 @@ All notable changes to this project are documented in this file.
 
 **Plain** :
 - Rebound only answers the "Allow remote debugging?" question of the browser it is connecting to, never another one's.
+- **Stopping a command stops all of it**: its next part could still run now and then on Windows, after a time limit or a **Stop**.
 
 **Technical** :
 - `rust/src/aistudio/windows_cdp.rs`: the approver always filters on the target process, and brings the prompt in front only when the user is at rest.
+- `rust/src/platform.rs`: `kill_process_tree()` ends parents first; `taskkill /T` ended the current child first, and the shell went on with `& next`.
 
 ### Fixed
 
 **Plain** :
 - **Chrome and Brave ask "Allow remote debugging?" once, no longer at every restart or update of Rebound**: a small helper keeps the approved connection for 10 minutes at most while Rebound is away. **Disconnect** closes it at once.
 - **The browser no longer jumps in front of what you are doing** when it asks, or when an agent opens a tab or a page: your window comes back. Automatic connections wait for a quiet moment and leave a second browser started by a tool alone.
-- **Settings sections stay the way you left them**: opening one during a save no longer closes it, each is remembered on its own, and the advanced ones no longer open by themselves.
-- **A blocked name no longer blocks a whole project** stored below a folder of that name; a read-only file can be named by its full path. The public source has all its test files again.
+- **What you type and open stays**: text typed right after opening a file in the Studio editor is no longer wiped by a slow second load. Settings sections keep the state you gave them. A blocked name no longer blocks a project stored below a folder of that name.
+- **Rebound no longer slows the computer down after hours of use**: a script that watches the browser's banner could run for ever, one processor core and several GB of memory with it.
 
 **Technical** :
 - `rust/src/aistudio/browser_link.rs`: the hidden command `browser-link` owns the WebSocket to a prompted browser and relays it to one app at a time over loopback (random token, `Origin` refused); a close frame ends it.
 - `rust/src/aistudio.rs`: `choose_background_prompt()` decides whether the watcher may ask; `Target.createTarget` gets `background: true` unless the user clicked. `rust/src/focus_guard.rs` gives the front window back (Windows only).
+- `rust/src/aistudio/windows_cdp.rs`: a window closed during the scan ends the list (`First-Node`, `Next-Node`) and the approver goes on; `run_hidden_powershell()` has a time limit.
 - `rust/src/security.rs`: `matches_rule_pattern()` ignores a match that comes only from the folders above the project (`root_above()`), except for full paths.
-- `interface/app.js`: `garderPliage()` saves the folded sections one write at a time; `chargerConfig()` ignores a list read before the last change was saved; drawing the form saves nothing (`sectionsParDefaut`).
-- `rust/tests/repo_guards.rs`: `every_rust_file_is_published`; `.github/workflows/ci.yml`: a run goes to its end and shows every failure.
-- `test-ui-browser.js`, `rust/tests/web_agent_extension.rs`: checks wait for the page and for the end of animations; macOS settings folder.
+- `interface/app.js`: `garderPliage()` saves the folded sections one write at a time; `chargerConfig()` ignores a list read before the last change was saved; drawing the form saves nothing (`sectionsParDefaut`); `syncIdePourFichier()` keeps the draft of the first answer when a file is loaded twice.
+- Tests: `every_rust_file_is_published` (the public source has all its test files again), a CI run shows every failure, page checks wait for the page.
 
 ## [3.65.0] - 2026-12-31 -- A Full Check-up: Nothing Lost in Silence, Nothing Sent to the Wrong Place
 

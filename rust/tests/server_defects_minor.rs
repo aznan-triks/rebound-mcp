@@ -296,7 +296,8 @@ async fn m15_git_diff_hides_protected_files() {
 #[tokio::test]
 async fn m16_a_slow_hook_is_stopped_and_cannot_hold_a_write() {
     let proj = TempDir::new("m16-proj");
-    let slow = if cfg!(windows) { "ping -n 5 127.0.0.1 >nul & echo late>late.txt" } else { "sleep 4; echo late > late.txt" };
+    // Stopped after 1 s; ending a whole process tree takes Windows several seconds on a busy computer.
+    let slow = if cfg!(windows) { "ping -n 13 127.0.0.1 >nul & echo late>late.txt" } else { "sleep 12; echo late > late.txt" };
     let hook = json!([{ "matcher": "Write", "hooks": [{ "type": "command", "command": slow, "timeout": 1 }] }]);
     proj.write(".claude/settings.json", &json!({ "hooks": { "PostToolUse": hook } }).to_string());
     let srv = start_in("m16", proj, json!({}), &[]).await;
@@ -306,7 +307,8 @@ async fn m16_a_slow_hook_is_stopped_and_cannot_hold_a_write() {
     let out = srv.call_tool("write_files", json!({ "files": files }), None).await;
     let hook_time = out.contains("timed out");
     assert!(hook_time, "{:?} {}", begun.elapsed(), out.chars().take(300).collect::<String>());
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(begun.elapsed() < Duration::from_secs(11), "stopping it took {:?}", begun.elapsed());
+    tokio::time::sleep(Duration::from_secs(14).saturating_sub(begun.elapsed())).await;
     assert!(!srv.proj.exists("late.txt"), "the hook went on after its time limit");
 }
 

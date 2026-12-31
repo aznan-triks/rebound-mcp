@@ -49,6 +49,9 @@ pub fn build_windows_cdp_approver_script_for_pid(browser_hint: &str, target_pid:
             "$btnType=[System.Windows.Automation.ControlType]::Button;",
             "$walker=[System.Windows.Automation.TreeWalker]::ControlViewWalker;",
             "$procCache=@{{}};",
+            // A window that closes meanwhile makes these calls throw: that is the end of its list, not of the script.
+            "function First-Node($n){{try{{return $walker.GetFirstChild($n)}}catch{{return $null}}}};",
+            "function Next-Node($n){{try{{return $walker.GetNextSibling($n)}}catch{{return $null}}}};",
             "$deadline=[DateTime]::UtcNow.AddSeconds(20);",
             "$lastWins=0;$attempts=0;$scanPass=0;$lastPn='';$lastBtn='';$script:prevFg=[IntPtr]::Zero;$script:restoredHwnd=[IntPtr]::Zero;$script:wasIconic=$false;$script:win32Ready=$false;",
             "function Ensure-Win32(){{",
@@ -125,13 +128,14 @@ pub fn build_windows_cdp_approver_script_for_pid(browser_hint: &str, target_pid:
             "    $cls=$el.Current.ClassName;",
             "    if($cls -match $reSkipCls){{continue}};",
             "    if($ct -eq $btnType){{[void]$res.Add($el)}};",
-            "    $ch=$walker.GetFirstChild($el);",
-            "    while($ch -ne $null){{$st.Push(@($ch,($d+1)));$ch=$walker.GetNextSibling($ch)}};",
+            "    $ch=First-Node $el;",
+            "    while($ch -ne $null){{$st.Push(@($ch,($d+1)));$ch=Next-Node $ch}};",
             "  }}",
             "  return $res;",
             "}}",
             "try{{",
             "while([DateTime]::UtcNow -lt $deadline){{",
+            "  try{{",
             "  $scanPass++;",
             "  $wins=$root.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition);",
             "  $lastWins=0;$foundModal=$false;",
@@ -159,8 +163,8 @@ pub fn build_windows_cdp_approver_script_for_pid(browser_hint: &str, target_pid:
             "      if($cls -match $reSkipCls){{continue}};",
             "      $nm=$el.Current.Name;",
             "      if(($nm -match $reTitle) -or (($ct -eq $btnType) -and ($nm -match $reOff))){{[void]$anchors.Add($el)}};",
-            "      $ch=$walker.GetFirstChild($el);",
-            "      while($ch -ne $null){{$st.Push(@($ch,($d+1)));$ch=$walker.GetNextSibling($ch)}};",
+            "      $ch=First-Node $el;",
+            "      while($ch -ne $null){{$st.Push(@($ch,($d+1)));$ch=Next-Node $ch}};",
             "    }}",
             "    }}",
             "    foreach($anchor in $anchors){{",
@@ -219,6 +223,7 @@ pub fn build_windows_cdp_approver_script_for_pid(browser_hint: &str, target_pid:
             "    Restore-PrevWindow;",
             "    Write-Output ('APPROVED:'+$lastPn+':'+$lastBtn+':tries='+$attempts); exit 0;",
             "  }}",
+            "  }}catch{{}};",   // one look lost, the next one comes right after
             "  Start-Sleep -Milliseconds 180;",
             "}}",
             "Write-Output ('TIMEOUT:'+$lastWins+':tries='+$attempts);",
@@ -390,6 +395,9 @@ pub fn build_windows_hide_banner_script_with_timeout(
             "$btnType=[System.Windows.Automation.ControlType]::Button;",
             "$walker=[System.Windows.Automation.TreeWalker]::ControlViewWalker;",
             "$procCache=@{{}};",
+            // A window that closes meanwhile makes these calls throw: that is the end of its list, not of the script.
+            "function First-Node($n){{try{{return $walker.GetFirstChild($n)}}catch{{return $null}}}};",
+            "function Next-Node($n){{try{{return $walker.GetNextSibling($n)}}catch{{return $null}}}};",
             "$deadline=[DateTime]::UtcNow.AddSeconds({secs});",
             "$dismissed=0;$lastWins=0;$scanPass=0;$lastPn='';$lastBtn='';$script:win32Ready=$false;",
             "function Ensure-Win32(){{",
@@ -426,8 +434,8 @@ pub fn build_windows_hide_banner_script_with_timeout(
             "    if($ct -eq $docType){{continue}};",
             "    $nm=$el.Current.Name;",
             "    if($nm){{[void]$sb.Append(' ');[void]$sb.Append($nm)}};",
-            "    $ch=$walker.GetFirstChild($el);",
-            "    while($ch -ne $null){{$st.Push(@($ch,($d+1)));$ch=$walker.GetNextSibling($ch)}};",
+            "    $ch=First-Node $el;",
+            "    while($ch -ne $null){{$st.Push(@($ch,($d+1)));$ch=Next-Node $ch}};",
             "  }}",
             "  return $sb.ToString();",
             "}}",
@@ -446,8 +454,8 @@ pub fn build_windows_hide_banner_script_with_timeout(
             "        return $el;",
             "      }}",
             "    }}",
-            "    $ch=$walker.GetFirstChild($el);",
-            "    while($ch -ne $null){{$st.Push(@($ch,($d+1)));$ch=$walker.GetNextSibling($ch)}};",
+            "    $ch=First-Node $el;",
+            "    while($ch -ne $null){{$st.Push(@($ch,($d+1)));$ch=Next-Node $ch}};",
             "  }}",
             "  return $null;",
             "}}",
@@ -490,8 +498,8 @@ pub fn build_windows_hide_banner_script_with_timeout(
             "        }}",
             "        continue;",
             "      }}",
-            "      $ch=$walker.GetFirstChild($el);",
-            "      while($ch -ne $null){{$st.Push(@($ch,($d+1)));$ch=$walker.GetNextSibling($ch)}};",
+            "      $ch=First-Node $el;",
+            "      while($ch -ne $null){{$st.Push(@($ch,($d+1)));$ch=Next-Node $ch}};",
             "    }}",
             "  }}",
             "  if($dismissed -gt 0 -and $hitThisPass -eq 0){{Write-Output ('DISMISSED:'+$lastPn+':'+$lastBtn+':bars='+$dismissed);exit 0}};",
@@ -523,6 +531,40 @@ impl Drop for BannerInFlightGuard {
     }
 }
 
+/// Runs a script out of sight and gives what it wrote; one that lasts longer than `limit` is stopped.
+#[cfg(target_os = "windows")]
+pub(super) fn run_hidden_powershell(script: &str, limit: Duration) -> Result<String> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut child = StdCommand::new(windows_powershell_exe())
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Sta", "-EncodedCommand"])
+        .arg(base64_encode(&utf16))
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // Read as it comes: a script that fills the pipe would wait for a reader until the limit.
+    let mut pipe = child.stdout.take().context("no output")?;
+    let reader = std::thread::spawn(move || {
+        let mut said = Vec::new();
+        let _ = pipe.read_to_end(&mut said);
+        said
+    });
+    let until = Instant::now() + limit;
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("stopped after {} s", limit.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let said = reader.join().unwrap_or_default();
+    Ok(String::from_utf8_lossy(&said).into_owned())
+}
+
 #[cfg(target_os = "windows")]
 fn spawn_cdp_banner_dismisser_inner(
     browser_hint: &str,
@@ -530,9 +572,7 @@ fn spawn_cdp_banner_dismisser_inner(
     wait_secs: u64,
     min_interval_secs: u64,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    use std::os::windows::process::CommandExt;
     use std::sync::atomic::Ordering;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -554,34 +594,16 @@ fn spawn_cdp_banner_dismisser_inner(
 
     let hint_owned = browser_hint.to_string();
     let script = build_windows_hide_banner_script_with_timeout(browser_hint, target_pid, wait_secs);
-    let mut utf16 = Vec::with_capacity(script.len() * 2);
-    for u in script.encode_utf16() {
-        utf16.extend_from_slice(&u.to_le_bytes());
-    }
-    let encoded = base64_encode(&utf16);
     Some(tokio::task::spawn_blocking(move || {
         let _guard = BannerInFlightGuard;
-        let out = match StdCommand::new(windows_powershell_exe())
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Sta",
-                "-EncodedCommand",
-                &encoded,
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .output()
-        {
-            Ok(o) => o,
+        // The script ends by itself; a browser that does not answer must not keep it for ever.
+        let txt = match run_hidden_powershell(&script, Duration::from_secs(wait_secs + 20)) {
+            Ok(txt) => txt.trim().to_string(),
             Err(e) => {
-                crate::debug_log::warn("aistudio.banner", format!("[{hint_owned}] spawn failed: {e}"));
+                crate::debug_log::warn("aistudio.banner", format!("[{hint_owned}] {e}"));
                 return;
             }
         };
-        let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if !txt.is_empty() && !txt.starts_with("NO_BANNER:") {
             crate::debug_log::info("aistudio.banner", format!("[{hint_owned}] {txt}"));
         }
@@ -748,35 +770,10 @@ pub fn enrich_endpoints_with_windows(endpoints: &mut [CdpEndpoint], windows: &[O
 #[cfg(target_os = "windows")]
 #[allow(dead_code)]
 pub fn discover_open_browser_windows(endpoints: &[CdpEndpoint]) -> Vec<OpenBrowserWindow> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let script = build_windows_list_browsers_script();
-    let mut utf16 = Vec::with_capacity(script.len() * 2);
-    for u in script.encode_utf16() {
-        utf16.extend_from_slice(&u.to_le_bytes());
+    match run_hidden_powershell(&build_windows_list_browsers_script(), Duration::from_secs(20)) {
+        Ok(text) => parse_windows_browser_probe_output(&text, endpoints),
+        Err(_) => Vec::new(),
     }
-    let encoded = base64_encode(&utf16);
-    let Ok(out) = StdCommand::new(windows_powershell_exe())
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Sta",
-            "-EncodedCommand",
-            &encoded,
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    parse_windows_browser_probe_output(&text, endpoints)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -857,29 +854,8 @@ pub fn build_windows_focus_browser_script(hwnd: Option<u64>, pid: Option<u32>, b
 
 #[cfg(target_os = "windows")]
 pub fn focus_browser_window_blocking(hwnd: Option<u64>, pid: Option<u32>, browser_hint: &str) -> Result<Value> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let script = build_windows_focus_browser_script(hwnd, pid, browser_hint);
-    let mut utf16 = Vec::with_capacity(script.len() * 2);
-    for u in script.encode_utf16() {
-        utf16.extend_from_slice(&u.to_le_bytes());
-    }
-    let encoded = base64_encode(&utf16);
-    let out = StdCommand::new(windows_powershell_exe())
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Sta",
-            "-EncodedCommand",
-            &encoded,
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .output()
-        .context("Failed to focus browser window")?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = run_hidden_powershell(&script, Duration::from_secs(20)).context("Failed to focus browser window")?;
     for line in stdout.lines() {
         if let Some(rest) = line.trim().strip_prefix("FOCUSED\t") {
             let parts: Vec<&str> = rest.splitn(2, '\t').collect();

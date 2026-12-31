@@ -458,6 +458,30 @@ async function controlesDefauts({ cdp, ok, ui, mcpA, mcpB, projA, projB, nouveau
     return (propre.includes('ligne de l agent') && propre.includes('frappe') && conflit.barre && conflit.texte === 'ma version\n' && disque === 'seconde version de l agent\n') || { propre, conflit, disque };
   });
 
+  await cas('#4b text typed right after a double click on Edit is not wiped by the second load', async () => {
+    ecrire(projA, 'double.txt', 'ligne un\n');
+    await page();
+    await callMcpTool(mcpA.port, mcpA.token, 'write_file', { path: 'double.txt', content: 'ligne un\nligne de l agent\n' });
+    return dans(async () => {
+      if (!estModeIdeActif()) { QA.q('#toggle-ide-mode').click(); await QA.att(() => estModeIdeActif()); }
+      await QA.att(() => (fichiersTouches.get('double.txt')?.ops || []).length, 6000);
+      modeEditeur = 'diff';
+      ouvrirFichierParChemin('double.txt');
+      await QA.att(() => fichierAffiche?.chemin === 'double.txt' && !QA.q('#ide-switch-edit').hidden);
+      let demandes = 0;
+      const lent = QA.retenir(/^scene-file.*raw=1/, () => ++demandes === 2);
+      QA.q('#ide-switch-edit').click();
+      QA.q('#ide-switch-edit').click();
+      const ouvert = await QA.att(() => ideDrafts.get('double.txt') && !QA.q('#ide-editor-wrap').hidden);
+      const deux = await lent.parti();
+      QA.taper('#ide-textarea', 'ma frappe\n');
+      await lent.lacher();
+      await QA.pause(200);
+      const vu = { ouvert: !!ouvert, deux, texte: QA.q('#ide-textarea').value, garde: ideDrafts.get('double.txt').text, sale: ideDrafts.get('double.txt').dirty };
+      return (vu.ouvert && vu.deux && vu.texte === 'ma frappe\n' && vu.garde === 'ma frappe\n' && vu.sale) || vu;
+    });
+  });
+
   await cas('#5 #16 a draft stays with its file: confirm after a tab change, rename, typing during a save', async () => {
     poser();
     const vu = await dans(async () => {

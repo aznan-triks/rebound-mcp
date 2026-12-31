@@ -1702,72 +1702,77 @@ pub fn send_os_notification(title: &str, body: &str) {
     }
 }
 
-/// Kills a process tree cleanly across platforms.
+/// Stops a process and all it started, parents first: when only its current command dies, a shell that is still
+/// there goes on with the next one (`build & publish`).
 pub fn kill_process_tree(pid: u32) {
     if pid == 0 {
         return;
     }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .creation_flags(0x0800_0000)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        // Collect all descendant PIDs via sysinfo before killing the root so children
-        // outside the root's process group cannot survive orphaned.
-        let mut sys = System::new();
-        sys.refresh_processes(ProcessesToUpdate::All, true);
-        let mut descendants: Vec<u32> = Vec::new();
-        let mut queue = vec![Pid::from_u32(pid)];
-        while let Some(parent) = queue.pop() {
-            for (child_pid, proc_info) in sys.processes() {
-                if proc_info.parent() == Some(parent) {
-                    let raw = child_pid.as_u32();
-                    if raw != pid && !descendants.contains(&raw) {
-                        descendants.push(raw);
-                        queue.push(*child_pid);
-                    }
+    let root = Pid::from_u32(pid);
+    let mut sys = System::new();
+    let mut tree: Vec<(Pid, u64)> = Vec::new();
+    // One of them can start another while the list is read: look again until nothing new shows up.
+    for _ in 0..5 {
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+        let known = tree.len();
+        if known == 0 {
+            let Some(p) = sys.process(root) else { return };
+            tree.push((root, p.start_time()));
+        }
+        let mut at = 0;
+        while at < tree.len() {
+            let (parent, born) = tree[at];
+            for (child, p) in sys.processes() {
+                // Older than its "parent": that number belonged to another program before.
+                if p.parent() == Some(parent) && p.start_time() >= born && !tree.iter().any(|(t, _)| t == child) {
+                    tree.push((*child, p.start_time()));
                 }
             }
+            at += 1;
         }
-        // Try process group first, then individual descendants (leaves first) and root.
-        let _ = Command::new("kill")
-            .args(["-TERM", &format!("-{pid}")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        for &child in descendants.iter().rev() {
-            let _ = Command::new("kill")
-                .args(["-TERM", &child.to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+        if tree.len() == known {
+            break;
         }
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        std::thread::sleep(Duration::from_millis(80));
-        for &child in descendants.iter().rev() {
-            let _ = Command::new("kill")
-                .args(["-KILL", &child.to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-        let _ = Command::new("kill")
-            .args(["-KILL", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let fresh: Vec<u32> = tree[known..].iter().map(|(p, _)| p.as_u32()).collect();
+        end_processes(&fresh);
     }
+}
+
+/// Ends these processes in this order, each one gone before the next is touched.
+#[cfg(target_os = "windows")]
+fn end_processes(pids: &[u32]) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    };
+    let until = Instant::now() + Duration::from_secs(2);
+    for &pid in pids {
+        // SAFETY: the handle is checked, used here only, and closed once.
+        unsafe {
+            if let Ok(handle) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) {
+                if TerminateProcess(handle, 1).is_ok() {
+                    WaitForSingleObject(handle, until.saturating_duration_since(Instant::now()).as_millis() as u32);
+                }
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+}
+
+/// Asks these processes to end, all with one command, then forces the ones that stay.
+#[cfg(not(target_os = "windows"))]
+fn end_processes(pids: &[u32]) {
+    let send = |signal: &str| {
+        let _ = Command::new("kill")
+            .arg(signal)
+            .args(pids.iter().map(u32::to_string))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    };
+    send("-TERM");
+    std::thread::sleep(Duration::from_millis(80));
+    send("-KILL");
 }
 
 /// Returns `(has_route, fingerprint)` for the host's active network state without spawning a subprocess.
@@ -1955,6 +1960,78 @@ pub fn launch_tailscale_background(tailscale_cli_path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shell ends before the command it waits for, whatever the speed of the computer: the time each one ended says so.
+    #[cfg(windows)]
+    #[test]
+    fn a_stopped_tree_ends_from_the_top() {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::Foundation::{CloseHandle, FILETIME};
+        use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        let mut shell = Command::new("cmd");
+        shell.raw_arg("/d /s /c \"cmd /d /c \"ping -n 60 127.0.0.1 >nul & echo a>nul\" & echo b>nul\"");
+        let mut shell = shell.creation_flags(0x0800_0000).stdin(Stdio::null()).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+        let mut line = vec![Pid::from_u32(shell.id())];
+        for name in ["cmd.exe", "ping.exe"] {
+            let child = sys.processes().iter().find(|(_, p)| p.parent() == line.last().copied() && p.name().eq_ignore_ascii_case(name));
+            line.push(*child.unwrap_or_else(|| panic!("no {name} below {line:?}")).0);
+        }
+        // SAFETY: handles opened here, read after the end of the processes, closed once.
+        unsafe {
+            let handles: Vec<_> =
+                line.iter().map(|p| OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, p.as_u32()).unwrap()).collect();
+            kill_process_tree(shell.id());
+            let _ = shell.wait();
+            std::thread::sleep(Duration::from_millis(300));
+            let ends: Vec<u64> = handles
+                .into_iter()
+                .map(|h| {
+                    let (mut born, mut end, mut kernel, mut user) = <(FILETIME, FILETIME, FILETIME, FILETIME)>::default();
+                    GetProcessTimes(h, &mut born, &mut end, &mut kernel, &mut user).unwrap();
+                    let _ = CloseHandle(h);
+                    (end.dwHighDateTime as u64) << 32 | end.dwLowDateTime as u64
+                })
+                .collect();
+            assert!(ends[0] > 0 && ends.windows(2).all(|w| w[0] <= w[1]), "ended in this order: {ends:?}");
+        }
+    }
+
+    /// Ending the current command of a shell first let the shell go on with the next one, now and then.
+    #[test]
+    fn a_stopped_command_never_goes_on_with_its_next_part() {
+        let dir = std::env::temp_dir().join(format!("rebound-tree-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut shells = Vec::new();
+        for i in 0..8 {
+            let mut cmd;
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd = Command::new("cmd");
+                cmd.creation_flags(0x0800_0000);
+                cmd.raw_arg(format!("/d /s /c \"cmd /d /c \"ping -n 60 127.0.0.1 >nul & echo late>in-{i}.txt\" & echo late>out-{i}.txt\""));
+            }
+            #[cfg(not(windows))]
+            {
+                cmd = Command::new("sh");
+                cmd.args(["-c", &format!("sh -c 'sleep 60; echo late > in-{i}.txt'; echo late > out-{i}.txt")]);
+            }
+            shells.push(cmd.current_dir(&dir).stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap());
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        for shell in &mut shells {
+            assert!(shell.try_wait().unwrap().is_none(), "the command ended by itself: adapt this test");
+            kill_process_tree(shell.id());
+            let _ = shell.wait();
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let late: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(late.is_empty(), "went on after being stopped: {late:?}");
+    }
 
     #[test]
     fn a_process_is_recognised_by_its_exact_argument() {
