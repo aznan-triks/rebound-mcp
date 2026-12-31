@@ -286,6 +286,21 @@ fn published_files_contain_no_stray_french_characters() {
     );
 }
 
+/// A module left out of publish.json compiles here and breaks the public tests on every system.
+#[test]
+fn every_rust_file_is_published() {
+    let root = repo_root();
+    let published: BTreeSet<String> = published_files(&root).into_iter().collect();
+    let missing: Vec<String> = ["rust/src", "rust/tests"]
+        .iter()
+        .flat_map(|dir| WalkDir::new(root.join(dir)).into_iter().flatten())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "rs"))
+        .map(|e| e.path().strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/"))
+        .filter(|rel| !published.contains(rel))
+        .collect();
+    assert!(missing.is_empty(), "missing from publish.json: {missing:?}");
+}
+
 #[test]
 fn textes_json_has_balanced_fr_en_keys_and_placeholders() {
     let root = repo_root();
