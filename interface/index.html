@@ -119,8 +119,14 @@
   <div class="alerte" id="alerte" hidden></div>
   <div id="alertes-page">
     <div class="bandeau-acces" id="bandeau-acces" hidden role="region" aria-live="polite"></div>
-    <div class="bandeau-bloque" id="bandeau-bloque" hidden role="alert" aria-live="assertive"></div>
-    <div class="notices" id="notices" hidden role="log" aria-live="polite"></div>
+    <div class="alertes-fil" id="alertes-fil" hidden>
+      <div class="alertes-liste" id="alertes-liste">
+        <div class="bandeau-bloque" id="bandeau-bloque" hidden role="alert" aria-live="assertive"></div>
+        <div class="notices" id="notices" hidden role="log" aria-live="polite"></div>
+      </div>
+      <button type="button" class="mini-btn" id="btn-alertes-plus" hidden aria-expanded="false" aria-controls="alertes-liste" data-t-title="ui.notices.show_all" title="Show every alert"></button>
+      <button type="button" class="mini-btn" id="btn-alertes-fermer" hidden></button>
+    </div>
   </div>
 
   <!-- Minimal header bar for modular embeds (?embed=1&chrome=minimal) -->

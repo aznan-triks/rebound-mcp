@@ -451,3 +451,37 @@ fn public_changelog_contains_no_internal_decision_ids_or_harness_jargon() {
         errors.join("\n")
     );
 }
+
+/// GitHub rejects a workflow with a duplicated key, and then runs none of its jobs.
+#[test]
+fn workflows_have_no_duplicated_key() {
+    let key_re = Regex::new(r"^( *)(- )?([A-Za-z_-]+):(.*)$").unwrap();
+    let mut errors = Vec::new();
+    let dir = repo_root().join(".github/workflows");
+    for entry in fs::read_dir(&dir).expect("workflows folder").flatten() {
+        let text = fs::read_to_string(entry.path()).unwrap();
+        let mut open: Vec<(usize, BTreeSet<String>)> = Vec::new();
+        let mut block_scalar: Option<usize> = None;
+        for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+            let indent = line.len() - line.trim_start().len();
+            if block_scalar.is_some_and(|at| indent > at) {
+                continue;
+            }
+            block_scalar = None;
+            let Some(caps) = key_re.captures(line) else { continue };
+            let new_item = caps.get(2).is_some();
+            let column = caps[1].len() + if new_item { 2 } else { 0 };
+            open.retain(|(at, _)| *at < column || (*at == column && !new_item));
+            if open.last().is_none_or(|(at, _)| *at != column) {
+                open.push((column, BTreeSet::new()));
+            }
+            if !open.last_mut().unwrap().1.insert(caps[3].to_string()) {
+                errors.push(format!("{}:{}: '{}' is already defined", entry.path().display(), n + 1, &caps[3]));
+            }
+            if matches!(caps[4].trim().chars().next(), Some('|' | '>')) {
+                block_scalar = Some(caps[1].len());
+            }
+        }
+    }
+    assert!(errors.is_empty(), "duplicated workflow keys:\n{}", errors.join("\n"));
+}

@@ -10521,6 +10521,26 @@ body.animations-reduites *::after {
 .notice-txt strong { margin-right: 8px; }
 .alerte-agent { outline: 2px solid var(--attente); outline-offset: -2px; }
 .alerte-agent::after { content: attr(data-alerte); display: block; color: var(--texte); font-weight: 700; font-size: 12px; }
+/* Every alert, live or past, shares one line of the page: the others open over it and never push the Studio. */
+.alertes-fil { display: flex; align-items: flex-start; gap: 6px; height: 42px; margin: 0 0 8px; flex: none; position: relative; }
+.alertes-fil[hidden] { display: none; }
+.alertes-fil > .mini-btn { flex: none; margin-top: 8px; }
+.alertes-liste { flex: 1; min-width: 0; max-height: 42px; overflow: hidden; border-radius: 10px; }
+.alertes-liste .bandeau-bloque, .alertes-liste .notices { margin: 0; padding: 7px 12px; max-height: none; overflow: visible; }
+.alertes-liste .bloque-txt, .alertes-liste .notice-txt { cursor: pointer; }
+.alertes-fil:not(.ouverte) .bloque-item { flex-wrap: nowrap; min-height: 26px; }
+.alertes-fil:not(.ouverte) .bloque-item ~ .bloque-item,
+.alertes-fil:not(.ouverte) .bandeau-bloque:not([hidden]) + .notices { display: none; }
+.alertes-fil:not(.ouverte) .bloque-txt > :last-child, .alertes-fil:not(.ouverte) .notice-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.alertes-fil.ouverte .alertes-liste {
+  z-index: 34;
+  max-height: min(60vh, 420px);
+  overflow-y: auto;
+  background: var(--fond);
+  box-shadow: 0 10px 30px color-mix(in srgb, var(--fond) 70%, transparent), 0 0 0 1px var(--carte-bord);
+}
+/* Requests to answer stay in view, but a pile of them scrolls. */
+#bandeau-acces { max-height: 30vh; overflow-y: auto; }
 /* Full-screen Studio covers the page: keep the alerts on top of it. */
 #alertes-page { flex: none; }
 body.plein #alertes-page { position: fixed; top: 8px; left: 12px; right: 12px; z-index: 36; }

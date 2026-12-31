@@ -3,6 +3,23 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.64.1] - 2026-12-31 -- Alerts Keep to One Line, and a Failed Update Repairs Itself
+
+### Fixed
+
+**Plain** :
+- **Alerts no longer pile up over the Studio.** With several projects open, each idle agent added a line that stayed until you closed it, and the Studio shrank little by little. All alerts now share one line: "+N" opens the others over the page, and one button closes them all.
+- **Alerts leave by themselves** once they have been in front of you for 20 seconds. They wait while you are away, and closed ones do not come back after a reload. A broken public link stays for as long as it is broken.
+- **"Cannot move running binary aside: Access denied" is gone**: updating from the command line while the window was open left the window unable to update itself.
+- **A failed update no longer leaves your projects stopped**: the ones it had stopped start again.
+
+**Technical** :
+- `interface/app.js`, `interface/app.css`, `interface/index.html`: `#alertes-fil` holds the live alerts and the notices in a fixed 42 px line (`majFilAlertes()`); `vieillirAlertes()` counts only the time an alert is really on screen in a focused window; dismissed keys are kept in `localStorage`.
+- `rust/src/updater.rs`: `free_backup_path()` picks another name while `<exe>.old` is still running; `cleanup_old_binary()` removes every leftover; staging is serialized. `rust/src/ui/updates.rs`: `restart_after_failed_update()`, for updates and rollbacks.
+- `rust/src/config.rs`: unit tests use a temporary data folder instead of the installed app's.
+- `.github/workflows/ci.yml`: a duplicated `if:` made GitHub reject the whole workflow; `rust/tests/repo_guards.rs` now refuses duplicated keys.
+- Tests: `test-ui-browser.js` 6i and 6l, `updater::tests::an_old_binary_still_running_does_not_block_the_next_update`, `repo_guards::workflows_have_no_duplicated_key`.
+
 ## [3.64.0] - 2026-12-31 -- Alerts Say Why, and Closing Sessions Keep What They Learned
 
 ### Added

@@ -139,6 +139,15 @@ pub fn easy_mcp_home() -> PathBuf {
             return PathBuf::from(expand_env_vars(trimmed));
         }
     }
+    // Unit tests run on the developer's machine: they never touch the installed app's data.
+    #[cfg(test)]
+    return std::env::temp_dir().join(format!("rebound-unit-tests-{}", std::process::id()));
+    #[cfg(not(test))]
+    installed_home()
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn installed_home() -> PathBuf {
     if let Some(port_ptr) = portable_pointer_file() {
         if let Some(p) = read_pointer_dir(&port_ptr) {
             return p;

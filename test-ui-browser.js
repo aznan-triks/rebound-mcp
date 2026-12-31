@@ -2802,7 +2802,7 @@ function killProc(p) {
     const apresRechargement = await waitFor(async () => { const v = await noticesVues().catch(() => []); return v.length ? v : null; }, 15000, 200);
     ok(
       '6i. In-window notices: newest first, closing one keeps the older ones, none covers a control, a reload keeps them',
-      vues5[0] === 'notice-5' && apresFermeture.join() === 'notice-4,notice-3,notice-2' && recouverts.length === 0
+      vues5[0] === 'notice-5' && apresFermeture.join() === 'notice-4,notice-3,notice-2,notice-1' && recouverts.length === 0
         && apresRechargement.join() === apresFermeture.join(),
       JSON.stringify({ vues5, apresFermeture, recouverts, apresRechargement })
     );
@@ -2848,6 +2848,78 @@ function killProc(p) {
       doublon.absent.join() === '0,1' && doublon.vu.join() === '0,0',
       JSON.stringify(doublon)
     );
+
+    // 6l. Many alerts never push the Studio: one line, the rest opens over the page, and what was seen leaves
+    const pile = await cdp.evalJson(`(async () => {
+      const pause = ms => new Promise(r => setTimeout(r, ms));
+      const agents = n => ({ enMarche: true, dossier: 'D:/qa', port: 7, enCours: [], derniers: [],
+        sessions: Array.from({ length: n }, (_, i) => ({ id: 'pile-' + i, label: 'Agent ' + i, calls: 3, active: 0, idleSec: 900, lastTool: 'grep' })) });
+      const focus = document.hasFocus;
+      const vrai = dernierMcp;
+      const visible = e => e.checkVisibility() && e.getBoundingClientRect().height > 0;
+      const mesure = () => ({
+        haut: Math.round(document.querySelector('.panneau:not([hidden])').getBoundingClientRect().top),
+        lignes: [...document.querySelectorAll('#alertes-fil .bloque-item')].filter(visible).length,
+        plus: document.querySelector('#btn-alertes-plus').textContent,
+      });
+      const montrer = n => { dernierMcp = agents(n); evaluerAlertesBlocage(dernierMcp); };
+      fermerNotices(noticesOuvertes());
+      noticesServeur = [];
+      afficherNotices();
+      montrer(1);
+      const une = mesure();
+      montrer(12);
+      const douze = mesure();
+      document.querySelector('#btn-alertes-plus').click();
+      const ouvert = mesure();
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      const replie = mesure();
+      document.hasFocus = () => false;
+      for (let i = 0; i < 20; i++) vieillirAlertes(3000);
+      const nonVues = document.querySelectorAll('#bandeau-bloque .bloque-item').length;
+      document.hasFocus = () => true;
+      for (let i = 0; i < 7; i++) vieillirAlertes(3000);
+      const uneVue = document.querySelectorAll('#bandeau-bloque .bloque-item').length;
+      for (let i = 0; i < 90; i++) vieillirAlertes(3000);
+      const toutesVues = document.querySelectorAll('#bandeau-bloque .bloque-item').length;
+      dernierMcp = { ...agents(1), sessions: [], tunnelErreur: 'down' };
+      evaluerAlertesBlocage(dernierMcp);
+      for (let i = 0; i < 20; i++) vieillirAlertes(3000);
+      const panneReste = document.querySelectorAll('#bandeau-bloque .bloque-item').length;
+      dernierMcp = { ...agents(0), sessions: agents(6).sessions.map(s => ({ ...s, calls: 4 })) };
+      evaluerAlertesBlocage(dernierMcp);
+      const reprises = document.querySelectorAll('#bandeau-bloque .bloque-item').length;
+      document.querySelector('#btn-alertes-fermer').click();
+      const fermees = document.querySelector('#alertes-fil').hidden;
+      const gardees = JSON.parse(localStorage.getItem('rebound.alertesIgnorees')).includes('idle:7:pile-5:4');
+      document.hasFocus = focus;
+      dernierMcp = vrai;
+      evaluerAlertesBlocage(vrai);
+      await pause(50);
+      return { une, douze, ouvert, replie, nonVues, uneVue, toutesVues, panneReste, reprises, fermees, gardees };
+    })()`);
+    ok(
+      '6l. Twelve alerts take the height of one, open over the page, leave once seen, wait while unseen; a broken link stays',
+      pile.une.lignes === 1 && pile.douze.lignes === 1 && pile.douze.plus === '+11'
+        && pile.ouvert.lignes === 12 && pile.replie.lignes === 1
+        && [pile.douze, pile.ouvert, pile.replie].every(m => m.haut === pile.une.haut)
+        && pile.nonVues === 12 && pile.uneVue === 11 && pile.toutesVues === 0 && pile.panneReste === 1
+        && pile.reprises === 6 && pile.fermees && pile.gardees,
+      JSON.stringify(pile)
+    );
+    if (process.env.QA_CAPTURE_DIR) {
+      fs.mkdirSync(process.env.QA_CAPTURE_DIR, { recursive: true });
+      const photo = async (nom, code) => {
+        await cdp.evalJson(`(() => { ${code}; return true; })()`);
+        const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
+        fs.writeFileSync(path.join(process.env.QA_CAPTURE_DIR, nom), Buffer.from(shot.data, 'base64'));
+      };
+      const agents = `evaluerAlertesBlocage({ enMarche: true, dossier: 'D:/qa', port: 8, enCours: [], derniers: [],
+        sessions: Array.from({ length: 12 }, (_, i) => ({ id: 'photo-' + i, label: 'Agent ' + i, calls: 3, active: 0, idleSec: 900, lastTool: 'grep' })) })`;
+      await photo('alertes-pliees.png', `ouvrirOnglet('studio'); ${agents}`);
+      await photo('alertes-ouvertes.png', `${agents}; deplierAlertes(true)`);
+      await cdp.evalJson(`(() => { deplierAlertes(false); evaluerAlertesBlocage(dernierMcp); return true; })()`);
+    }
 
     // 7. Zero uncaught exceptions, console errors, or failed HTTP requests
     ok(

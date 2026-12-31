@@ -1899,6 +1899,7 @@ addEventListener('keydown', e => {
   const dansChamp = tag === 'input' || tag === 'textarea' || tag === 'select' || (e.target && e.target.isContentEditable);
   if (e.key === 'Escape') {
     if ($('#bandeau-confirm') && !$('#bandeau-confirm').hidden) { fermerConfirm(); return; }
+    if (alertesDepliees) { deplierAlertes(false); $('#btn-alertes-plus')?.focus({ preventScroll: true }); return; }
     if ($('#modal-factory-reset') && !$('#modal-factory-reset').hidden) { if (typeof fermerModalFactoryReset === 'function') fermerModalFactoryReset(); else $('#modal-factory-reset').hidden = true; return; }
     if ($('#modal-palette') && !$('#modal-palette').hidden) { window.fermerPalette?.(); return; }
     if ($('#modal-renommer') && !$('#modal-renommer').hidden) { window.fermerRenommer?.(); return; }
@@ -6479,7 +6480,19 @@ let pendingAccessCount = 0;
 let blockingAlertsCount = 0;
 let audioCtxNotif = null;
 const notifsEnvoyees = new Set();
+// Alerts the user closed or has seen: kept across reloads, or every idle agent would ring again.
 const alertesBloqueIgnorees = new Set();
+try { for (const k of JSON.parse(localStorage.getItem('rebound.alertesIgnorees') || '[]')) alertesBloqueIgnorees.add(k); } catch {}
+let alertesVives = []; // the live alerts now in #bandeau-bloque, in display order
+
+function ignorerAlertesVives(liste) {
+  const cles = new Set(liste.flatMap(a => [a.key, a.notifKey || a.key]));
+  for (const a of liste) alertesBloqueIgnorees.add(a.key);
+  while (alertesBloqueIgnorees.size > 200) alertesBloqueIgnorees.delete(alertesBloqueIgnorees.values().next().value);
+  try { localStorage.setItem('rebound.alertesIgnorees', JSON.stringify([...alertesBloqueIgnorees])); } catch {}
+  fermerNotices([...noticesServeur, ...noticesPage].filter(n => cles.has(n.key)));
+  evaluerAlertesBlocage(dernierMcp);
+}
 
 function jouerCarillon(kind = 'access') {
   if (!notifsActives || EMBED_MODE) return;
@@ -6536,8 +6549,8 @@ function envoyerNotificationAlerte(key, title, body, opts = {}) {
   }).catch(() => {});
 }
 
-// In-window notices: each stays on screen until closed, so a flashing window says why.
-const NOTICES_VISIBLES = 3;
+// In-window notices, so a flashing window says why. They wait for the user, then leave by themselves.
+const ALERTE_VUE_MS = 20000; // time an alert stays in front of the user before it leaves
 let noticesServeur = [];
 const noticesPage = []; // raised by this page when no native window records them
 const alertesBandeau = new Map(); // alert key -> { title, session }, as shown by the top banners
@@ -6552,7 +6565,7 @@ function fermerNotices(liste) {
 
 // Newest first. A notice whose banner is on screen waits, and is over once the user has seen that banner.
 function noticesOuvertes() {
-  const ouvertes = [...noticesServeur, ...noticesPage].filter(n => !noticesFermees.has(n.id));
+  const ouvertes = [...noticesServeur, ...noticesPage].filter(n => !noticesFermees.has(n.id) && !alertesBloqueIgnorees.has(n.key));
   const auBandeau = ouvertes.filter(n => n.key && alertesBandeau.has(n.key));
   if (auBandeau.length && document.hasFocus()) fermerNotices(auBandeau);
   return ouvertes.filter(n => !auBandeau.includes(n)).sort((a, b) => b.id - a.id);
@@ -6571,7 +6584,7 @@ function afficherNotices() {
     b.addEventListener('click', () => { fermerNotices(liste); afficherNotices(); marquerAgents(); });
     return b;
   };
-  const lignes = ouvertes.slice(0, NOTICES_VISIBLES).map(n => {
+  zone.replaceChildren(...ouvertes.map(n => {
     const ligne = Object.assign(document.createElement('div'), { className: 'bloque-item notice' });
     const texte = Object.assign(document.createElement('div'), { className: 'notice-txt' });
     texte.append(
@@ -6580,18 +6593,69 @@ function afficherNotices() {
     );
     ligne.append(texte, bouton(t('ui.notices.close'), [n]));
     return ligne;
-  });
-  if (ouvertes.length > 1) {
-    const pied = Object.assign(document.createElement('div'), { className: 'bloque-item' });
-    const reste = ouvertes.length - lignes.length;
-    pied.append(
-      Object.assign(document.createElement('span'), { className: 'doux', textContent: reste > 0 ? t('ui.notices.more', { count: reste }) : '' }),
-      bouton(t('ui.notices.close_all', { count: ouvertes.length }), ouvertes)
-    );
-    lignes.push(pied);
-  }
-  zone.replaceChildren(...lignes);
+  }));
+  majFilAlertes();
 }
+
+// Folded, the alerts take one line whatever their number; "+N" opens the list over the page.
+let alertesDepliees = false;
+
+function majFilAlertes() {
+  const fil = $('#alertes-fil');
+  if (!fil) return;
+  const total = fil.querySelectorAll('.bloque-item').length;
+  if (!total) alertesDepliees = false;
+  fil.hidden = !total;
+  fil.classList.toggle('ouverte', alertesDepliees);
+  const texte = fil.querySelector('.bloque-txt > :last-child, .notice-txt');
+  const coupe = Boolean(texte) && texte.scrollWidth > texte.clientWidth;
+  const plus = $('#btn-alertes-plus');
+  plus.hidden = total < 2 && !coupe && !alertesDepliees;
+  plus.textContent = alertesDepliees ? '\u25b4' : total > 1 ? `+${total - 1}` : '\u2026';
+  plus.setAttribute('aria-expanded', String(alertesDepliees));
+  const fermer = $('#btn-alertes-fermer');
+  fermer.hidden = total < 2;
+  fermer.textContent = t('ui.notices.close_all', { count: total });
+}
+
+function deplierAlertes(oui) {
+  alertesDepliees = oui;
+  majFilAlertes();
+}
+
+function fermerToutesAlertes() {
+  deplierAlertes(false);
+  fermerNotices(noticesOuvertes());
+  ignorerAlertesVives(alertesVives);
+  afficherNotices();
+  marquerAgents();
+}
+
+// The line on screen leaves once the user had time to read it, then the next one shows. Nothing leaves unseen.
+// A broken link or repeated errors stay as long as they last.
+let alerteAffichee = '';
+let alerteVueMs = 0;
+
+function vieillirAlertes(ms) {
+  if (document.hidden || !document.hasFocus() || alertesDepliees || $('#alertes-fil')?.matches(':hover')) return;
+  const vive = alertesVives[0];
+  const notice = vive ? null : noticesOuvertes()[0];
+  const cle = vive ? vive.key : notice ? `notice:${notice.id}` : '';
+  if (cle !== alerteAffichee) { alerteAffichee = cle; alerteVueMs = 0; }
+  if (!cle || vive?.level === 'err') return;
+  alerteVueMs += ms;
+  if (alerteVueMs < ALERTE_VUE_MS) return;
+  if (vive) ignorerAlertesVives([vive]);
+  else fermerNotices([notice]);
+  afficherNotices();
+  marquerAgents();
+}
+
+$('#btn-alertes-plus')?.addEventListener('click', () => deplierAlertes(!alertesDepliees));
+$('#btn-alertes-fermer')?.addEventListener('click', fermerToutesAlertes);
+$('#alertes-liste')?.addEventListener('click', e => { if (e.target.closest('.bloque-txt, .notice-txt')) deplierAlertes(!alertesDepliees); });
+addEventListener('pointerdown', e => { if (alertesDepliees && !e.target.closest('#alertes-fil')) deplierAlertes(false); }, true);
+addEventListener('resize', () => majFilAlertes());
 
 // Outlines the card of the agent an alert is about: while its banner shows, or until the agent acts again.
 function marquerAgents() {
@@ -6611,7 +6675,9 @@ function marquerAgents() {
 }
 
 setInterval(() => {
-  if (document.hidden || EMBED_MODE || readOnlyAuthMode) return;
+  if (document.hidden || EMBED_MODE) return;
+  vieillirAlertes(3000);
+  if (readOnlyAuthMode) return;
   api('notices').then(r => {
     noticesServeur = r.notices || [];
     afficherNotices();
@@ -6669,8 +6735,11 @@ function evaluerAlertesBlocage(m) {
   for (const k of alertesBandeau.keys()) if (!k.startsWith('access:')) alertesBandeau.delete(k);
   if (!m || !m.enMarche) {
     blockingAlertsCount = 0;
+    alertesVives = [];
+    box.dataset.sig = '';
     box.hidden = true;
     box.replaceChildren();
+    majFilAlertes();
     majTitreFenetre();
     return;
   }
@@ -6805,6 +6874,8 @@ function evaluerAlertesBlocage(m) {
     }
   }
 
+  alertes.sort((a, b) => (a.level === 'err' ? 0 : 1) - (b.level === 'err' ? 0 : 1));
+  alertesVives = alertes;
   blockingAlertsCount = alertes.length;
   majTitreFenetre();
 
@@ -6825,6 +6896,7 @@ function evaluerAlertesBlocage(m) {
   if (!alertes.length) {
     box.hidden = true;
     box.replaceChildren();
+    majFilAlertes();
     return;
   }
   box.hidden = false;
@@ -6850,15 +6922,12 @@ function evaluerAlertesBlocage(m) {
       acts.append(b);
     }
     const bDismiss = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.notif.action_dismiss') });
-    bDismiss.addEventListener('click', () => {
-      alertesBloqueIgnorees.add(a.key);
-      box.dataset.sig = '';
-      evaluerAlertesBlocage(dernierMcp);
-    });
+    bDismiss.addEventListener('click', () => ignorerAlertesVives([a]));
     acts.append(bDismiss);
     row.append(txt, acts);
     return row;
   }));
+  majFilAlertes();
 }
 
 function afficherDemandesAcces(reqs) {
@@ -13958,6 +14027,7 @@ function majAffichageUpdate(upd) {
   const okBanner = $('#bandeau-updated-ok');
   if (okBanner) {
     const showOk = !!upd.justUpdatedFrom && upd.justUpdatedFrom !== curVer && !updJustUpdatedDismissed;
+    if (showOk && okBanner.hidden) setTimeout(() => $('#btn-updated-ok-close')?.click(), ALERTE_VUE_MS);
     okBanner.hidden = !showOk;
     if (showOk && $('#updated-ok-txt')) {
       $('#updated-ok-txt').textContent = t('ui.upd.just_updated', { from: upd.justUpdatedFrom, to: curVer || '?' });

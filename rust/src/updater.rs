@@ -1175,6 +1175,10 @@ pub async fn stage_update(
         );
     }
 
+    // The background download and the Install button share one folder: the second waits, then reuses the result.
+    static STAGE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _stage_guard = STAGE_LOCK.lock().await;
+
     // Reuse an already staged & verified binary for this exact version if its SHA-256 still matches.
     if let Some(meta) = load_staged_meta_for(&info.latest_version) {
         let bin = PathBuf::from(&meta.binary_path);
@@ -1458,6 +1462,16 @@ fn strip_wait_pid_args(args: Vec<String>) -> Vec<String> {
     out
 }
 
+/// `<exe>.old`, or a unique name while a server started before the last update still runs from it.
+fn free_backup_path(current_exe: &Path, exe_name: &str) -> PathBuf {
+    let backup = current_exe.with_file_name(format!("{exe_name}.old"));
+    let _ = fs::remove_file(&backup);
+    if backup.exists() {
+        return current_exe.with_file_name(format!("{exe_name}.{}.old", std::process::id()));
+    }
+    backup
+}
+
 fn swap_and_relaunch(
     new_bin: &Path,
     target_version: &str,
@@ -1483,10 +1497,7 @@ fn swap_and_relaunch(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("rebound-mcp");
-    let backup = current_exe.with_file_name(format!("{exe_name}.old"));
-    if backup.exists() {
-        let _ = fs::remove_file(&backup);
-    }
+    let backup = free_backup_path(&current_exe, exe_name);
     if let Err(e) = fs::rename(&current_exe, &backup) {
         let _ = fs::remove_file(&staged_target);
         bail!("Cannot move running binary aside: {e}");
@@ -1654,9 +1665,12 @@ pub fn wait_for_pid_exit(pid: u32, timeout: Duration) {
 pub fn cleanup_old_binary() {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(name) = exe.file_name().and_then(|n| n.to_str()) {
-            let old = exe.with_file_name(format!("{name}.old"));
-            if old.is_file() {
-                let _ = fs::remove_file(old);
+            let entries = exe.parent().and_then(|d| fs::read_dir(d).ok());
+            for old in entries.into_iter().flatten().flatten() {
+                let old_name = old.file_name().to_string_lossy().into_owned();
+                if old_name.starts_with(&format!("{name}.")) && old_name.ends_with(".old") {
+                    let _ = fs::remove_file(old.path());
+                }
             }
         }
         let legacy_old = exe.with_extension("exe.old");
@@ -1764,6 +1778,28 @@ pub async fn run_cli_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 2026-12-31: updated from the command line while the window was open, the window could no longer update itself.
+    #[cfg(windows)]
+    #[test]
+    fn an_old_binary_still_running_does_not_block_the_next_update() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("rebound-swap-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("app.exe");
+        let old = dir.join("app.exe.old");
+        fs::write(&exe, b"new").unwrap();
+        fs::write(&old, b"old").unwrap();
+        assert_eq!(free_backup_path(&exe, "app.exe"), old, "a free name is reused");
+
+        fs::write(&old, b"old").unwrap();
+        let running = fs::OpenOptions::new().read(true).share_mode(1).open(&old).unwrap();
+        let backup = free_backup_path(&exe, "app.exe");
+        assert_ne!(backup, old);
+        fs::rename(&exe, &backup).expect("the running binary moves aside");
+        drop(running);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn semver_comparison_works_including_prereleases() {

@@ -155,6 +155,21 @@ pub(super) async fn stop_running_permanents_for_update(state: &UiState) -> Vec<S
     stopped_ids
 }
 
+/// The swap failed: this version keeps running, so the projects stopped for it come back.
+async fn restart_after_failed_update(state: &UiState, stopped_ids: &[String], error: String) {
+    let _ = take_relaunch_state();
+    for inst in load_permanent_instances().into_iter().filter(|i| stopped_ids.contains(&i.id)) {
+        if let Err(e) = start_permanent_instance(state, &inst).await {
+            append_supervisor_log(&format!("Restart after failed update: {e}"));
+        }
+    }
+    let mut p = state.update_progress.write().unwrap();
+    p.active = false;
+    p.phase = "error".to_string();
+    p.error = error.clone();
+    p.detail = error;
+}
+
 pub(super) async fn handle_ui_update_install(state: &UiState) -> Response {
     if state.update_progress.read().unwrap().active {
         return Json(json!({
@@ -225,7 +240,7 @@ pub(super) async fn handle_ui_update_install(state: &UiState) -> Response {
         save_relaunch_state(&UpdateRelaunchState {
             from_version: APP_VERSION.to_string(),
             to_version: info_clone.latest_version.clone(),
-            restarted_perm_ids: stopped_ids,
+            restarted_perm_ids: stopped_ids.clone(),
             created_at: chrono::Utc::now().to_rfc3339(),
         });
 
@@ -236,11 +251,7 @@ pub(super) async fn handle_ui_update_install(state: &UiState) -> Response {
             Some(&st.update_progress),
             true,
         ) {
-            let mut p = st.update_progress.write().unwrap();
-            p.active = false;
-            p.phase = "error".to_string();
-            p.error = e.to_string();
-            p.detail = e.to_string();
+            restart_after_failed_update(&st, &stopped_ids, e.to_string()).await;
             return;
         }
 
@@ -284,15 +295,11 @@ pub(super) async fn handle_ui_update_rollback(state: &UiState) -> Response {
         save_relaunch_state(&UpdateRelaunchState {
             from_version: APP_VERSION.to_string(),
             to_version: rb.previous_version.clone(),
-            restarted_perm_ids: stopped_ids,
+            restarted_perm_ids: stopped_ids.clone(),
             created_at: chrono::Utc::now().to_rfc3339(),
         });
         if let Err(e) = apply_rollback_and_relaunch(&rb, &backup_path, Some(&st.update_progress), true) {
-            let mut p = st.update_progress.write().unwrap();
-            p.active = false;
-            p.phase = "error".to_string();
-            p.error = e.to_string();
-            p.detail = e.to_string();
+            restart_after_failed_update(&st, &stopped_ids, e.to_string()).await;
             return;
         }
         tokio::time::sleep(Duration::from_millis(650)).await;
