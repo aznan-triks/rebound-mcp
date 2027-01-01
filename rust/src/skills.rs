@@ -18,68 +18,11 @@ pub struct SkillInfo {
     pub builtin_content: Option<&'static str>,
 }
 
-const BUILTIN_REBOUND_HARNESS_MD: &str = r#"---
-name: rebound-harness
-description: Audit, bootstrap, or synchronize a project's AI agent harness following Claude Code's native conversation startup hierarchy (global ~/.claude, ancestor workspace, project CLAUDE.md/.claude/rules, per-project auto-memory MEMORY.md, SessionStart/UserPromptSubmit/PreToolUse/PostToolUse hooks, plugins, .mcp.json) AND align rebound-mcp settings.
----
-# Rebound Harness — Claude-Native Conversation Startup & Rebound Setup
-
-Configure or synchronize **both** this project's AI harness and your `rebound-mcp` settings by mirroring **how Claude Code / Claude Desktop actually initializes a conversation**, rather than only checking files at the repository root.
-
-## 1. Inspect Claude's Real Startup Chain (Read-Only First)
-Before writing anything, gather ground truth across **every layer Claude loads when starting a conversation** (in one parallel `batch_read` / read-only pass):
-1. Call `get_current_project`, `list_directory`, `list_skills`, and `ext_search`.
-2. Trace the full Claude conversation-boot hierarchy (from widest to narrowest scope):
-   - **Global / User layer (`~/.claude/`):** `~/.claude/CLAUDE.md`, `~/.claude/settings.json` & `settings.local.json` (hooks, `enabledPlugins`, `claudeMdExcludes`, `permissions`), `~/.claude/rules/*.md`, `~/.claude/skills/`, `~/.claude/commands/`, `~/.claude/agents/`, `~/.claude/plugins/cache/*/*/*/`, and `~/.claude.json` (global + per-project `projects["<cwd>"].mcpServers`).
-   - **Ancestor / Workspace layer (`../`, `../../`, …):** parent `CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, and parent `.claude/settings.json` hooks inherited when Claude launches inside a subfolder or monorepo.
-   - **Project root & `.claude/` layer:** `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `.claude/CLAUDE.local.md`, `.claude/rules/*.md`, `.claude/rappel.md`, `.claude/settings.json`, `.claude/settings.local.json`, `.claude/skills/*/SKILL.md`, `.claude/commands/*.md`, `.claude/agents/*.md`, `.mcp.json`, plus cross-agent `AGENTS.md`, `GEMINI.md`, and `NEXT_SESSION.md`.
-   - **Claude Per-Project Auto-Memory:** `~/.claude/projects/<encoded-project-path>/memory/MEMORY.md` (and topic files linked from it) that Claude injects automatically at conversation start.
-   - **Conversation Lifecycle Hooks:** `SessionStart` (fires at boot/resume/compact), `UserPromptSubmit` (fires on every user turn), `PreToolUse` / `PostToolUse` (tool guards and post-checks), and `Stop`.
-3. Classify what is already inherited vs. missing:
-   - **Never duplicate** global or ancestor rules into project root files.
-   - **Never overwrite or destroy** existing user rules, `CLAUDE.local.md`, Claude auto-memory, hooks, or work in progress. Load any required project skill via `use_skill` first.
-
-## 2. Synchronize Only Missing Pieces Across the Hierarchy
-1. **`AGENTS.md` + `CLAUDE.md` (and `GEMINI.md` if absent):**
-   - Keep `AGENTS.md` as the single canonical project entry point (starting with `@NEXT_SESSION.md` for live state) and `CLAUDE.md` as a thin `@AGENTS.md` pointer (unless project-specific Claude directives already exist — in that case, preserve and merge).
-   - Respect `CLAUDE.local.md` (gitignored personal overrides) and `.claude/rules/*.md` (modular scoped rules, optionally with `paths:` frontmatter) rather than bloating one monolithic file.
-2. **`NEXT_SESSION.md` & Claude Auto-Memory alignment:**
-   - Keep `NEXT_SESSION.md` compact (current status, branch/version, immediate next priorities, blockers).
-   - If `~/.claude/projects/<encoded-path>/memory/MEMORY.md` exists, note what Claude already remembers so project docs stay consistent without leaking private machine paths into git.
-3. **Project Skills, Commands & Subagents:**
-   - Use `.claude/skills/<name>/SKILL.md` for reusable project pitfalls/workflows (`list_skills` / `use_skill`). Keep `.claude/commands/` and `.claude/agents/` intact if already present.
-4. **Lifecycle Hooks (`.claude/settings.json` — only if not already provided by ancestor/global):**
-   - `SessionStart`: boot context or environment check on conversation start.
-   - `UserPromptSubmit`: short, fast reminder of non-negotiable invariants.
-   - `PreToolUse` (`Edit|Write|Bash`): lightweight guard (e.g., require project skill or protect generated files).
-   - `PostToolUse`: fast (<3s) non-destructive check only if a quick repo check exists.
-   - Keep hook commands portable, fast, and free of hardcoded personal secrets.
-
-## 3. Rebound Settings Alignment (*Settings -> AI, MCP & Tools*)
-Verify what `rebound-mcp` already auto-discovers natively (mirrors Claude's own startup) vs. what belongs in Rebound's **Settings -> AI, MCP & Tools**:
-- **Auto-discovered natively by `rebound-mcp` (zero manual path needed):**
-  - Startup hooks (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`) from project, ancestor workspace, and global `.claude/settings*.json`, `.gemini/settings.json`, `.cursor/hooks.json`, `.agents/hooks.json`.
-  - Hierarchical instructions & memory: `AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `.claude/rules/*.md`, ancestor `CLAUDE.md`, `@imports`, `~/.claude/projects/<encoded>/memory/MEMORY.md`, and `~/.claude/CLAUDE.md` (honoring `claudeMdExcludes`).
-  - Skills & MCP configs from project `.claude/skills/`, `.agents/skills/`, `~/.claude/skills/`, `~/.claude/plugins/cache/*/*/*/{skills,.mcp.json}`, Claude Desktop (classic & MSIX), `~/.claude.json`, `~/.claude/.claude.json`, `.mcp.json`, Gemini, Codex, Cursor, Windsurf, VS Code, Zed, Hermes.
-- **Recommended Rebound rules to verify / align:**
-  - `blockedPaths`: `.obsidian`, `__pycache__`, `node_modules`, `.venv`, and private/generated folders.
-  - `readOnlyFiles` / `warnOnRead`: protect generated trackers (e.g., `KANBAN.md`, `recu-verif.json`).
-  - `instructionsFile`: prefer relative `AGENTS.md` (per-project) over a hardcoded single absolute file.
-  - `extraInstructions`: concise cross-project workflow reminders only (don't duplicate `~/.claude/CLAUDE.md`).
-  - `skillDirs` / `mcpConfigFiles`: leave empty for standard Claude/Gemini/Codex locations; add only custom folders outside standard paths.
-
-## 4. Safety & Verification
-- Never write API keys, tokens, or private machine paths into tracked repository files.
-- Merge rather than replace; preserve existing Claude hooks, rules, and local overrides.
-- Verify with `list_skills` and validate any modified `.claude/settings.json` JSON + script paths.
-- Finish with a concise report: (a) full startup chain detected (global -> ancestor -> project -> memory -> hooks), (b) targeted creations/updates made, and (c) recommended *Settings -> AI, MCP & Tools* adjustments.
-"#;
-
 fn append_builtin_skills(seen_keys: &mut HashSet<String>, out: &mut Vec<SkillInfo>) {
     let builtins: [(&str, &[&str], &str); 1] = [(
         "rebound-harness",
         &["rebound-setup", "harness-setup", "harness"],
-        BUILTIN_REBOUND_HARNESS_MD,
+        crate::harness_setup::SKILL,
     )];
     for (fallback_name, extra_aliases, raw) in builtins {
         let (name, description) = parse_skill_frontmatter(raw, fallback_name);
@@ -664,7 +607,7 @@ mod tests {
         assert!(txt.contains("Arguments: audit"));
         assert!(txt.contains("AGENTS.md"));
         assert!(txt.contains(".claude/settings.json"));
-        assert!(txt.contains("Settings -> AI, MCP & Tools"));
+        assert!(txt.contains("Settings > AI, MCP & Tools"));
     }
 
     #[test]

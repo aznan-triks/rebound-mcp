@@ -934,6 +934,66 @@ pub fn visible_window_starts_with(prefix: &str) -> bool {
     }
 }
 
+/// A window as the taskbar knows it. Chromium browsers name their profile in `taskbar_id`
+/// ("Chrome.UserData.Profile29"; "Chrome" alone for the first profile).
+#[derive(Debug, Clone)]
+pub struct TaskbarWindow {
+    pub taskbar_id: String,
+    pub title: String,
+}
+
+/// Windows of the process `pid` that have a taskbar identity. Reads only; empty outside Windows.
+pub fn taskbar_windows(pid: u32) -> Vec<TaskbarWindow> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::{HWND, LPARAM};
+        use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+        use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+        use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible};
+        use windows_core::BOOL;
+
+        struct Search {
+            pid: u32,
+            found: Vec<(HWND, String)>,
+        }
+        unsafe extern "system" fn each(hwnd: HWND, param: LPARAM) -> BOOL {
+            let s = unsafe { &mut *(param.0 as *mut Search) };
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            if pid == s.pid && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                let mut buf = [0u16; 1024];
+                let n = unsafe { GetWindowTextW(hwnd, &mut buf) }.max(0) as usize;
+                if n > 0 {
+                    s.found.push((hwnd, String::from_utf16_lossy(&buf[..n])));
+                }
+            }
+            BOOL(1)
+        }
+        // On a thread of its own: this one may already use COM another way.
+        let read = std::thread::spawn(move || {
+            let mut s = Search { pid, found: Vec::new() };
+            let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut s as *mut Search as isize)) };
+            let started = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+            let id_of = |hwnd: HWND| unsafe {
+                let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
+                Some(store.GetValue(&PKEY_AppUserModel_ID).ok()?.to_string()).filter(|id| !id.is_empty())
+            };
+            let out = s.found.into_iter().filter_map(|(h, title)| Some(TaskbarWindow { taskbar_id: id_of(h)?, title })).collect();
+            if started {
+                unsafe { CoUninitialize() };
+            }
+            out
+        });
+        read.join().unwrap_or_default()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = pid;
+        Vec::new()
+    }
+}
+
 /// Returns the PID of the process listening on TCP `port` (native Win32 GetExtendedTcpTable on Windows).
 pub fn listening_pid(port: u16) -> Option<u32> {
     #[cfg(target_os = "windows")]

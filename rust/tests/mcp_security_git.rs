@@ -986,6 +986,8 @@ async fn browser_agent_invocation_guidance_gated_by_browser_rights_in_init_and_c
             && !browser_line.contains("notes-db"),
         "writable init instructions must announce browser-based agent invocation with only non-denied browser MCPs: {ins_rw}"
     );
+    let told = |text: &str| text.contains("You are Gemini, an agent") && text.contains("Another agent like you") && text.contains("Every other site");
+    assert!(ins_rw.starts_with("You are Gemini, an agent"), "an agent is first told who it is: {ins_rw}");
     let first_call_rw = srv_rw
         .call_tool("read_file", json!({ "path": "note.txt" }), Some(&sid_rw))
         .await;
@@ -1000,6 +1002,9 @@ async fn browser_agent_invocation_guidance_gated_by_browser_rights_in_init_and_c
             && !ctx_browser_line.contains("notes-db"),
         "first tool response session context must announce browser-based agent invocation for web clients: {first_call_rw}"
     );
+    assert!(told(ins_rw) && told(&first_call_rw), "who it is and where tabs open, at both places: {first_call_rw}");
+    let me = srv_rw.call_tool("get_current_project", json!({}), Some(&sid_rw)).await;
+    assert!(me.contains("\nYou: Gemini"), "{me}");
 
     // Read-only server blocks browser interaction tools -> must NOT announce browser-based agent invocation.
     let proj_ro = TempDir::new("easymcp-browser-ro");

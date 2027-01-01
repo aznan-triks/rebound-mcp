@@ -3,6 +3,26 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.67.0] - 2027-01-01 — Agents Know Who and Where They Are
+
+### Added
+
+**Plain** :
+- **Each agent is told who it is and where it works**: its name, its conversation, its project, its tab, and the browser profile that tab belongs to. It no longer has to guess.
+- **Two cases it can no longer mix up**: an agent of its own kind is invoked beside it, in its own profile; any other site it opens goes to the profile you chose in **Settings > AI, MCP & Tools > Browser profile for agents' tabs**.
+
+**Technical** :
+- `rust/src/web_agent_sessions/identity.rs`: `you` in `detect_surface` and `list`; the same facts open the server instructions, the first tool answer and `get_current_project`.
+- `profiles.rs`: `learn()` reads the profile of each window from its taskbar identity (Windows), so tabs open in the background at once instead of asking the browser for a page first. Two profiles that cannot be told apart are left unknown.
+
+### Changed
+
+**Plain** :
+- **Setup Harness adapts to your setup**: it lists the AI tools found on your machine (Claude Code, Gemini, Antigravity, Codex, Cursor, Windsurf, OpenCode...) and completes only what these need, instead of assuming Claude Code.
+
+**Technical** :
+- `rust/src/harness_setup.rs` and `harness_setup.md`: the skill is now written for any tool, and ends with what was detected (names, sizes and counts, never contents).
+
 ## [3.66.1] - 2027-01-01 — No Automatic Stop Without the Closing Message
 
 ### Fixed

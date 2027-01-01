@@ -98,7 +98,7 @@ pub struct SessionHub {
     pub last_context_injected_by_client: HashMap<String, Instant>,
 }
 
-fn readable_client_name(raw: &str) -> String {
+pub(crate) fn readable_client_name(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return "Agent".to_string();
@@ -717,6 +717,12 @@ impl SessionHub {
         }
     }
 
+    /// How the agent of a session is told its own name: with its conversation once it has a title.
+    pub fn own_name(&self, session_id: &str) -> Option<String> {
+        let (label, title, _) = self.session_display_info(session_id)?;
+        Some(if title.is_empty() { label } else { format!("{label}, conversation \"{title}\"") })
+    }
+
     /// Returns `(agent_label, conversation_title, combined_display_name)` for a session.
     pub fn session_display_info(&self, session_id: &str) -> Option<(String, String, String)> {
         if session_id.is_empty() {
@@ -1025,7 +1031,7 @@ pub fn browser_agent_invocation_guidance(
         return None;
     }
     let browser_mcps = enabled_browser_mcp_servers(ext_servers);
-    let base = "Browser-based multi-agent invocation (browser rights active): you can invoke and coordinate other AI agents in parallel to offload subtasks, independent reviews, or parallel research using web_agent_sessions (NEVER launch a separate browser for sibling AI chats). Workflow: (1) call web_agent_sessions(action=\"detect_surface\") to identify your own tab, browser & Chrome profile (recommendedParentTargetId), (2) call action=\"spawn\" passing parent_target_id, role, a CONCISE self-contained prompt (prefer file paths or bundle_paths over pasting large code; recommended <= 6000 chars, hard max 16000 chars — spawn automatically informs the worker of Auto-Continue or 1-shot DeepThink mode), AND calibrated autonomy settings: one_shot=true + bundle_paths=[...] for 1-turn DeepSeek/Qwen DeepThink Brain consultations (zero automated replies; action=\"read\" returns BOTH lastThought reasoning trace and lastReply), effort (\"low\"/\"medium\" for quick reads/summaries, \"high\"/\"max\"/\"xhigh\" for complex code/debug/audits), auto_continue (true for multi-turn tasks, false for 1-turn queries), max_turns (estimated turn budget, e.g. 4-8 for focused tool review, 12-25 for coding+tests, 0=unlimited), auto_allow=true, and prompt_preset (\"dev\" for code/tests, \"general\" otherwise) — opens a background tab in the exact same Chrome profile/window and /u/N/ account (up to 3 concurrent workers) and verifies submission (`promptSubmitted: true`), (3) continue your own work or wait via [REBOUND_WAIT:30s], (4) poll action=\"status\" (checks live `workerState`, `thoughtChars` and `autoContinue` turns/status) and adjust with action=\"configure\" if needed, (5) collect replies + `lastThought` with action=\"read\" and clean up with action=\"close\". STRICT TARGETING: ALWAYS pass exact target_id on web_agent_sessions(configure/send/status/read/close), ALWAYS call browser_upload(action=\"list_tabs\") first and pass target_id (plus browser/browser_context_id when helpful) before uploading files, and ALWAYS pass exact hwnd from virtual_mouse(action=\"list_windows\") — never rely on bare URL/title matching when multiple browsers or tabs on the same site (e.g. 2 AI Studio tabs) are open. SINGLE-OWNER CDP: never open direct DevToolsActivePort WebSockets from scripts (triggers Chrome approval modal); use web_agent_sessions, browser_upload, or `rebound-mcp cdp`. If delegated workers will edit files in the same Git repo, instruct each worker to call manage_worktree(action=\"enter\", name=\"<task>\") first";
+    let base = "Browser-based multi-agent invocation (browser rights active): you can invoke and coordinate other AI agents in parallel to offload subtasks, independent reviews, or parallel research using web_agent_sessions (NEVER launch a separate browser for sibling AI chats). Workflow: (1) call web_agent_sessions(action=\"detect_surface\"): `you` says who you are, your tab, browser & profile (recommendedParentTargetId), (2) call action=\"spawn\" passing parent_target_id, role, a CONCISE self-contained prompt (prefer file paths or bundle_paths over pasting large code; recommended <= 6000 chars, hard max 16000 chars — spawn automatically informs the worker of Auto-Continue or 1-shot DeepThink mode), AND calibrated autonomy settings: one_shot=true + bundle_paths=[...] for 1-turn DeepSeek/Qwen DeepThink Brain consultations (zero automated replies; action=\"read\" returns BOTH lastThought reasoning trace and lastReply), effort (\"low\"/\"medium\" for quick reads/summaries, \"high\"/\"max\"/\"xhigh\" for complex code/debug/audits), auto_continue (true for multi-turn tasks, false for 1-turn queries), max_turns (estimated turn budget, e.g. 4-8 for focused tool review, 12-25 for coding+tests, 0=unlimited), auto_allow=true, and prompt_preset (\"dev\" for code/tests, \"general\" otherwise) — opens a background tab, beside you for an agent like you, in the profile set by the user for any other site (up to 3 concurrent workers) and verifies submission (`promptSubmitted: true`), (3) continue your own work or wait via [REBOUND_WAIT:30s], (4) poll action=\"status\" (checks live `workerState`, `thoughtChars` and `autoContinue` turns/status) and adjust with action=\"configure\" if needed, (5) collect replies + `lastThought` with action=\"read\" and clean up with action=\"close\". STRICT TARGETING: ALWAYS pass exact target_id on web_agent_sessions(configure/send/status/read/close), ALWAYS call browser_upload(action=\"list_tabs\") first and pass target_id (plus browser/browser_context_id when helpful) before uploading files, and ALWAYS pass exact hwnd from virtual_mouse(action=\"list_windows\") — never rely on bare URL/title matching when multiple browsers or tabs on the same site (e.g. 2 AI Studio tabs) are open. SINGLE-OWNER CDP: never open direct DevToolsActivePort WebSockets from scripts (triggers Chrome approval modal); use web_agent_sessions, browser_upload, or `rebound-mcp cdp`. If delegated workers will edit files in the same Git repo, instruct each worker to call manage_worktree(action=\"enter\", name=\"<task>\") first";
     if browser_mcps.is_empty() {
         Some(format!("{base}."))
     } else {
@@ -1036,15 +1042,25 @@ pub fn browser_agent_invocation_guidance(
     }
 }
 
+/// First thing an agent is told. An agent that does not know its own name takes the rules of another tool.
+fn who_you_are(project_root: &Path, client: &str) -> String {
+    let project = project_root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = readable_client_name(client);
+    let you = if name == "Agent" { "an agent".into() } else { format!("{name}, an agent") };
+    format!("You are {you} connected through rebound-mcp to the project \"{project}\". Other agents may work on it at the same time (get_current_project lists them).")
+}
+
 pub fn server_instructions(
     project_root: &Path,
     read_only_folders: &HashMap<String, std::path::PathBuf>,
     budget_ms: u64,
     read_only: bool,
+    client: &str,
 ) -> String {
     let budget_sec = (budget_ms as f64 / 1000.0).round() as u64;
     let ext_servers = crate::config::current_mcp_servers_for_project(project_root);
     let mut lines = vec![
+        who_you_are(project_root, client),
         "Before any task, read AGENTS.md at the root of the shared folder if it exists, then the files it points to.".to_string(),
         "At the start of a conversation (or when switching topic), call set_session_title(title) with the short conversation/chat title (include it in your first batch_read, zero confirmation prompt) so rebound-mcp alerts clearly identify which project, agent, and discussion is active or blocked.".to_string(),
         "Your tool calls per response are limited: ALWAYS use batch_read for multiple read-only calls (up to 50 in parallel, zero confirmation prompts), read_files for multiple files, and search_files / find_files instead of opening files one by one.".to_string(),
@@ -1055,6 +1071,7 @@ pub fn server_instructions(
         "When executing multi-step tasks or auto-continued web sessions: update plan_manage as each step completes; if you hit a per-turn tool-call limit before finishing, output a concise checkpoint of what is done and what remains WITHOUT [REBOUND_DONE] or [REBOUND_ASK] (Rebound Auto-Continue will resume you automatically); end with [REBOUND_WAIT:30s] (or another duration) if waiting for an async/external process to finish before re-checking; and end your final response with [REBOUND_DONE] ONLY once every step is complete, or [REBOUND_ASK] when blocked on a human choice, credentials, or owner-only action.".to_string(),
     ];
     if let Some(guidance) = browser_agent_invocation_guidance(read_only, &ext_servers) {
+        lines.push(crate::web_agent_sessions::where_tabs_open());
         lines.push(guidance);
     }
     lines.extend([
@@ -1315,7 +1332,7 @@ pub async fn handle_rpc(
                     "logging": {}
                 },
                 "serverInfo": server_info,
-                "instructions": server_instructions(&root, &tool_ctx.current_read_only_folders(), tool_ctx.current_budget_ms(), read_only)
+                "instructions": server_instructions(&root, &tool_ctx.current_read_only_folders(), tool_ctx.current_budget_ms(), read_only, client)
             }))
         }
         "notifications/initialized"
@@ -1513,15 +1530,18 @@ pub async fn handle_rpc(
                     let ro = tool_ctx.current_read_only_folders();
                     let read_only = *tool_ctx.read_only.read().unwrap();
                     let ext_servers = crate::config::current_mcp_servers_for_project(&root);
-                    let browser_guidance =
-                        browser_agent_invocation_guidance(read_only, &ext_servers);
+                    let (client, _) = hub.lock().unwrap().session_client_and_title(session_id);
+                    let mut about = vec![who_you_are(&root, &client)];
+                    if let Some(guidance) = browser_agent_invocation_guidance(read_only, &ext_servers) {
+                        about.extend([crate::web_agent_sessions::where_tabs_open(), guidance]);
+                    }
                     if let Some(block) = crate::hooks::build_session_context_block(
                         &root,
                         &ro,
                         &rules,
                         session_id,
                         deadline,
-                        browser_guidance.as_deref(),
+                        Some(&about.join("\n")),
                     )
                     .await
                     {

@@ -4,6 +4,7 @@ mod config;
 mod debug_log;
 mod focus_guard;
 mod harness;
+mod harness_setup;
 mod history;
 mod hooks;
 mod icon;

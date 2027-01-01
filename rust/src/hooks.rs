@@ -624,7 +624,7 @@ fn parse_hooks_file(
 
 /// Returns true when `dir` should stop parent-directory traversal (active home, OS temp dir,
 /// or a user-home root whose global `.claude/` is handled explicitly rather than as an ancestor).
-fn is_ancestor_stop_dir(dir: &Path, home_dir: Option<&Path>) -> bool {
+pub(crate) fn is_ancestor_stop_dir(dir: &Path, home_dir: Option<&Path>) -> bool {
     let norm = |p: &Path| {
         display_path(p)
             .trim_end_matches(['\\', '/'])
@@ -1543,7 +1543,7 @@ pub async fn build_session_context_with_home(
         meta_lines.push(guidance.to_string());
     }
     if !meta_lines.is_empty() {
-        push_section("rebound-mcp auto-detected harness", &meta_lines.join("\n"), 2800);
+        push_section("rebound-mcp auto-detected harness", &meta_lines.join("\n"), 3600);
     }
 
     // 2. Claude conversation startup hooks (SessionStart + UserPromptSubmit)

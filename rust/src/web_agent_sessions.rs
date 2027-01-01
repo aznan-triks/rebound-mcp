@@ -14,8 +14,10 @@ use crate::aistudio::ws::{
 use crate::aistudio::{discover_cdp_endpoints, probe_http_cdp_port, CdpEndpoint};
 use crate::config::RulesConfig;
 
+mod identity;
 mod profiles;
-pub use profiles::profile_names;
+pub use identity::where_tabs_open;
+pub use profiles::{agent_profile, profile_names};
 
 pub const MAX_CONCURRENT_CHILDREN: usize = 3;
 pub const MAX_SPAWN_DEPTH: u8 = 1;
@@ -290,7 +292,7 @@ impl WebSurfaceKind {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CdpTab {
     pub target_id: String,
     pub browser_context_id: String,
@@ -4007,6 +4009,7 @@ async fn try_execute_web_agent_sessions_via_extension(
                 Ok(serde_json::to_string_pretty(&json!({
                     "ok": true,
                     "action": action,
+                    "you": identity::you(ctx, rec_idx.map(|i| (&flat_tabs[i], None))),
                     "transport": "extension",
                     "browser": rec_browser,
                     "cdpPort": 0,
@@ -4046,7 +4049,7 @@ async fn try_execute_web_agent_sessions_via_extension(
                 let surface = surface_arg
                     .or_else(|| parent_tab_opt.as_ref().and_then(|t| t.surface))
                     .unwrap_or(WebSurfaceKind::GeminiWeb);
-                if let Some(profile) = profiles::wanted(args, surface) {
+                if let Some(profile) = profiles::wanted(args, surface, identity::site_of(&ctx.client_name)) {
                     return Err(profiles::refuse_extension_only(&profile));
                 }
                 let role = args.get("role").and_then(|v| v.as_str()).unwrap_or("worker").trim().to_string();
@@ -5070,6 +5073,11 @@ pub async fn execute_web_agent_sessions(
         || (target_id.is_none() && matches!(action.as_str(), "configure" | "send" | "status" | "read"));
 
     probe_web_tabs(&mut browsers, ctx, &spawned_ids, step_timeout, need_dom_probe).await;
+    if matches!(action.as_str(), "detect_surface" | "list" | "spawn") {
+        for b in &browsers {
+            profiles::learn(&b.ep, &b.tabs);
+        }
+    }
 
     // Hybrid Extension + CDP dispatch when BOTH transports have live browsers.
     if let Some((mut ext_tabs, ext_clients, ext_scanned)) = ext_snapshot {
@@ -5238,10 +5246,17 @@ pub async fn execute_web_agent_sessions(
                 })
                 .collect();
 
+            let me = recommended_idx.map(|i| {
+                let tab = &merged_tabs[i];
+                let home = browsers.iter().find(|b| b.ep.port == tab.cdp_port && !tab.target_id.starts_with("ext:"));
+                (tab, home.and_then(|b| profiles::profile_of(&b.ep, tab)))
+            });
+            let you = identity::you(ctx, me);
             close_all_browsers(browsers).await;
             return Ok(serde_json::to_string_pretty(&json!({
                 "ok": true,
                 "action": action,
+                "you": you,
                 "transport": rec_transport,
                 "browser": rec_browser,
                 "cdpPort": rec_port,
@@ -5255,7 +5270,7 @@ pub async fn execute_web_agent_sessions(
                     "defaultEffort": DEFAULT_EFFORT,
                     "defaultChildMaxTurns": DEFAULT_CHILD_MAX_TURNS,
                 },
-                "workflowHint": "Pass parent_target_id=recommendedParentTargetId on spawn, and exact target_id on configure/send/status/read/close so child chats always open in YOUR exact browser & profile.",
+                "workflowHint": "Pass parent_target_id=recommendedParentTargetId on spawn, and exact target_id on configure/send/status/read/close. `you` says who and where you are, and where each tab opens.",
                 "activeTab": active_inspection,
                 "openWebAiTabs": web_tabs_json,
                 "spawnedChildren": children,
@@ -5284,7 +5299,7 @@ pub async fn execute_web_agent_sessions(
             let child = surface_arg.or(picked_surface).unwrap_or(WebSurfaceKind::GeminiWeb);
             match picked_res {
                 // Opened by the browser itself, not beside the chat.
-                _ if profiles::wanted(args, child).is_some() => {}
+                _ if profiles::wanted(args, child, identity::site_of(&ctx.client_name)).is_some() => {}
                 Err(e) => {
                     close_all_browsers(browsers).await;
                     return Err(e);
@@ -5516,9 +5531,11 @@ pub async fn execute_web_agent_sessions(
                     })
                     .collect();
 
+                let me = recommended_idx.map(|i| (&flat_tabs[i], profiles::profile_of(&browsers[tab_owner[i]].ep, &flat_tabs[i])));
                 let out = json!({
                     "ok": true,
                     "action": action,
+                    "you": identity::you(ctx, me),
                     "browser": rec_browser,
                     "cdpPort": rec_port,
                     "browsersScanned": scanned,
@@ -5531,7 +5548,7 @@ pub async fn execute_web_agent_sessions(
                         "defaultEffort": DEFAULT_EFFORT,
                         "defaultChildMaxTurns": DEFAULT_CHILD_MAX_TURNS,
                     },
-                    "workflowHint": "To spawn a parallel worker in YOUR exact browser profile & window: call action='spawn' with parent_target_id=recommendedParentTargetId, role='<label>', effort='high'|'max'|'medium'|'low', auto_continue=true|false, max_turns=<estimated turns, 0=unlimited>, prompt_preset='dev'|'general', and prompt='<self-contained task>'. Always pass exact target_id on configure/send/status/read/close.",
+                    "workflowHint": "`you` says who and where you are, and where each tab opens. To spawn a parallel worker: call action='spawn' with parent_target_id=recommendedParentTargetId, role='<label>', effort='high'|'max'|'medium'|'low', auto_continue=true|false, max_turns=<estimated turns, 0=unlimited>, prompt_preset='dev'|'general', and prompt='<self-contained task>'. Always pass exact target_id on configure/send/status/read/close.",
                     "activeTab": active_inspection,
                     "openWebAiTabs": web_tabs_json,
                     "spawnedChildren": children,
@@ -5560,7 +5577,7 @@ pub async fn execute_web_agent_sessions(
                 let surface = surface_arg
                     .or_else(|| known_parent.and_then(|i| flat_tabs[i].surface))
                     .unwrap_or(WebSurfaceKind::GeminiWeb);
-                let profile = match profiles::wanted(args, surface) {
+                let profile = match profiles::wanted(args, surface, identity::site_of(&ctx.client_name)) {
                     Some(name) => {
                         let eps: Vec<CdpEndpoint> = browsers.iter().map(|b| b.ep.clone()).collect();
                         Some(profiles::find(&eps, &name, known_parent.map(|i| tab_owner[i]))?)
@@ -5626,7 +5643,7 @@ pub async fn execute_web_agent_sessions(
                 let guard_prof =
                     account_guard_profile(&browsers[b_idx].ep.browser, &build_new_chat_url(surface, &acct_prefix, None));
                 let child_context = match &profile {
-                    Some(p) => profiles::known_context(&browsers[b_idx].ep, &p.folder),
+                    Some(p) => profiles::known_context(&browsers[b_idx].ep, &p.folder, &browsers[b_idx].tabs),
                     None => beside.map(|t| t.browser_context_id.clone()).filter(|c| !c.is_empty()),
                 };
                 let active_on_surface = flat_tabs

@@ -3055,7 +3055,7 @@
   function buildHarnessCommandPrompt(projectName) {
     const cleanProj = String(projectName || '').trim();
     const scope = cleanProj ? ` for project "${cleanProj}"` : '';
-    return `${HARNESS_COMMAND}${scope} — Call use_skill(name="rebound-harness") first, then trace Claude's real conversation startup hierarchy (global ~/.claude, ancestor workspace, project CLAUDE.md/.claude/rules, per-project MEMORY.md, SessionStart/UserPromptSubmit/PreToolUse/PostToolUse hooks, plugins, .mcp.json) to audit and synchronize the Rebound harness without duplicating inherited layers or overwriting user rules.`;
+    return `${HARNESS_COMMAND}${scope} — Call use_skill(name="rebound-harness") first: it says who and where you are and which AI tools this user has. Follow it to check and complete how agents start on this project, for these tools only, without duplicating inherited layers or overwriting user rules.`;
   }
 
   function isContextAmnesiaReply(text) {
