@@ -920,6 +920,10 @@ public class GoneNode { public FakeInfo Current { get { throw new Exception("the
 public class FakeWalker { int n; public object GetFirstChild(object from) { return ++n % 3 == 0 ? (object)new GoneNode() : new FakeNode(); }
   public object GetParent(object n) { return null; }
   public object GetNextSibling(object n) { throw new Exception("the window is gone"); } }';"#;
+    // The first PowerShell of a cold machine compiles and loads for a long time (over 20 s seen on a GitHub runner):
+    // that wait is the machine's, so it happens here, and the limit below measures the scripts alone.
+    let warm = format!("{fake}Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes;[Console]::Out.Write('warm')");
+    assert_eq!(windows_cdp::run_hidden_powershell(&warm, Duration::from_secs(120)).unwrap(), "warm");
     // Each one goes on to its own end: the approver used to stop at the first control that vanished, and the
     // question of the browser stayed without an answer.
     let scripts = [
@@ -941,4 +945,47 @@ public class FakeWalker { int n; public object GetFirstChild(object from) { retu
     assert!(begun.elapsed() < Duration::from_secs(8));
     let long = windows_cdp::run_hidden_powershell("[Console]::Out.Write('x' * 300000)", Duration::from_secs(20)).unwrap();
     assert_eq!(long.len(), 300_000);
+}
+
+/// `detect_surface` gives an agent the port of its browser. Given back, that port said "no browser" for the everyday
+/// one, which tells its port in a file only. Each part runs in a process of its own: a stand-in named like the browser,
+/// and an agent that looks for it in another home.
+#[cfg(target_os = "windows")]
+#[test]
+fn the_port_of_the_everyday_browser_finds_it_again() {
+    let me = std::env::current_exe().unwrap();
+    let said = |home: &Path| home.join(r"Google\Chrome\User Data\DevToolsActivePort");
+    if let Ok(role) = std::env::var("REBOUND_TEST_ROLE") {
+        let file = said(Path::new(&std::env::var("LOCALAPPDATA").unwrap()));
+        if role == "browser" {
+            let door = std::net::TcpListener::bind((LOOPBACK_HOST, 0)).unwrap();
+            fs::write(&file, format!("{}\n/devtools/browser/x", door.local_addr().unwrap().port())).unwrap();
+            for mut visitor in door.incoming().flatten() {
+                let _ = std::io::Write::write_all(&mut visitor, b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        }
+        let (port, _) = discovery::parse_devtools_active_port(&fs::read_to_string(&file).unwrap()).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let found = rt.block_on(cdp_endpoints_on_port(port)).unwrap();
+        assert_eq!((found.len(), found[0].port, found[0].source.as_str()), (1, port, "DevToolsActivePort"));
+        return;
+    }
+    let home = std::env::temp_dir().join(format!("rebound-everyday-{}", std::process::id()));
+    fs::create_dir_all(said(&home).parent().unwrap()).unwrap();
+    fs::copy(&me, home.join("chrome.exe")).unwrap();
+    let play = |exe: &Path, role: &str| {
+        let mut part = std::process::Command::new(exe);
+        part.args(["the_port_of_the_everyday_browser", "--nocapture"]).env("REBOUND_TEST_ROLE", role).env("LOCALAPPDATA", &home);
+        part
+    };
+    let mut browser = play(&home.join("chrome.exe"), "browser").stdout(Stdio::null()).spawn().unwrap();
+    let begun = Instant::now();
+    while !said(&home).exists() && begun.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let agent = play(&me, "agent").output().unwrap();
+    let _ = browser.kill();
+    let _ = browser.wait();
+    let _ = fs::remove_dir_all(&home);
+    assert!(agent.status.success(), "{}{}", String::from_utf8_lossy(&agent.stdout), String::from_utf8_lossy(&agent.stderr));
 }

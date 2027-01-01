@@ -8,7 +8,7 @@ use crate::aistudio::normalize_browser_family;
 use crate::aistudio::ws::{
     base64_encode, probe_ui_ext_clients, send_ui_ext_command, CdpSessionClient as CdpClient,
 };
-use crate::aistudio::{discover_cdp_endpoints, probe_http_cdp_port, CdpEndpoint};
+use crate::aistudio::{cdp_endpoints_on_port, discover_cdp_endpoints, CdpEndpoint};
 use crate::config::RulesConfig;
 use crate::security::resolve_browser_upload_paths;
 
@@ -485,24 +485,7 @@ fn js_tab_identity_probe() -> &'static str {
 
 async fn resolve_cdp_endpoints(explicit_port: Option<u16>) -> Result<Vec<CdpEndpoint>> {
     if let Some(port) = explicit_port {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_millis(800))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        if let Some(ep) = probe_http_cdp_port(&client, port, "Explicit CDP").await {
-            return Ok(vec![ep]);
-        }
-        // Fallback: check if DevToolsActivePort matches this explicit port.
-        let eps: Vec<CdpEndpoint> = discover_cdp_endpoints(Some(port))
-            .await
-            .into_iter()
-            .filter(|e| e.port == port)
-            .collect();
-        if !eps.is_empty() {
-            return Ok(eps);
-        }
-        bail!("No Chromium CDP endpoint responded on 127.0.0.1:{port}");
+        return cdp_endpoints_on_port(port).await;
     }
 
     let eps = discover_cdp_endpoints(None).await;

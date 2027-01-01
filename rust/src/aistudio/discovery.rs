@@ -338,6 +338,25 @@ pub async fn probe_http_cdp_port(client: &reqwest::Client, port: u16, label: &st
     })
 }
 
+/// The browser behind a port an agent names. The everyday browser only says its port in a file, which
+/// `discover_cdp_endpoints(Some(port))` skips once the port itself has not answered: hence the search without a port.
+pub async fn cdp_endpoints_on_port(port: u16) -> Result<Vec<CdpEndpoint>> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(800))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    if let Some(ep) = probe_http_cdp_port(&client, port, "Explicit CDP").await {
+        return Ok(vec![ep]);
+    }
+    let mut found = discover_cdp_endpoints(None).await;
+    found.retain(|ep| ep.port == port);
+    if found.is_empty() {
+        bail!("No Chromium CDP endpoint responded on 127.0.0.1:{port}");
+    }
+    Ok(found)
+}
+
 pub async fn discover_cdp_endpoints(preferred_port: Option<u16>) -> Vec<CdpEndpoint> {
     discover_cdp_endpoints_excluding(preferred_port, &HashSet::new()).await
 }

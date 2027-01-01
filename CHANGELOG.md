@@ -23,6 +23,14 @@ All notable changes to this project are documented in this file.
 **Technical** :
 - `rust/src/harness_setup.rs` and `harness_setup.md`: the skill is now written for any tool, and ends with what was detected (names, sizes and counts, never contents).
 
+### Fixed
+
+**Plain** :
+- **The everyday browser is found again by its number**: rebound-mcp gave agents the number of your browser, then answered "no browser" when they gave it back.
+
+**Technical** :
+- `cdp_endpoints_on_port()` (`rust/src/aistudio/discovery.rs`), shared by `web_agent_sessions` and `browser_upload`: an explicit `cdp_port` also matches a browser that only writes `DevToolsActivePort`. Automatic reconnection is unchanged.
+
 ## [3.66.1] - 2027-01-01 — No Automatic Stop Without the Closing Message
 
 ### Fixed
