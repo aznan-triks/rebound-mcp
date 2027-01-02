@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.65.1';
+  const AUTOCONTINUE_VERSION = '3.67.1';
 
   function compareSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
@@ -4389,7 +4389,11 @@
   }
 
   registerAdapter('gemini', {
-    /** At the limit: takes the first free model that can still answer. None: the model in use is put back. */
+    /**
+     * At the limit: takes the first free model that can still answer.
+     * The banner can stay on screen although the model taken answers (seen live 2027-01-02), so it only proves a model is free when it
+     * goes away. When it never does, the lightest model is kept (`unsure`): only the answer to the closing tells.
+     */
     async takeFreeModel(doc) {
       const root = doc || document;
       const models = await openGeminiModels(root);
@@ -4405,6 +4409,10 @@
           clear = this.detectRateLimit(root) ? 0 : clear + 1;
         }
         if (clear >= 2) return { ok: true, from: { id: from.id, label: from.label }, to: { id: to.id, label: to.label } };
+      }
+      const first = models.find(m => m.usable);
+      if (first && await takeGeminiModel(root, first.id)) {
+        return { ok: true, unsure: true, from: { id: from.id, label: from.label }, to: { id: first.id, label: first.label } };
       }
       await takeGeminiModel(root, from.id);
       return { ok: false, tried: others.length };
@@ -9673,11 +9681,27 @@
       return Boolean(typeof mine.compareDocumentPosition === 'function' && (mine.compareDocumentPosition(answer) & 2));
     }
 
+    /** The closing is being written by a free model: until it is given up on, a limit banner speaks of the other model. */
+    function closingOnFreeModel() {
+      return Boolean(state.modelChange && state.sessionWrapUpSent && !(stalePendingUserSig && stalePendingUserSig === buildLiveDomProbe().userSig));
+    }
+
+    function currentRateLimit() {
+      if (typeof adapter.detectRateLimit !== 'function' || closingOnFreeModel()) return null;
+      return adapter.detectRateLimit(document);
+    }
+
+    function waitingForAnswer() {
+      if (closingOnFreeModel()) return lastMessageUnanswered();
+      return typeof adapter.hasPendingUnansweredUserTurn === 'function' && adapter.hasPendingUnansweredUserTurn(document);
+    }
+
     /** The closing was answered by another model: the user finds back the one they had chosen. */
     function giveModelBack() {
       const change = state.modelChange;
       if (!change) return;
       state.modelChange = null;
+      if (change.from.id === change.to.id) return;
       Promise.resolve(adapter.putModelBack(document, change)).then(done => {
         if (done === 'kept') return; // the user chose another one since
         addLog('info', done ? `Model put back: ${change.from.label}` : `Could not put the model back (${change.from.label})`, Boolean(done));
@@ -10352,7 +10376,7 @@
         return;
       }
 
-      const hasActiveRateLimitNow = Boolean(typeof adapter.detectRateLimit === 'function' && adapter.detectRateLimit(document));
+      const hasActiveRateLimitNow = Boolean(currentRateLimit());
       const hasActiveErrNow = Boolean(typeof adapter.detectErrorText === 'function' && adapter.detectErrorText(document));
       if (stalePendingUserSig && liveProbe.userSig !== stalePendingUserSig) {
         stalePendingUserSig = '';
@@ -10361,8 +10385,7 @@
         !hasActiveRateLimitNow &&
         !hasActiveErrNow &&
         !waitedThrottleKey &&
-        typeof adapter.hasPendingUnansweredUserTurn === 'function' &&
-        adapter.hasPendingUnansweredUserTurn(document)
+        waitingForAnswer()
       );
       let pendingUserActive = rawPendingUser &&
         !(stalePendingUserSig && stalePendingUserSig === liveProbe.userSig) &&
@@ -10610,7 +10633,7 @@
       const confirmBtn = typeof adapter.findConfirmButton === 'function' ? adapter.findConfirmButton(document) : null;
       const retryBtn = adapter.findRetryButton(document);
       const errorText = adapter.detectErrorText(document);
-      const activeRateLimit = typeof adapter.detectRateLimit === 'function' ? adapter.detectRateLimit(document) : null;
+      const activeRateLimit = currentRateLimit();
 
       const hasArmedDraft = Boolean(state.composerDraftArmed && draftInfo.hasDraft);
       const hasQueuedAttach = Boolean(
@@ -11013,7 +11036,7 @@
         handleCriticalAccountRisk(accountRisk, turnKey);
         return;
       }
-      const rateLimit = typeof adapter.detectRateLimit === 'function' ? adapter.detectRateLimit(document) : null;
+      const rateLimit = currentRateLimit();
       const settledSig = `${turnKey}:${Boolean(continueBtn)}:${Boolean(confirmBtn)}:${Boolean(retryBtn)}`;
       if (pendingSettleSig && settledSig !== pendingSettleSig) {
         // Content or controls changed during settleMs -> still streaming; wait another settle window.
@@ -11235,7 +11258,7 @@
       const answerWillNotCome = lostToLimit || (closingUnanswered && Boolean(stalePendingUserSig) && stalePendingUserSig === userSigNow);
       const snapshot = {
         isGenerating: false,
-        pendingUserTurn: !answerWillNotCome && typeof adapter.hasPendingUnansweredUserTurn === 'function' && adapter.hasPendingUnansweredUserTurn(document),
+        pendingUserTurn: !answerWillNotCome && waitingForAnswer(),
         hasUserAttachment,
         hasUserDraft,
         isTypingDraft,
@@ -11311,6 +11334,13 @@
         } else {
           addLog('info', 'Limit reached and no free model can answer: waiting for the reset, then the work goes on', false);
         }
+      }
+      if (effectiveDecision.needsFreeModel && state.modelChange && state.modelChange.unsure && closingUnanswered) {
+        // That model was limited too: the closing was lost, the work goes on after the reset.
+        addLog('info', `${state.modelChange.to.label} did not answer either: waiting for the reset, then the work goes on`, false);
+        state.sessionWrapUpSent = false;
+        state.closingDue = '';
+        giveModelBack();
       }
       if (effectiveDecision.action !== 'wait' || effectiveDecision.reason === 'no_turn_text') {
         state.justEnabled = false;

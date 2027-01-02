@@ -7966,21 +7966,22 @@ function freePort() {
       const gemPage = ACS.getAdapterForHost('gemini.google.com');
       const RESET = '03:28';
       const limitedPage = o => {
-        const p = Object.assign({ pct: 40, usable: ['auto'], model: 'neon', limited: false, picks: [], error: '', downgrade: null, busy: false }, o);
+        const p = Object.assign({ pct: 40, usable: ['auto'], model: 'neon', limited: false, picks: [], error: '', downgrade: null, busy: false, sticky: false }, o);
+        const blocked = () => p.limited && (p.sticky || !p.usable.includes(p.model));
         const NAMES = { auto: 'Auto Adapts to your needs', helium: 'Everyday help Helium', neon: 'Deeper analysis Neon', carbon: 'Code and complex work Carbon' };
         p.adapter = env => ({
           detectUsageWarning: () => ({ matched: true, pct: p.pct, rawText: `${p.pct}%` }),
-          detectRateLimit: () => (p.limited && !p.usable.includes(p.model)
+          detectRateLimit: () => (blocked()
             ? { limited: true, waitSeconds: 12600, resetAtMs: nowMs + 12600000, resetLabel: RESET, rawText: `Limit reached · Resets at ${RESET}` } : null),
           detectModelDowngrade: () => p.downgrade,
           detectErrorText: () => p.error,
           hasPendingUnansweredUserTurn: () => {
-            if (p.error || (p.limited && !p.usable.includes(p.model))) return false;
+            if (p.error || blocked()) return false;
             const mine = env.users[env.users.length - 1];
             return Boolean(mine && (mine.compareDocumentPosition(env.turns[env.turns.length - 1]) & 2));
           },
           isGenerating: () => p.busy,
-          submitPrompt: async (d, text) => { env.sent.push(text); env.ask(text); p.busy = true; return { ok: true }; },
+          submitPrompt: async (d, text) => { env.sent.push(text); env.ask(text); p.busy = !p.slowStart && !(p.limited && !p.usable.includes(p.model)); return { ok: true }; },
           takeFreeModel: gemPage.takeFreeModel,
           putModelBack: gemPage.putModelBack,
         });
@@ -8060,7 +8061,7 @@ function freePort() {
         await advance(20000);
         return expect({ closings: [e.closings(), 1], model: [p.model, 'helium'], 'menu left open': [p.menuOpen(), false] });
       });
-      await test('W3 no free model left: nothing is sent, the model is put back, the work resumes after the reset', async () => {
+      await test('W3 no free model left: one closing is tried, the model is put back, the work resumes after the reset', async () => {
         const p = limitedPage({ usable: ['carbon'] });
         const e = await workThen(p, x => { p.pct = 100; p.limited = true; x.answer(NEXT_REPLY); });
         await advance(600000);
@@ -8068,7 +8069,7 @@ function freePort() {
         p.limited = false;
         p.pct = 2;
         await advance(60000);
-        return expect({ 'sent at the limit': [waiting.sent, 1], model: [waiting.model, 'neon'], on: [waiting.on, true], 'reset shown': [waiting.why, true], 'models tried once': [waiting.picks, 3], 'sent after the reset': [e.sent.length, 2], closings: [e.closings(), 0] });
+        return expect({ 'sent at the limit': [waiting.sent, 2], model: [waiting.model, 'neon'], on: [waiting.on, true], 'reset shown': [waiting.why, true], 'models tried once': [waiting.picks, 4], 'sent after the reset': [e.sent.length, 3], closings: [e.closings(), 1] });
       });
       await test('W3 the limit swallowed a work message and no free model is left: the work resumes after the reset', async () => {
         const p = limitedPage({ usable: [] });
@@ -8076,9 +8077,25 @@ function freePort() {
         await advance(600000);
         const waiting = { sent: e.sent.length, on: e.state().enabled };
         p.limited = false; p.pct = 2;
-        for (let i = 0; i < 12 && e.sent.length < 2; i += 1) await advance(10000);
-        return expect({ worked: [e.worked, true], 'sent at the limit': [waiting.sent, 1], on: [waiting.on, true], 'sent after the reset': [e.sent.length, 2], closings: [e.closings(), 0] });
+        for (let i = 0; i < 12 && e.sent.length < 3; i += 1) await advance(10000);
+        return expect({ worked: [e.worked, true], 'sent at the limit': [waiting.sent, 2], on: [waiting.on, true], 'sent after the reset': [e.sent.length, 3], closings: [e.closings(), 1] });
       });
+      await test('W10 the script carries the version shipped, or open pages keep the old one after an update', () => expect({
+        version: [ACS.AUTOCONTINUE_VERSION, JSON.parse(fs.readFileSync(path.join(__dirname, 'extensions/aistudio-bridge/manifest.json'), 'utf8')).version],
+      }));
+      // Seen live on 2027-01-02: "Limit reached" stays on screen although the model taken answers.
+      for (const model of ['neon', 'auto']) {
+        await test(`W9 the limit banner never goes away, chat on ${model}: the closing still goes out, once, and its answer is seen`, async () => {
+          const p = limitedPage({ sticky: true, model, slowStart: true });
+          const e = await workThen(p, x => { p.pct = 100; p.limited = true; x.answer(NEXT_REPLY); });
+          const during = { closings: e.closings(), model: p.model };
+          p.busy = true;
+          await advance(20000);
+          e.answer('State saved, step 3 comes next.');
+          await advance(30000);
+          return expect({ worked: [e.worked, true], closings: [during.closings, 1], 'model while closing': [during.model, 'auto'], 'messages in total': [e.sent.length, 2], 'model at the end': [p.model, model], on: [e.state().enabled, false], 'menu left open': [p.menuOpen(), false] });
+        });
+      }
       await test('W4 closing switched off by the user: no closing, no other model', async () => {
         const p = limitedPage();
         const e = p.open(mount({ adapter: p.adapter }));
@@ -8115,15 +8132,15 @@ function freePort() {
         await advance(20000);
         return expect({ first: [first, 1], 'after the limit': [again.closings, 2], model: [again.model, 'auto'], 'closings in total': [e.closings(), 2], 'model at the end': [p.model, 'neon'] });
       });
-      await test('W6 the closing is left without an answer and no free model is left: it goes out again after the reset', async () => {
+      await test('W6 the closing is left without an answer and no free model is left: one more try, then the work resumes after the reset', async () => {
         const p = limitedPage({ usable: [] });
         const e = await workThen(p, x => { p.pct = 93; x.answer(NEXT_REPLY); });
         p.pct = 100; p.limited = true; p.busy = false;
         await advance(600000);
         const waiting = { closings: e.closings(), on: e.state().enabled, why: e.state().statusReason.includes(RESET) };
         p.limited = false; p.pct = 2;
-        for (let i = 0; i < 60 && e.closings() < 2; i += 1) await advance(10000);
-        return expect({ 'closings at the limit': [waiting.closings, 1], on: [waiting.on, true], 'reset shown': [waiting.why, true], 'closings after the reset': [e.closings(), 2], 'messages in total': [e.sent.length, 3] });
+        for (let i = 0; i < 60 && e.sent.length < 4; i += 1) await advance(10000);
+        return expect({ 'closings at the limit': [waiting.closings, 2], on: [waiting.on, true], 'reset shown': [waiting.why, true], 'closings in total': [e.closings(), 2], 'messages in total': [e.sent.length, 4] });
       });
       await test('W6 the closing was answered and the limit falls after it: Auto stops, nothing more is sent', async () => {
         const p = limitedPage();

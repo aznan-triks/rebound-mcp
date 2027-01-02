@@ -3,6 +3,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.67.1] - 2027-01-02 — The Closing Message Goes Out at the Limit
+
+### Fixed
+
+**Plain** :
+- **"Limit reached" no longer leaves a Gemini chat without its closing message.** Gemini keeps that banner on screen even when a lighter model still answers; Auto believed the banner and waited for the reset. It now sends the closing with the lightest model, then puts your model back.
+- **Open chats take the new Auto right after an update**, without reloading the page.
+
+**Technical** :
+- `takeFreeModel()` keeps the first usable model (`unsure`) when the banner never clears; `currentRateLimit()` ignores the banner while that model writes the closing. If it does not answer either, Auto waits for the reset and resumes the work.
+- `AUTOCONTINUE_VERSION` had stayed at 3.65.1, so mounted pages refused the newer script; a test now ties it to the manifest version.
+
 ## [3.67.0] - 2027-01-01 — Agents Know Who and Where They Are
 
 ### Added
