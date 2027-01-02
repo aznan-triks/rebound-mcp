@@ -6,6 +6,8 @@
   }
   if (root) {
     root.ReboundAiStudioPower = api;
+    // Firefox content scripts: `globalThis` and `window` are two objects, and the other scripts read `window`.
+    if (typeof window !== 'undefined' && window !== root) window.ReboundAiStudioPower = api;
   }
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';

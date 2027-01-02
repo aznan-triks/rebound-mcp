@@ -3647,20 +3647,117 @@ async function controlesDefauts({ cdp, ok, ui, mcpA, mcpB, projA, projB, nouveau
       JSON.stringify(radarRes)
     );
 
+    // 6e2. Nothing cut or overlapping in the Studio at the author's window size (screenshot of 2027-01-02)
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 984, height: 903, deviceScaleFactor: 1, mobile: false });
+    await sleep(500);
+    const layoutRes = await cdp.evalJson(`(async () => {
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      const box = el => el.getBoundingClientRect();
+      const cut = el => el.scrollWidth > el.clientWidth + 1;
+      const out = {};
+      majCarteSpatiale('host', 'C:/elsewhere/file.json');
+      const list = document.getElementById('chg-liste');
+      document.querySelector('.insp-tab[data-insp="changements"]').click();
+      await wait(150);
+      const row = list.querySelector('.chg-item');
+      if (row) for (let i = 0; i < 40; i++) list.append(row.cloneNode(true));
+      out.rowHeight = row ? Math.round(box(row).height) : 0;
+      list.replaceChildren(...[...list.children].slice(0, -40));
+      document.getElementById('chg-compte').textContent = '128';
+      document.getElementById('fil-compte').textContent = '128';
+      out.tabsCut = [...document.querySelectorAll('#pane-fil .insp-tab > span:first-child')].filter(cut).map(e => e.textContent);
+      const strip = box(document.getElementById('mcp-direct'));
+      const map = box(document.getElementById('studio-map'));
+      out.mapBelowStrip = map.top >= strip.bottom;
+      out.chipsInside = [...document.querySelectorAll('#mcp-direct .agent')].every(a => {
+        const r = box(a);
+        return r.top >= strip.top && r.bottom <= strip.bottom && a.querySelector('b').getBoundingClientRect().top >= r.top && a.querySelector('small, b').getBoundingClientRect().bottom <= r.bottom;
+      });
+      out.barCut = [...document.querySelectorAll('#studio-timeline button, #studio-timeline select')].filter(e => e.offsetWidth && !e.closest('.tl-popover') && cut(e)).map(e => e.id);
+      document.getElementById('filmer').click();
+      await wait(80);
+      const pop = box(document.getElementById('film-pop'));
+      out.menuInside = pop.left >= 0 && pop.right <= innerWidth && pop.top >= 0 && pop.bottom <= innerHeight;
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      out.menuClosedByEscape = document.getElementById('film-pop').hidden;
+      const pill = document.getElementById('barre-agents-pill');
+      pill.hidden = false; pill.classList.add('au-travail');
+      out.pillClickable = getComputedStyle(pill).pointerEvents !== 'none' && getComputedStyle(pill, '::before').content === 'none';
+      out.one = t('ui.studio.calls_count', { count: 1 });
+      out.many = t('ui.studio.calls_count', { count: 12 });
+      // Three agents on the same line: no label on top of another, none over the bottom bar
+      const anim = ANIME; const target = document.querySelector('#editeur');
+      for (const id of ['lay-a', 'lay-b', 'lay-c']) {
+        infoSession(id).label = id; infoSession(id).baseLabel = id;
+        await deplacerCurseurVers(target, 'A long sentence about a very long file name.json', false, true, id);
+      }
+      await wait(400);
+      const labels = [...document.querySelectorAll('#agent-curseurs .agent-bulle')].map(box);
+      out.labels = labels.length;
+      out.overlaps = labels.filter((a, i) => labels.some((b, j) => j > i && a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1)).length;
+      const bar = box(document.getElementById('studio-timeline'));
+      out.labelsOverBar = labels.filter(l => l.bottom > bar.top).length;
+      for (const id of ['lay-a', 'lay-b', 'lay-c']) sessionMetaMap.delete(id);
+      effacerCurseurs();
+      definirVisibiliteMinimap(false);
+      carteFermeeManuellement = false;
+      out.pageOverflow = document.documentElement.scrollWidth > innerWidth;
+      // A chain of single folders is one row
+      const saved = racine;
+      racine = { el: document.createElement('div'), enfants: new Map() };
+      ajouterFichier('one/two/three/four/file.txt', false, true);
+      ajouterFichier('flat/a.txt', false, true); ajouterFichier('flat/b.txt', false, true);
+      compacterArbre();
+      out.rows = [...racine.el.querySelectorAll('details:not(.relais) > summary')].map(x => x.textContent.replace(/^\\S+ /, ''));
+      racine = saved;
+      return out;
+    })()`);
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 800, deviceScaleFactor: 1, mobile: false });
+    await sleep(500);
+    const narrowRes = await cdp.evalJson(`(() => {
+      const nav = document.querySelector('.barre .onglets');
+      const tabs = [...nav.querySelectorAll('button')].filter(b => b.offsetWidth).map(b => b.getBoundingClientRect());
+      const right = [...document.querySelector('.barre-droite').children].filter(e => e.offsetWidth).map(e => e.getBoundingClientRect());
+      const box = nav.getBoundingClientRect();
+      return {
+        tabs: tabs.length,
+        outside: tabs.filter(b => b.left < box.left - 1 || b.right > box.right + 1).length,
+        covered: right.filter(e => tabs.some(b => e.left < b.right - 1 && e.right > b.left + 1)).length,
+        pageOverflow: document.documentElement.scrollWidth > innerWidth,
+      };
+    })()`);
+    await cdp.send('Emulation.clearDeviceMetricsOverride');
+    await sleep(300);
+    ok('6e3. At 390 px wide, every main tab is whole and nothing covers it',
+      narrowRes.tabs >= 5 && !narrowRes.outside && !narrowRes.covered && !narrowRes.pageOverflow, JSON.stringify(narrowRes));
+    ok(
+      '6e2. Studio at 984x903: readable change rows, whole tabs, strip and zone map apart, cursor labels apart, clickable agents pill, record menu on screen',
+      layoutRes.rowHeight >= 30 && !layoutRes.tabsCut.length && layoutRes.mapBelowStrip && layoutRes.chipsInside &&
+        !layoutRes.barCut.length && layoutRes.menuInside && layoutRes.menuClosedByEscape && layoutRes.pillClickable &&
+        /^1 (call|appel)$/.test(layoutRes.one) && /^12 (calls|appels)$/.test(layoutRes.many) &&
+        layoutRes.labels >= 3 && !layoutRes.overlaps && !layoutRes.labelsOverBar && !layoutRes.pageOverflow &&
+        layoutRes.rows.join('|') === '…/two/three/four|flat',
+      JSON.stringify(layoutRes)
+    );
+
     // 6f. Recordings Library Dock (no forced modal on stop, close != delete), Saved Sessions Archive Mode & Record Replay
     const videoSessionsRes = await cdp.evalJson(`(async () => {
       const origGdm = navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia;
       const origMR = window.MediaRecorder;
       const origFfmpeg = aFfmpeg;
+      const origCrop = window.CropTarget;
+      const croppedTo = [];
       const sleepMs = ms => new Promise(r => setTimeout(r, ms));
       try {
         // Disable FFmpeg for mock dummy blob bytes so server stores raw cleanly without FFmpeg error
         aFfmpeg = false;
+        window.CropTarget = { fromElement: async el => ({ id: el.id }) };
         const fakeTrack = {
           kind: 'video',
           stop() {},
           getSettings() { return { width: 1280, height: 720 }; },
           addEventListener() {},
+          async cropTo(target) { croppedTo.push(target.id); },
         };
         const fakeStream = { getVideoTracks: () => [fakeTrack], getTracks: () => [fakeTrack] };
         if (!navigator.mediaDevices) navigator.mediaDevices = {};
@@ -3693,7 +3790,11 @@ async function controlesDefauts({ cdp, ok, ui, mcpA, mcpB, projA, projB, nouveau
 
         // 1) Start and stop a live recording -> must NOT force #film-modal, must appear in Recordings library
         document.getElementById('filmer').click();
+        await sleepMs(60);
+        const menuOpened = !document.getElementById('film-pop').hidden;
+        document.getElementById('filmer-direct').click();
         await sleepMs(120);
+        const menuClosedWhileFilming = document.getElementById('film-pop').hidden && !document.getElementById('filmer').offsetWidth;
         const recRunning = !!document.body.classList.contains('filme');
         document.getElementById('filmer-stop').click();
         await sleepMs(450);
@@ -3733,9 +3834,9 @@ async function controlesDefauts({ cdp, ok, ui, mcpA, mcpB, projA, projB, nouveau
 
         // 4) Record replay from Archive mode (speed 4x) -> auto-stops at end and adds replay recording to library
         const recCountBeforeReplay = recordingsList.length;
-        document.getElementById('filmer-replay').click();
+        document.getElementById('filmer').click();
         await sleepMs(100);
-        const replayPopOpen = !document.getElementById('replay-rec-pop').hidden;
+        const replayPopOpen = !document.getElementById('film-pop').hidden && /\\d/.test(document.getElementById('film-replay-info').textContent);
         document.getElementById('replay-rec-speed').value = '4';
         document.getElementById('filmer-replay-go').click();
         const deadline = Date.now() + 9000;
@@ -3762,6 +3863,9 @@ async function controlesDefauts({ cdp, ok, ui, mcpA, mcpB, projA, projB, nouveau
         return {
           ok: true,
           recRunning,
+          menuOpened,
+          menuClosedWhileFilming,
+          croppedTo,
           modalForcedOnStop,
           dockVisible,
           cardsBeforeClose,
@@ -3781,6 +3885,7 @@ async function controlesDefauts({ cdp, ok, ui, mcpA, mcpB, projA, projB, nouveau
         };
       } finally {
         aFfmpeg = origFfmpeg;
+        window.CropTarget = origCrop;
         if (navigator.mediaDevices) navigator.mediaDevices.getDisplayMedia = origGdm;
         window.MediaRecorder = origMR;
       }
@@ -3790,6 +3895,9 @@ async function controlesDefauts({ cdp, ok, ui, mcpA, mcpB, projA, projB, nouveau
       Boolean(
         videoSessionsRes.ok &&
         videoSessionsRes.recRunning &&
+        videoSessionsRes.menuOpened &&
+        videoSessionsRes.menuClosedWhileFilming &&
+        videoSessionsRes.croppedTo.length >= 2 && videoSessionsRes.croppedTo.every(id => id === 'studio-shell') &&
         !videoSessionsRes.modalForcedOnStop &&
         videoSessionsRes.dockVisible &&
         videoSessionsRes.cardsBeforeClose >= 1 &&

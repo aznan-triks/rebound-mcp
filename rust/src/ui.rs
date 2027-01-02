@@ -57,6 +57,7 @@ use crate::updater::{
 const EMBED_INDEX_HTML: &[u8] = include_bytes!("../../interface/index.html");
 const EMBED_APP_JS: &[u8] = include_bytes!("../../interface/app.js");
 const EMBED_MOD_INTEGRATE_JS: &[u8] = include_bytes!("../../interface/modules/integrate.js");
+const EMBED_MOD_BROWSER_JS: &[u8] = include_bytes!("../../interface/modules/browser.js");
 const EMBED_EMBED_JS: &[u8] = include_bytes!("../../interface/embed.js");
 const EMBED_SCENE_JS: &[u8] = include_bytes!("../../interface/scene-logique.js");
 const EMBED_APP_CSS: &[u8] = include_bytes!("../../interface/app.css");
@@ -433,18 +434,23 @@ async fn run_ui_server_inner(
     let wanted_port = opts
         .port
         .or_else(|| cfg_ui.and_then(|u| u.get("port")).and_then(|v| v.as_u64()).map(|n| n as u16))
+        .filter(|p| explicit_cli_port || *p > 0)
+        .or_else(crate::config::last_ui_port)
         .unwrap_or(0);
     let listener = match TcpListener::bind((bind_host.as_str(), wanted_port)).await {
         Ok(l) => l,
         Err(e) if !explicit_cli_port && (wanted_port != 0 || bind_host != "127.0.0.1") => {
             append_supervisor_log(&format!(
-                "Configured UI bind {bind_host}:{wanted_port} failed ({e}); falling back to 127.0.0.1:0"
+                "UI bind {bind_host}:{wanted_port} failed ({e}); falling back to 127.0.0.1:0"
             ));
             TcpListener::bind("127.0.0.1:0").await?
         }
         Err(e) => return Err(e.into()),
     };
     let port = listener.local_addr()?.port();
+    if !explicit_cli_port {
+        crate::config::remember_ui_port(port);
+    }
     let actual_bind_host = listener.local_addr()?.ip().to_string();
     let cli_allowed_hosts = opts.allowed_hosts.as_deref().map(split_origin_list).unwrap_or_default();
     let cli_embed_origins = opts.embed_origins.as_deref().map(split_origin_list).unwrap_or_default();
@@ -860,6 +866,9 @@ async fn run_ui_server_inner(
     Ok(())
 }
 
+mod browser_view;
+use browser_view::*;
+
 mod funnel_health;
 use funnel_health::*;
 
@@ -1128,6 +1137,7 @@ async fn handle_ui_request(
                 EMBED_MOD_INTEGRATE_JS,
                 "text/javascript; charset=utf-8",
             )),
+            "/modules/browser.js" => Some(("modules/browser.js", EMBED_MOD_BROWSER_JS, "text/javascript; charset=utf-8")),
             "/scene-logique.js" => Some(("scene-logique.js", EMBED_SCENE_JS, "text/javascript; charset=utf-8")),
             "/app.css" => Some(("app.css", EMBED_APP_CSS, "text/css; charset=utf-8")),
             "/themes.css" => Some(("themes.css", EMBED_THEMES_CSS, "text/css; charset=utf-8")),
@@ -1157,6 +1167,7 @@ async fn handle_ui_request(
                 | "/api/embed/catalog"
                 | "/api/film-fichier"
                 | "/api/userscript/rebound-mcp-bridge.user.js"
+                | "/api/extension/rebound-mcp-firefox.xpi"
         );
     let Some(scope) = authenticate_ui_request(&state, &headers, &query, allow_query_token) else {
         let mut resp = (StatusCode::UNAUTHORIZED, Json(json!({ "erreur": "invalid token" }))).into_response();
@@ -1206,6 +1217,22 @@ async fn handle_ui_request(
         let mut resp = handle_ui_project_icon(&state, &query);
         ui_security_headers(&mut resp, &embed_origins);
         apply_ui_cors(&mut resp, req_origin, &cors_origins);
+        return resp;
+    }
+
+    if method == Method::GET && path == "/api/extension/rebound-mcp-firefox.xpi" {
+        // Not the add-on type: Firefox would try to install it for good and refuse, as it is not signed by Mozilla.
+        let mut resp = (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/octet-stream"),
+                (header::CACHE_CONTROL, "no-store"),
+                (header::CONTENT_DISPOSITION, "attachment; filename=\"rebound-mcp-firefox.xpi\""),
+            ],
+            crate::aistudio::build_firefox_package(state.port, &state.ext_token),
+        )
+            .into_response();
+        ui_security_headers(&mut resp, &embed_origins);
         return resp;
     }
 
@@ -1310,6 +1337,9 @@ async fn handle_ui_request(
                 }
             }
         }
+        "/api/browser/tabs" => handle_ui_browser_tabs(&state).await,
+        "/api/browser/live" => handle_ui_browser_live(&state, &query).await,
+        "/api/browser/act" => handle_ui_browser_act(&state, &body).await,
         "/api/aistudio/cdp-command" => {
             let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let port = payload

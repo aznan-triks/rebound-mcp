@@ -3,6 +3,53 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.68.0] - 2027-01-02 — Your Open Browser, Inside rebound-mcp
+
+### Added
+
+**Plain** :
+- **New Browser tab (Alt+5)**: switch on a tab of your Chrome, Edge or Brave, the one that is already open, and it is shown live and usable right there. Click, type, scroll, go back. Your browser stays where it is, even minimized, and the tab you have in front of you does not move.
+- **Only the tabs you switch on are shown.** In the page: **Show in Rebound**, in the rebound-mcp panel or the extension's window. In rebound-mcp: one click in the list of your open tabs. The cross stops showing a tab without closing it, and the choice stays after a restart. A button brings the real browser forward for what a picture cannot show (drop-down lists, menus, downloads).
+- A browser linked only by the extension (Firefox) shows its list of tabs, without the picture: Firefox does not allow it.
+
+**Technical** :
+- `rust/src/ui/browser_view.rs`: `/api/browser/tabs`, `/api/browser/live` (event stream of `Page.startScreencast` pictures, or screenshots when none comes) and `/api/browser/act`. A tab that was not chosen is refused (`rust/src/aistudio/shown_tabs.rs`, choice kept in `shown-tabs.json`). They reuse the connection the browser already approved, with a protocol session of their own, closed with the view. Refused to read-only viewers.
+- `interface/modules/browser.js` is loaded on demand; nothing runs while the tab is not shown. Alt+1 to 4 did not change.
+- `test-browser-view.js` drives two real browsers: real clicks and keys go into the picture, the result is read in the other one.
+
+### Changed
+
+**Plain** :
+- **One "Record" button in the Studio.** It asks what to record: what happens now, or the replay, with its number of steps, its length, the speed and the starting step. When there is nothing to replay, it says why. Your recordings are behind **Videos**, next to it.
+- **The video shows the work only**, not the bar with the recording buttons. Pausing the recording also pauses the replay, so no step is missing. The replay of the Multi view can be recorded too.
+- The step shown has its own line under the timeline, with the whole width of the bar.
+
+### Fixed
+
+**Plain** :
+- **Studio in a small window**: the list of changes is readable again (latest first, file name first), the activity strip and the row of places no longer overlap, tab names and menus are no longer cut.
+- **Agent labels** no longer cover each other or the bottom bar: the last agent to move shows its sentence, the others their name.
+- **The agents badge at the top is clickable while agents work**; it looked like a button loading and ignored clicks.
+- An agent is no longer named after a piece of a command it ran.
+- Folders that only hold one folder share one row in the file tree, and the number of files is the same everywhere. "1 call", "2 calls": numbers agree with their word.
+- **Firefox works again on Google AI Studio, DeepSeek and Qwen.** The extension loaded, said it was connected, and did nothing there.
+- **Firefox installed by Flatpak**: the extension is now one file to download (**Integrate > Browser bridge**). That version only reads the file it is given, so the extension loaded empty.
+- **A browser no longer appears twice** in the list (Chrome, Edge, Brave and Firefox).
+- **rebound-mcp keeps the same local address from one start to the next**, so the Firefox extension and the Tampermonkey script find it again after a restart.
+- Open pages take the new bridge right after an update.
+
+**Technical** :
+- `#barre-agents-pill` used the class `en-cours`, which is the loading state of every button; `.studio-map` kept a `bottom` offset from when it floated; `.chg-item` could shrink. `test-ui-browser.js` 6e2 measures all of it at 984x903, 6f the recording menu and the cropped area.
+- `remember_target()` and `shorten_tool_target()` in `mcp.rs`; `accorder()` in `app.js` for plurals.
+- Firefox content scripts have a global object that is not `window`: the shared modules are now published on both.
+- `getExtensionClientId()` ran several times at once and gave several identities to one browser.
+- `/api/extension/rebound-mcp-firefox.xpi`, built by `rust/src/aistudio/firefox_package.rs`; the port is kept in `ui-port` unless `--port` or the settings give one.
+- `test-firefox-bridge.js` runs the extension in a real Firefox; `BRIDGE_VERSION` is now tied to the version by a test.
+
+### Known Limits
+
+- Firefox forgets an extension loaded this way when it closes, until the extension is signed by Mozilla. The Tampermonkey script stays.
+
 ## [3.67.1] - 2027-01-02 — The Closing Message Goes Out at the Limit
 
 ### Fixed

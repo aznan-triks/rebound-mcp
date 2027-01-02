@@ -56,6 +56,10 @@
         <span data-t="ui.tab.studio">Studio</span>
         <span class="tab-dot" id="badge-studio" hidden></span>
       </button>
+      <button type="button" role="tab" data-onglet="navigateur" aria-selected="false" data-t-title="ui.tab.browser_title" title="See and use the tabs of your open browser">
+        <span class="tab-ico" aria-hidden="true"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.3"/><path d="M1.7 8h12.6M8 1.7c2.2 2 2.9 4 2.9 6.3S10.2 12.3 8 14.3C5.8 12.3 5.1 10.3 5.1 8S5.8 3.7 8 1.7z"/></svg></span>
+        <span data-t="ui.tab.browser">Browser</span>
+      </button>
       <button type="button" role="tab" data-onglet="integrer" aria-selected="false" data-t-title="ui.bar.integrate_title" title="MCP client snippets &amp; iframe embedding">
         <span class="tab-ico" aria-hidden="true"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5v3.2M10 1.5v3.2M3.5 4.7h9v2.5a4.5 4.5 0 0 1-9 0V4.7zM8 11.7v2.8"/></svg></span>
         <span data-t="ui.bar.integrate">Integrate</span>
@@ -485,7 +489,7 @@
         <div class="studio-haut" id="studio">
           <aside class="pane-arbre" id="pane-arbre">
             <div class="onglet onglet-arbre">
-              <input type="search" id="filtre-arbre" data-t-placeholder="ui.studio.filter_files" placeholder="Filter files..." autocomplete="off">
+              <input type="search" id="filtre-arbre" data-t-placeholder="ui.studio.filter_short" data-t-aria-label="ui.studio.filter_files" aria-label="Filter files" placeholder="Filter..." autocomplete="off">
               <div class="seg-group" role="group">
                 <button type="button" class="mini-btn seg-btn" id="arbre-tous" aria-pressed="true" data-t="ui.studio.tree_all" data-t-title="ui.studio.tree_all_title" title="Show all files in the project">All</button>
                 <button type="button" class="mini-btn seg-btn" id="arbre-modifies" aria-pressed="false" data-t="ui.studio.only_touched" data-t-title="ui.studio.only_touched_title" title="Show only files touched in this session">Modified</button>
@@ -681,7 +685,7 @@
 
             <div class="insp-panneau" data-insp-panneau="changements" hidden>
               <div class="insp-subbar insp-chg-bar" id="insp-chg-bar" hidden>
-                <span class="doux" data-t="ui.session.changes">Recent file changes</span>
+                <span class="doux" data-t="ui.studio.changes_latest">Latest first</span>
                 <button type="button" class="mini-btn danger" id="btn-annuler-tout" hidden data-t="ui.session.undo_all" data-t-title="ui.session.undo_all_title" title="Undo all recent file changes in reverse order">↩ Undo all</button>
               </div>
               <div class="chg-liste" id="chg-liste"></div>
@@ -724,8 +728,11 @@
         <div class="tl-scrub-group" id="tl-scrub-group">
           <button type="button" class="mini-btn mini-ico tl-play" id="tl-play" aria-pressed="false" disabled data-t-title="ui.studio.timeline_play_title" title="Auto-replay from the selected step" aria-label="Auto-replay">▶</button>
           <button type="button" class="mini-btn mini-ico" id="tl-prev" disabled data-t-title="ui.studio.timeline_prev_title" title="Previous step in session timeline" aria-label="Previous step"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M10.4 2.6 5 8l5.4 5.4"/></svg></button>
-          <input type="range" id="tl-range" min="0" max="0" value="0" disabled aria-label="Session timeline">
           <button type="button" class="mini-btn mini-ico" id="tl-next" disabled data-t-title="ui.studio.timeline_next_title" title="Next step in session timeline" aria-label="Next step"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.6 2.6 11 8l-5.4 5.4"/></svg></button>
+          <div class="tl-piste">
+            <input type="range" id="tl-range" min="0" max="0" value="0" disabled aria-label="Session timeline">
+            <span class="tl-info" id="tl-info" data-t="ui.studio.timeline_idle">No steps yet</span>
+          </div>
           <select id="tl-speed" class="select-compact tl-speed" disabled data-t-title="ui.studio.timeline_speed_title" data-t-aria-label="ui.studio.timeline_speed_title" title="Auto-replay speed" aria-label="Auto-replay speed">
             <option value="0.5">0.5x</option>
             <option value="1" selected>1x</option>
@@ -738,9 +745,10 @@
             <option value="erreur" data-t="ui.studio.tl_filter_errors">Errors</option>
           </select>
           <span class="tl-archive-badge" id="tl-archive-badge" hidden></span>
-          <span class="tl-info" id="tl-info" data-t="ui.studio.timeline_idle">No steps yet</span>
           <button type="button" class="mini-btn danger" id="tl-rewind" hidden data-t="ui.studio.tl_rewind" data-t-title="ui.studio.tl_rewind_title" title="Undo every file change made from this step on">↩ Undo from here</button>
           <button type="button" class="mini-btn tl-live" id="tl-live" aria-pressed="true" data-t="ui.studio.timeline_live" data-t-title="ui.studio.timeline_live_title" title="Jump back to live stream">● Live</button>
+        </div>
+        <div class="tl-rec-group" id="tl-rec-group">
           <div class="tl-pop-anchor tl-sessions-anchor">
             <button type="button" class="mini-btn tl-sessions-btn" id="btn-sessions-archive" aria-haspopup="true" aria-expanded="false" data-t="ui.studio.sessions_btn" data-t-title="ui.studio.sessions_btn_title" title="Save or load past sessions">Sessions</button>
             <div class="tl-popover sessions-archive-pop carte" id="sessions-archive-pop" hidden role="dialog" aria-labelledby="sessions-archive-titre">
@@ -757,30 +765,6 @@
               <div class="sessions-archive-list" id="sessions-archive-list"></div>
             </div>
           </div>
-          <div class="tl-pop-anchor">
-            <button type="button" class="mini-btn tl-rec-replay-btn" id="filmer-replay" disabled aria-haspopup="true" aria-expanded="false" data-t="ui.studio.rec_replay_btn" data-t-title="ui.studio.rec_replay_title" title="Capture timeline replay automatically">⏺ Record replay</button>
-            <div class="tl-popover replay-rec-pop carte" id="replay-rec-pop" hidden role="dialog" aria-labelledby="replay-rec-titre">
-              <div class="tl-pop-head">
-                <strong id="replay-rec-titre" data-t="ui.studio.rec_replay_pop_title">Record timeline replay</strong>
-                <button type="button" class="mini-btn mini-ico" id="replay-rec-fermer" aria-label="Close">✕</button>
-              </div>
-              <div class="replay-rec-opts">
-                <label class="replay-rec-radio"><input type="radio" name="replay-rec-range" value="start" checked> <span data-t="ui.studio.rec_replay_from_start">From start (step 1)</span></label>
-                <label class="replay-rec-radio"><input type="radio" name="replay-rec-range" value="current"> <span id="replay-rec-cur-lbl">From current step</span></label>
-                <div class="replay-rec-speed-row">
-                  <span class="doux" data-t="ui.studio.rec_replay_speed">Speed</span>
-                  <select id="replay-rec-speed" class="select-compact">
-                    <option value="1" selected>1x</option>
-                    <option value="2">2x</option>
-                    <option value="4">4x</option>
-                  </select>
-                </div>
-              </div>
-              <button type="button" class="mini-btn principal replay-rec-go" id="filmer-replay-go" data-t="ui.studio.rec_replay_start">⏺ Start replay capture</button>
-            </div>
-          </div>
-        </div>
-        <div class="tl-rec-group" id="tl-rec-group">
           <div class="rec-hud" id="rec-hud" hidden>
             <span class="rec-pill" id="rec-pill">
               <span class="rec-dot"></span>
@@ -791,7 +775,44 @@
             <button type="button" class="mini-btn" id="filmer-pause" hidden data-t="ui.studio.pause_record" data-t-title="ui.studio.pause_record_title" title="Pause video recording">Pause</button>
             <button type="button" class="mini-btn danger" id="filmer-stop" data-t="ui.studio.stop_record" data-t-title="ui.studio.stop_record_title" title="Stop recording and save to library">Stop</button>
           </div>
-          <button type="button" class="mini-btn tl-rec-btn" id="filmer" data-t="ui.studio.record" data-t-title="ui.studio.record_title" title="Record Studio as video">Record</button>
+          <div class="tl-pop-anchor film-anchor" id="film-anchor">
+            <button type="button" class="mini-btn tl-rec-btn" id="filmer" aria-haspopup="dialog" aria-expanded="false" aria-controls="film-pop" data-t-title="ui.studio.record_title" title="Record what is happening now, or the replay of the session">
+              <span class="film-pastille" aria-hidden="true"></span><span data-t="ui.studio.record">Record</span><span class="film-chevron" aria-hidden="true">▾</span>
+            </button>
+            <div class="tl-popover film-pop carte" id="film-pop" hidden role="dialog" aria-labelledby="film-pop-titre">
+              <div class="tl-pop-head">
+                <strong id="film-pop-titre" data-t="ui.studio.film_pop_title">What do you want to record?</strong>
+                <button type="button" class="mini-btn mini-ico" id="film-pop-fermer" data-t-title="ui.studio.close_btn_title" data-t-aria-label="ui.studio.close_btn_title" title="Close" aria-label="Close">✕</button>
+              </div>
+              <div class="film-choix">
+                <div class="film-choix-txt">
+                  <strong data-t="ui.studio.film_live_title">Live</strong>
+                  <small class="doux" data-t="ui.studio.film_live_hint">What the agents do from now on, until you stop.</small>
+                </div>
+                <button type="button" class="mini-btn principal" id="filmer-direct" data-t="ui.studio.film_live_go">Record live</button>
+              </div>
+              <div class="film-choix film-choix-replay">
+                <div class="film-choix-txt">
+                  <strong data-t="ui.studio.film_replay_title">Replay</strong>
+                  <small class="doux" id="film-replay-info" aria-live="polite"></small>
+                </div>
+                <div class="replay-rec-opts" id="film-replay-opts">
+                  <label class="replay-rec-radio"><input type="radio" name="replay-rec-range" value="start" checked> <span data-t="ui.studio.rec_replay_from_start">From the first step</span></label>
+                  <label class="replay-rec-radio"><input type="radio" name="replay-rec-range" value="current"> <span id="replay-rec-cur-lbl"></span></label>
+                  <label class="replay-rec-speed-row">
+                    <span data-t="ui.studio.rec_replay_speed">Speed</span>
+                    <select id="replay-rec-speed" class="select-compact tl-speed">
+                      <option value="0.5">0.5x</option>
+                      <option value="1" selected>1x</option>
+                      <option value="2">2x</option>
+                      <option value="4">4x</option>
+                    </select>
+                  </label>
+                </div>
+                <button type="button" class="mini-btn principal" id="filmer-replay-go" data-t="ui.studio.rec_replay_start">Record the replay</button>
+              </div>
+            </div>
+          </div>
           <button type="button" class="mini-btn rec-status-pill" id="rec-status-pill" hidden></button>
           <button type="button" class="mini-btn tl-recordings-btn" id="btn-enregistrements" aria-haspopup="true" aria-expanded="false" data-t-title="ui.studio.recordings_btn_title" title="Open saved video recordings library"><span data-t="ui.studio.recordings_btn">🎞 Recordings</span> <span class="rec-count-badge" id="recordings-count" hidden>0</span></button>
         </div>
@@ -958,6 +979,38 @@
           </div>
         </div>
       </aside>
+    </div>
+  </section>
+
+  <!-- Browser: the tabs of the browser that is already open, live (interface/modules/browser.js) -->
+  <section class="panneau" data-panneau="navigateur" id="panneau-navigateur" hidden>
+    <aside class="carte nav-liste" id="nav-liste" data-t-aria-label="ui.browser.tabs" aria-label="Open tabs"></aside>
+    <div class="carte nav-page">
+      <form class="nav-barre" id="nav-barre" autocomplete="off">
+        <button type="button" class="mini-btn" id="nav-precedent" data-t-title="ui.browser.back" title="Back" data-t-aria-label="ui.browser.back" aria-label="Back"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M9.5 3.5 5 8l4.5 4.5"/></svg></button>
+        <button type="button" class="mini-btn" id="nav-suivant" data-t-title="ui.browser.forward" title="Forward" data-t-aria-label="ui.browser.forward" aria-label="Forward"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M6.5 3.5 11 8l-4.5 4.5"/></svg></button>
+        <button type="button" class="mini-btn" id="nav-recharger" data-t-title="ui.browser.reload" title="Reload" data-t-aria-label="ui.browser.reload" aria-label="Reload"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.5v2.6h-2.6"/></svg></button>
+        <input type="text" id="nav-adresse" spellcheck="false" data-t-aria-label="ui.browser.address" aria-label="Address" data-t-placeholder="ui.browser.address" placeholder="Address or search">
+        <button type="button" class="mini-btn" id="nav-montrer" data-t-title="ui.browser.show_real" title="Show in the real browser" data-t-aria-label="ui.browser.show_real" aria-label="Show in the real browser"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M9.5 2.5h4v4M13.5 2.5 8 8M11.5 9v4.5h-9v-9H7"/></svg></button>
+        <button type="button" class="mini-btn" id="nav-fermer" data-t-title="ui.browser.close_tab" title="Close this tab" data-t-aria-label="ui.browser.close_tab" aria-label="Close this tab"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg></button>
+      </form>
+      <div class="nav-scene" id="nav-scene">
+        <canvas id="nav-ecran" hidden></canvas>
+        <textarea id="nav-clavier" data-t-aria-label="ui.browser.page" aria-label="Page of the browser" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
+        <div class="nav-message" id="nav-message" role="status" hidden>
+          <strong id="nav-message-titre"></strong>
+          <p class="doux" id="nav-message-texte"></p>
+          <button type="button" class="principal" id="nav-integrer" data-aller="integrer" data-t="ui.browser.link_button">Link a browser</button>
+        </div>
+        <form class="carte nav-dialogue" id="nav-dialogue" role="alertdialog" aria-labelledby="nav-dialogue-texte" hidden>
+          <p id="nav-dialogue-texte"></p>
+          <input type="text" id="nav-dialogue-valeur" aria-labelledby="nav-dialogue-texte">
+          <div class="boutons">
+            <button type="submit" class="principal" id="nav-dialogue-ok" data-t="ui.browser.ok">OK</button>
+            <button type="button" id="nav-dialogue-annuler" data-t="ui.browser.cancel">Cancel</button>
+          </div>
+        </form>
+      </div>
     </div>
   </section>
 
@@ -1582,7 +1635,7 @@
       <li><kbd>Ctrl+K</kbd> <span data-t="ui.shortcuts.palette">Open universal command palette</span></li>
       <li><kbd>Ctrl+P</kbd> <span data-t="ui.shortcuts.quick_open">Quick-open any project file (Studio)</span></li>
       <li><kbd>?</kbd> <span data-t="ui.shortcuts.help_open">Show this shortcuts dialog</span></li>
-      <li><kbd>Alt+1..4</kbd> <span data-t="ui.shortcuts.tabs">Switch tab (Projects -&gt; Settings)</span></li>
+      <li><kbd>Alt+1..5</kbd> <span data-t="ui.shortcuts.tabs">Switch tab (Projects -&gt; Settings, 5 = Browser)</span></li>
       <li><kbd>Ctrl+M</kbd> <span data-t="ui.shortcuts.multi">Toggle Multi-Studio grid (2+ active projects)</span></li>
       <li><kbd>Alt+↑ / ↓</kbd> <span data-t="ui.shortcuts.hunks">Jump to previous / next diff change (Studio)</span></li>
       <li><kbd>Alt+D</kbd> <span data-t="ui.shortcuts.diff_mode">Switch Diff / Code view (Studio)</span></li>

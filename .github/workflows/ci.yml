@@ -60,6 +60,8 @@ jobs:
           node test-scene.js
           node test-aistudio-bridge.js
           node test-ui-browser.js
+          node test-firefox-bridge.js
+          node test-browser-view.js
       - name: Verify native Linux bwrap check command
         run: |
           ./rust/target/release/easy-mcp sandbox check-bwrap || true
@@ -88,6 +90,8 @@ jobs:
           node test-scene.js
           node test-aistudio-bridge.js
           node test-ui-browser.js
+          node test-firefox-bridge.js
+          node test-browser-view.js
 
   windows:
     name: Windows (x64)
@@ -113,3 +117,5 @@ jobs:
           node test-scene.js
           node test-aistudio-bridge.js
           node test-ui-browser.js
+          node test-firefox-bridge.js
+          node test-browser-view.js

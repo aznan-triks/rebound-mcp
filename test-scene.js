@@ -114,7 +114,8 @@ ok('preview: shallowest index.html chosen', choisirEntree(['docs/a.html', 'web/i
   const chkApp = spawnSync(process.execPath, ['--check', path.join(__dirname, 'interface', 'app.js')], { encoding: 'utf8' });
   const chkScene = spawnSync(process.execPath, ['--check', path.join(__dirname, 'interface', 'scene-logique.js')], { encoding: 'utf8' });
   const chkModInt = spawnSync(process.execPath, ['--check', path.join(__dirname, 'interface', 'modules', 'integrate.js')], { encoding: 'utf8' });
-  ok('interface/app.js, modules/integrate.js & scene-logique.js valid JS syntax', chkApp.status === 0 && chkScene.status === 0 && chkModInt.status === 0, chkApp.stderr || chkModInt.stderr || chkScene.stderr);
+  const chkModNav = spawnSync(process.execPath, ['--check', path.join(__dirname, 'interface', 'modules', 'browser.js')], { encoding: 'utf8' });
+  ok('interface/app.js, modules/*.js & scene-logique.js valid JS syntax', [chkApp, chkScene, chkModInt, chkModNav].every(c => c.status === 0), chkApp.stderr || chkModInt.stderr || chkModNav.stderr || chkScene.stderr);
 }
 // ---- texts: what they promise is what the app does (2026-12-31 interface audit) ----
 {

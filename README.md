@@ -52,6 +52,7 @@ Custom connectors depend on your AI provider's plan and region.
 
 - **Live Studio:** diffs, activity feed and terminal, one project or several side by side.
 - **Undo:** revert file changes made by the AI in one click.
+- **Your browser:** the tabs of your open Chrome, Edge or Brave, live and usable inside rebound-mcp.
 - **Files:** parallel reads, fast search, atomic patches, images, audio, video and PDF.
 - **Code:** Git status, diff, commit, push and worktrees; LSP diagnostics and references.
 - **Long work:** background jobs, declared tasks, persistent plans, skills.

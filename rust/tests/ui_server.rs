@@ -910,6 +910,15 @@ async fn ui_integrations_snippets_embed_validation_and_disconnect_auto() {
             .is_some_and(|s| s.contains("aistudio-bridge-firefox")),
         "snippets must expose aiStudioFirefoxExtDir: {snips}"
     );
+    let package = ui
+        .client
+        .get(format!("{}/api/extension/rebound-mcp-firefox.xpi?t={}", ui.base_url, ui.token))
+        .send()
+        .await
+        .expect("GET Firefox package failed");
+    assert_eq!(package.status().as_u16(), 200);
+    assert!(package.headers()["content-disposition"].to_str().unwrap().starts_with("attachment"));
+    assert!(package.bytes().await.unwrap().starts_with(b"PK\x03\x04"));
     assert_eq!(
         snips["userscriptPath"].as_str(),
         Some("/api/userscript/rebound-mcp-bridge.user.js")

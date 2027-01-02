@@ -928,6 +928,14 @@ async function handleMessage(msg, sender) {
       return handleLocalAccountGuardFallback(msg.type, enriched);
     }
 
+    case 'SHOW_IN_REBOUND': {
+      // Firefox has no way to show a page to another program.
+      if (typeof browser !== 'undefined' && /Firefox\//.test(navigator.userAgent)) return { ok: false, error: 'Firefox does not let a tab be shown in rebound-mcp.' };
+      const tab = (sender && sender.tab) || msg.tab || {};
+      const answer = await forwardExtensionRpc({ type: msg.type, on: msg.on, url: tab.url || '', title: tab.title || '', browser: detectExtensionBrowserName() });
+      return answer || { ok: false, error: 'rebound-mcp is not running.' };
+    }
+
     case 'NOTIFY_AGENT_ASK':
     case 'GET_AUTOCONTINUE_GROUND_TRUTH':
     case 'GET_AUTOCONTINUE_PROFILE_PREFS':
@@ -1155,7 +1163,19 @@ function detectExtensionBrowserName() {
   return 'Chrome';
 }
 
-async function getExtensionClientId() {
+let extClientIdOnce = null;
+// Asked several times at startup: one shared answer, or each caller stores its own id and Rebound lists a ghost browser.
+function getExtensionClientId() {
+  if (!extClientIdOnce) {
+    extClientIdOnce = readOrCreateExtensionClientId().then(id => {
+      if (id === 'ext_default') extClientIdOnce = null;
+      return id;
+    });
+  }
+  return extClientIdOnce;
+}
+
+async function readOrCreateExtensionClientId() {
   try {
     const data = await chrome.storage.local.get([EXT_CLIENT_ID_KEY]);
     if (data && typeof data[EXT_CLIENT_ID_KEY] === 'string' && data[EXT_CLIENT_ID_KEY].trim()) {

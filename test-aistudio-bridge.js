@@ -8082,6 +8082,8 @@ function freePort() {
       });
       await test('W10 the script carries the version shipped, or open pages keep the old one after an update', () => expect({
         version: [ACS.AUTOCONTINUE_VERSION, JSON.parse(fs.readFileSync(path.join(__dirname, 'extensions/aistudio-bridge/manifest.json'), 'utf8')).version],
+        'page script': [/BRIDGE_VERSION = '([^']+)'/.exec(fs.readFileSync(path.join(__dirname, 'extensions/aistudio-bridge/content.js'), 'utf8'))?.[1], ACS.AUTOCONTINUE_VERSION],
+        firefox: [JSON.parse(fs.readFileSync(path.join(__dirname, 'extensions/aistudio-bridge/manifest.firefox.json'), 'utf8')).version, ACS.AUTOCONTINUE_VERSION],
       }));
       // Seen live on 2027-01-02: "Limit reached" stays on screen although the model taken answers.
       for (const model of ['neon', 'auto']) {

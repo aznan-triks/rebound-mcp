@@ -5,6 +5,8 @@
   }
   if (root) {
     root.ReboundChatAgent = api;
+    // Firefox content scripts: `globalThis` and `window` are two objects, and the other scripts read `window`.
+    if (typeof window !== 'undefined' && window !== root) window.ReboundChatAgent = api;
   }
 })(typeof globalThis !== 'undefined' ? globalThis : this, function (root) {
   'use strict';

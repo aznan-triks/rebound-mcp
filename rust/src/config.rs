@@ -470,6 +470,21 @@ pub fn ext_token_file() -> PathBuf {
     easy_mcp_home().join("ext-token")
 }
 
+fn ui_port_file() -> PathBuf {
+    easy_mcp_home().join("ui-port")
+}
+
+/// Port of the previous run. The Firefox package and the userscript carry it: a new one at each start cut them off.
+pub fn last_ui_port() -> Option<u16> {
+    fs::read_to_string(ui_port_file()).ok()?.trim().parse().ok().filter(|p| *p >= 1024)
+}
+
+pub fn remember_ui_port(port: u16) {
+    if last_ui_port() != Some(port) {
+        let _ = write_atomic(&ui_port_file(), format!("{port}\n").as_bytes(), false);
+    }
+}
+
 pub fn recent_projects_file() -> PathBuf {
     easy_mcp_home().join("recent-projects.json")
 }

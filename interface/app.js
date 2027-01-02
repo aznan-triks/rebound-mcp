@@ -156,9 +156,19 @@ function majFaviconFenetre(dossier) {
 // ---- Languages ----
 let TEXTES = { fr: {}, en: {} };
 let langue = (URL_LANG === 'fr' || URL_LANG === 'en') ? URL_LANG : (localStorage.getItem('langue') || 'en');
+// "{count} file(s)": the ending follows the number that comes before it in the sentence.
+function accorder(texte, vars) {
+  if (!/\((?:e?s|x)\)/.test(texte)) return texte;
+  const regle = new Intl.PluralRules(langue);
+  return texte.replace(/\{(\w+)\}([^{]*)/g, (tout, k, suite) => {
+    const n = parseFloat(vars[k]);
+    if (!Number.isFinite(n)) return tout;
+    return `{${k}}` + suite.replace(/\((e?s|x)\)/g, regle.select(n) === 'one' ? '' : '$1');
+  });
+}
 function t(cle, vars = {}) {
   const dict = TEXTES[langue] || TEXTES.en || {};
-  let s = dict[cle] ?? (TEXTES.en && TEXTES.en[cle]) ?? cle;
+  let s = accorder(dict[cle] ?? (TEXTES.en && TEXTES.en[cle]) ?? cle, vars);
   for (const [k, v] of Object.entries(vars)) s = s.replaceAll(`{${k}}`, String(v));
   return s;
 }
@@ -755,6 +765,7 @@ function appliquerTextes() {
   libelleFilm();
   if (typeof syncModalFilmEtat === 'function') syncModalFilmEtat();
   if (ongletActuel === 'integrer') rendrePanneauIntegrer();
+  if (ongletActuel === 'navigateur') afficherPanneauNavigateur(true);
   if ($('#brand-version') && appVersion) {
     const updAvail = Boolean(dernierUpdate && dernierUpdate.updateAvailable && dernierUpdate.latestVersion);
     $('#brand-version').textContent = updAvail ? `v${appVersion} ↑` : 'v' + appVersion;
@@ -766,8 +777,7 @@ function appliquerTextes() {
   else $('#mcp-direct').dataset.vide = $('#mcp-direct').children.length ? '' : t('ui.studio.waiting');
   if (!$('#ed-titre').classList.contains('actif')) $('#ed-titre').textContent = t('ui.studio.editor_idle');
   const noteArbre = $('#arbre > p.doux');
-  if (noteArbre && arbreCoupeActuel) noteArbre.textContent = t('ui.studio.tree_truncated', { count: arbreLongueur });
-  if (arbreLongueur) $('#arbre-compte').textContent = t('ui.studio.files_count', { count: arbreLongueur });
+  if (arbreLongueur) majCompteArbre();
   $('#terminal').dataset.vide = t('ui.studio.terminal_empty');
   $('#fil-liste').dataset.vide = t('ui.studio.feed_empty');
   if ($('#chg-liste')) $('#chg-liste').dataset.vide = t('ui.studio.changes_empty');
@@ -1610,7 +1620,7 @@ function majStatutLive(actif, agentsActifs = [], actionType = '') {
     const activeCount = agentsActifs.length || (actif ? 1 : 0);
     const showMultiConnected = allSess.length >= 2;
     agentsPill.hidden = !showMultiConnected;
-    agentsPill.classList.toggle('en-cours', activeCount > 0);
+    agentsPill.classList.toggle('au-travail', activeCount > 0);
     agentsPill.classList.toggle('multi-sess', showMultiConnected);
     if (!agentsPill.hidden) {
       const countTxt = activeCount > 0 && activeCount < allSess.length
@@ -1809,7 +1819,9 @@ function afficherDirect(m) {
 }
 
 // ---- Tabs, keyboard shortcuts, in-window fullscreen, recording ----
-const ORDRE_ONGLETS = ['lancer', 'studio', 'integrer', 'reglages'];
+const ORDRE_ONGLETS = ['lancer', 'studio', 'navigateur', 'integrer', 'reglages'];
+// Alt+1..5: the numbers people already know did not move when Browser came between two tabs.
+const RACCOURCIS_ONGLETS = ['lancer', 'studio', 'integrer', 'reglages', 'navigateur'];
 let ongletActuel = localStorage.getItem('onglet') || '';
 let permRenderDiffere = false;
 function fermerMenusCartes(saufPop = null) {
@@ -1884,10 +1896,7 @@ function fermerTousMenus(sauf = '') {
     $('#sessions-archive-pop').hidden = true;
     $('#btn-sessions-archive')?.setAttribute('aria-expanded', 'false');
   }
-  if (sauf !== 'replay-rec' && $('#replay-rec-pop') && !$('#replay-rec-pop').hidden) {
-    $('#replay-rec-pop').hidden = true;
-    $('#filmer-replay')?.setAttribute('aria-expanded', 'false');
-  }
+  if (sauf !== 'film') fermerMenuFilm();
   if (sauf !== 'recordings-dock' && $('#recordings-dock') && !$('#recordings-dock').hidden) {
     if (typeof ouvrirDockEnregistrements === 'function') ouvrirDockEnregistrements(false);
   }
@@ -1998,6 +2007,7 @@ function ouvrirOnglet(nom, memoriserChoix = true) {
   if (nom === 'integrer' && typeof rendrePanneauIntegrer === 'function' && Object.keys(TEXTES.en || {}).length > 0) {
     rendrePanneauIntegrer();
   }
+  afficherPanneauNavigateur(nom === 'navigateur');
   if (typeof syncFluxMultiSSE === 'function') syncFluxMultiSSE();
   if (nom === 'studio' && vueMultiActive) {
     if (typeof appliquerGeometrieMulti === 'function') requestAnimationFrame(appliquerGeometrieMulti);
@@ -2053,7 +2063,7 @@ addEventListener('keydown', e => {
     if ($('#studio-menu-pop') && !$('#studio-menu-pop').hidden) { fermerTousMenus(); $('#studio-menu-btn')?.focus(); return; }
     if ($('#live-plan-pop') && !$('#live-plan-pop').hidden) { fermerTousMenus(); $('#live-plan-pill')?.focus(); return; }
     if ($('#sessions-archive-pop') && !$('#sessions-archive-pop').hidden) { fermerTousMenus(); $('#btn-sessions-archive')?.focus(); return; }
-    if ($('#replay-rec-pop') && !$('#replay-rec-pop').hidden) { fermerTousMenus(); $('#filmer-replay')?.focus(); return; }
+    if ($('#film-pop') && !$('#film-pop').hidden) { fermerMenuFilm(); $('#filmer')?.focus(); return; }
     if ($('#recordings-dock') && !$('#recordings-dock').hidden) { ouvrirDockEnregistrements(false); $('#btn-enregistrements')?.focus(); return; }
     if (!$('#film-modal').hidden) { fermerModalFilm(); return; }
     if (!$('#ed-recherche').hidden) { fermerRechercheEditeur(); return; }
@@ -2078,9 +2088,9 @@ addEventListener('keydown', e => {
     pleinEcran(!document.body.classList.contains('plein'));
     return;
   }
-  if (e.altKey && !e.ctrlKey && !e.shiftKey && /^[1-4]$/.test(e.key)) {
+  if (e.altKey && !e.ctrlKey && !e.shiftKey && /^[1-5]$/.test(e.key)) {
     e.preventDefault();
-    ouvrirOnglet(ORDRE_ONGLETS[Number(e.key) - 1]);
+    ouvrirOnglet(RACCOURCIS_ONGLETS[Number(e.key) - 1]);
   }
   // Vague 3B: in Multi, editor shortcuts act on the selected tile instead of the hidden Solo editor
   const refsCible = (ongletActuel === 'studio' && vueMultiActive) ? multiTileEls.get(portCibleSeance()) : null;
@@ -2327,8 +2337,7 @@ document.addEventListener('click', ev => {
   if (!ev.target.closest('.tl-pop-anchor')) {
     const saPop = $('#sessions-archive-pop');
     if (saPop && !saPop.hidden) { saPop.hidden = true; $('#btn-sessions-archive')?.setAttribute('aria-expanded', 'false'); }
-    const rrPop = $('#replay-rec-pop');
-    if (rrPop && !rrPop.hidden) { rrPop.hidden = true; $('#filmer-replay')?.setAttribute('aria-expanded', 'false'); }
+    fermerMenuFilm();
   }
 });
 window.addEventListener('resize', () => {
@@ -2875,10 +2884,6 @@ function majHudFilm() {
   const enPause = enCours && film.state === 'paused';
   const hud = $('#rec-hud');
   if (hud) hud.hidden = !enCours;
-  if ($('#filmer')) {
-    $('#filmer').hidden = enCours;
-    $('#filmer').disabled = false;
-  }
   if ($('#rec-pill')) {
     $('#rec-pill').hidden = !enCours;
     $('#rec-pill').classList.toggle('pause', enPause);
@@ -2901,12 +2906,6 @@ function majHudFilm() {
   }
 }
 function libelleFilm() {
-  if ($('#filmer')) {
-    $('#filmer').textContent = film ? t('ui.studio.stop_record') : t('ui.studio.record');
-    $('#filmer').disabled = false;
-    $('#filmer').dataset.tooltip = t('ui.studio.record_title');
-    $('#filmer').removeAttribute('title');
-  }
   majHudFilm();
   majBarreStatutEnregistrements();
 }
@@ -3429,18 +3428,27 @@ function creerEnregistreur(flux, format) {
 }
 
 addEventListener('beforeunload', e => { if (film || uploadingCount > 0 || aBrouillonNonEnregistre()) e.preventDefault(); });
+// Region Capture API: only the workspace is in the picture, never the bar with the recording buttons.
+let filmPiste = null;
+async function recadrerFilm() {
+  const zone = vueMultiActive ? $('#studio-multi-grid') : $('#studio-shell');
+  if (!filmPiste || !zone || typeof window.CropTarget === 'undefined' || typeof filmPiste.cropTo !== 'function') return;
+  // Refused when a window or a screen was shared instead of this tab: the video then shows what was shared.
+  try { await filmPiste.cropTo(await window.CropTarget.fromElement(zone)); } catch {}
+}
 async function filmer(opts = {}) {
   if (film) {
     try { if (film.state !== 'inactive') film.stop(); } catch {}
     return;
   }
   const mode = opts.mode === 'replay' ? 'replay' : 'live';
-  if (mode === 'replay' && (historiqueScene.length < 2 || vueMultiActive)) {
+  if (mode === 'replay' && (vueMultiActive ? multiTimeline : historiqueScene).length < 2) {
     return toast(t('ui.studio.rec_replay_need_steps'), true);
   }
   if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
     return toast(t('ui.studio.rec_error', { err: t('ui.studio.rec_unavailable') }), true);
   }
+  fermerTousMenus();   // nothing open may end up in the video
   let flux;
   try {
     flux = await navigator.mediaDevices.getDisplayMedia({
@@ -3454,13 +3462,8 @@ async function filmer(opts = {}) {
 
   const piste = flux.getVideoTracks()[0];
   if (piste && 'contentHint' in piste) { try { piste.contentHint = 'motion'; } catch {} }
-  // Region Capture API: crop cleanly to the Studio workspace when recording the current tab
-  try {
-    if (piste && typeof window.CropTarget !== 'undefined' && typeof piste.cropTo === 'function') {
-      const cible = await window.CropTarget.fromElement($('#zone-studio'));
-      await piste.cropTo(cible);
-    }
-  } catch {}
+  filmPiste = piste;
+  await recadrerFilm();
 
   const { width = 1920, height = 1080 } = (piste && typeof piste.getSettings === 'function') ? piste.getSettings() : {};
   const pref = choisirFilm(m => MediaRecorder.isTypeSupported(m), aFfmpeg, width, height);
@@ -3484,6 +3487,7 @@ async function filmer(opts = {}) {
     recModeActuel = 'live';
     flux.getTracks().forEach(tr => tr.stop());
     film = null;
+    filmPiste = null;
     document.body.classList.remove('filme');
     if (wasReplayRec && typeof arreterReplay === 'function') arreterReplay(true);
     libelleFilm();
@@ -3512,7 +3516,6 @@ async function filmer(opts = {}) {
     const speed = Number(opts.speed) > 0 ? Number(opts.speed) : tlReplayVitesse;
     tlReplayVitesse = speed;
     if ($('#tl-speed')) $('#tl-speed').value = String(speed);
-    toast(t('ui.studio.rec_replay_running'));
     const recRef = film;
     await pause(300);
     if (!film || film !== recRef || film.state === 'inactive') return;
@@ -3521,6 +3524,7 @@ async function filmer(opts = {}) {
       startIdx,
       onFinish: async () => {
         await pause(600);
+        while (film === recRef && film.state === 'paused') await pause(120);
         if (film && film === recRef && film.state !== 'inactive') {
           try { film.stop(); } catch {}
         }
@@ -3528,11 +3532,6 @@ async function filmer(opts = {}) {
     });
   }
 }
-$('#filmer')?.addEventListener('click', () => {
-  if ($('#studio-menu-pop')) $('#studio-menu-pop').hidden = true;
-  $('#studio-menu-btn')?.setAttribute('aria-expanded', 'false');
-  filmer({ mode: 'live' });
-});
 $('#filmer-stop')?.addEventListener('click', () => filmer());
 $('#filmer-pause')?.addEventListener('click', () => {
   if (!film) return;
@@ -3889,9 +3888,9 @@ function ajouterFichier(chemin, neuf, appendDirect = false, estDossier = false) 
   appliquerEtatArbreNoeud(chemin, f);
   if (neuf && zone === 'project') {
     arbreLongueur++;
-    $('#arbre-compte').textContent = t('ui.studio.files_count', { count: arbreLongueur });
-    $('#stat-fichiers').textContent = String(arbreLongueur);
+    majCompteArbre();
   }
+  planifierCompactage();
   return f;
 }
 $('#arbre').addEventListener('click', ev => {
@@ -3945,16 +3944,49 @@ function setFiltreArbreModifies(oui, memoriser = true) {
 if ($('#arbre-tous')) $('#arbre-tous').addEventListener('click', () => setFiltreArbreModifies(false));
 $('#arbre-modifies').addEventListener('click', () => setFiltreArbreModifies(true));
 $('#arbre-deplier').addEventListener('click', () => { for (const d of $('#arbre').querySelectorAll('details')) d.open = true; });
-$('#arbre-replier').addEventListener('click', () => { for (const d of $('#arbre').querySelectorAll('details')) d.open = false; });
+$('#arbre-replier').addEventListener('click', () => { for (const d of $('#arbre').querySelectorAll('details:not(.relais)')) d.open = false; });
 
+// One count for the badge, the statistics and the note under a cut list ("500+" : the project has more).
+function majCompteArbre() {
+  const compte = arbreCoupeActuel ? `${arbreLongueur}+` : String(arbreLongueur);
+  $('#arbre-compte').textContent = t('ui.studio.files_count', { count: compte });
+  $('#stat-fichiers').textContent = compte;
+  const note = $('#arbre > p.doux');
+  if (note && arbreCoupeActuel) note.textContent = t('ui.studio.tree_truncated', { count: arbreLongueur });
+}
+// A folder whose only content is another folder is shown on that folder's row ("a/b/c"), not as one more level.
+const CHAINE_VISIBLE = 3;
+function compacterArbre() {
+  if (!racine) return;
+  const marcher = (noeud, avant) => {
+    for (const [nom, enfant] of noeud.enfants) {
+      if (!enfant.enfants) continue;
+      if (enfant.isZone) { marcher(enfant, []); continue; }
+      const chaine = [...avant, nom];
+      const relais = enfant.enfants.size === 1 && !!enfant.enfants.values().next().value.enfants;
+      enfant.el.classList.toggle('relais', relais);
+      if (relais) enfant.el.open = true;
+      const sum = enfant.el.firstChild;
+      const txt = '📁 ' + (chaine.length > CHAINE_VISIBLE ? '…/' : '') + chaine.slice(-CHAINE_VISIBLE).join('/');
+      if (sum.textContent !== txt) { sum.textContent = txt; sum.title = chaine.join('/'); }
+      marcher(enfant, relais ? chaine : []);
+    }
+  };
+  marcher(racine, []);
+}
+let compactageTm = null;
+function planifierCompactage() {
+  if (compactageTm) return;
+  compactageTm = setTimeout(() => { compactageTm = null; compacterArbre(); }, 60);
+}
 function construireArbre(liste, coupe) {
   racine = { el: document.createElement('div'), enfants: new Map() };
   for (const c of [...liste].sort((x, y) => x.localeCompare(y))) ajouterFichier(c, false, true);
   $('#arbre').replaceChildren(racine.el);
   arbreCoupeActuel = !!coupe; arbreLongueur = liste.length;
-  $('#arbre-compte').textContent = t('ui.studio.files_count', { count: liste.length });
-  $('#stat-fichiers').textContent = String(liste.length);
-  if (coupe) $('#arbre').append(Object.assign(document.createElement('p'), { className: 'doux', textContent: t('ui.studio.tree_truncated', { count: liste.length }) }));
+  if (coupe) $('#arbre').append(Object.assign(document.createElement('p'), { className: 'doux' }));
+  majCompteArbre();
+  compacterArbre();
   if ($('#filtre-arbre').value || seulementModifies) filtrerArbre();
 }
 // ---- Living Studio: multiplayer autonomous agent cursors, pane focus, progressive folder opening ----
@@ -4032,7 +4064,7 @@ function obtenirCurseur(sessionId = '') {
   const badge = cur.querySelector('.agent-bulle-sess');
   if (sess) {
     cur.style.setProperty('--agent-c', sess.couleur);
-    badge.textContent = sess.label;
+    badge.textContent = badgeSessionCourt(sess);
     badge.hidden = false;
   } else {
     cur.style.removeProperty('--agent-c');
@@ -4060,6 +4092,53 @@ function setCurseurMode(sessionId, mode = 'nav', verdict = '', verdictCls = '') 
     }
   }
 }
+let bullesPrevues = false, dernierPassage = 0;
+// Labels of the solo view: inside the workspace (never over the bottom bar), none on top of another,
+// and only the agent that moved last shows its full sentence.
+function rangerBulles() {
+  if (bullesPrevues) return;
+  bullesPrevues = true;
+  requestAnimationFrame(() => {
+    bullesPrevues = false;
+    const zone = $('#zone-studio'), shell = $('#studio-shell');
+    if (!zone || !shell) return;
+    const MARGE = 4;
+    const zr = zone.getBoundingClientRect(), sr = shell.getBoundingClientRect();
+    const cadre = { g: MARGE, d: zr.width - MARGE, h: sr.top - zr.top, b: sr.bottom - zr.top - MARGE };
+    const curs = [...curseursAgents.values()]
+      .filter(c => c.isConnected && !c.hidden && c.dataset.cx !== undefined && !c.classList.contains('sortie'))
+      .sort((a, b) => Number(b.dataset.passage || 0) - Number(a.dataset.passage || 0));
+    curs.forEach((c, i) => c.classList.toggle('discret', i > 0));
+    const posees = [];
+    const places = curs.map(c => {
+      const b = c.querySelector('.agent-bulle');
+      const l = b.offsetWidth, h = b.offsetHeight, dx0 = b.offsetLeft, dy0 = b.offsetTop;
+      const x0 = Number(c.dataset.cx) + dx0, y0 = Number(c.dataset.cy) + dy0;
+      const pas = h + MARGE;
+      const cotes = [0, -(l + dx0 + MARGE), Math.min(0, cadre.d - l - x0)];
+      const hauteurs = [0, -pas, pas, -2 * pas, 2 * pas, -3 * pas, 3 * pas, -4 * pas];
+      let choix = null;
+      for (const by of hauteurs) {
+        for (const bx of cotes) {
+          const g = x0 + bx, t0 = y0 + by;
+          if (g < cadre.g || g + l > cadre.d || t0 < cadre.h || t0 + h > cadre.b) continue;
+          if (posees.some(p => g < p.g + p.l && g + l > p.g && t0 < p.t + p.h && t0 + h > p.t)) continue;
+          choix = { bx, by };
+          break;
+        }
+        if (choix) break;
+      }
+      choix = choix || { bx: cotes[2], by: y0 + h > cadre.b ? -pas : 0 };
+      posees.push({ g: x0 + choix.bx, t: y0 + choix.by, l, h });
+      return choix;
+    });
+    curs.forEach((c, i) => {
+      c.style.setProperty('--bx', `${Math.round(places[i].bx)}px`);
+      c.style.setProperty('--by', `${Math.round(places[i].by)}px`);
+      c.classList.add('rangee');
+    });
+  });
+}
 function setCurseurClasse(sessionId, cls, actif) {
   const cur = curseursAgents.get(cleCurseur(sessionId));
   if (cur) cur.classList.toggle(cls, actif);
@@ -4079,6 +4158,7 @@ function retirerCurseur(cle, delaiMs = 1300) {
         cur.remove();
         curseursAgents.delete(cle);
         if (!curseursAgents.size) focusPanneau(null);
+        else rangerBulles();
       }
     }, 240);
   }, delaiMs));
@@ -4349,7 +4429,8 @@ async function deplacerCurseurVers(el, label, cliquer = false, vite = false, ses
   const scrollParent = el.closest('#arbre, #editeur, #terminal');
   const sr = scrollParent ? scrollParent.getBoundingClientRect() : null;
   const shellEl = $('#studio-shell');
-  const shellTop = shellEl ? shellEl.getBoundingClientRect().top : null;
+  const shellRect = shellEl ? shellEl.getBoundingClientRect() : null;
+  const shellTop = shellRect ? shellRect.top : null;
   if (mode) setCurseurMode(sessionId, mode);
   if (!er.width && !er.height) return;
   const cle = cleCurseur(sessionId);
@@ -4366,7 +4447,8 @@ async function deplacerCurseurVers(el, label, cliquer = false, vite = false, ses
   if (sr) targetTop = Math.max(sr.top + 12, Math.min(sr.bottom - 12, targetTop));
   const minY = shellTop !== null ? Math.max(8, shellTop - zr.top + 10) : 8;
   const x = Math.max(8, Math.min(zr.width - 48, er.left - zr.left + Math.min(er.width * ratioX, 180) + decalX));
-  const y = Math.max(minY, Math.min(zr.height - 32, targetTop - zr.top + decalY));
+  const maxY = (shellRect ? shellRect.bottom - zr.top : zr.height) - 32;
+  const y = Math.max(minY, Math.min(maxY, targetTop - zr.top + decalY));
   if (suivre) {
     const posSig = `${Math.round(x)},${Math.round(y)}|${label || ''}`;
     if (cur.dataset.posSig === posSig && !cliquer) return;
@@ -4379,8 +4461,8 @@ async function deplacerCurseurVers(el, label, cliquer = false, vite = false, ses
     const dist = Math.hypot(x - prevX, y - prevY);
     const rapide = vite || attente.length >= RATTRAPAGE;
     const durMs = dureeCurseur(dist, { profil: 'solo', vite: rapide, vitesse: vitesseStudio, override: durOverride });
-    cur.classList.toggle('flip-x', x > zr.width - 210);
-    cur.classList.toggle('flip-y', y > zr.height - 62);
+    cur.dataset.passage = String(++dernierPassage);
+    rangerBulles();
     if (!hasPrev) {
       cur.style.transition = 'none';
       cur.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
@@ -4414,6 +4496,7 @@ async function deplacerCurseurVers(el, label, cliquer = false, vite = false, ses
     }
   } else {
     cur.dataset.posSig = `stay|${label || ''}`;
+    rangerBulles();
   }
 }
 function reposerCurseur(sessionId = '') {
@@ -4564,9 +4647,9 @@ function marquer(chemin, effet, centrerNoeud = true) {
     (trouver(parts.slice(0, -1).join('/')) || racine).enfants.delete(parts.at(-1));
     if (arbreLongueur > 0) {
       arbreLongueur--;
-      $('#arbre-compte').textContent = t('ui.studio.files_count', { count: arbreLongueur });
-      $('#stat-fichiers').textContent = String(arbreLongueur);
+      majCompteArbre();
     }
+    planifierCompactage();
   }, 1000);
 }
 
@@ -5098,18 +5181,21 @@ function ajouterFil(ico, titre, metaHtml, onClick) {
   dernierFilCount = 1;
   while (liste.childElementCount > FIL_MAX) liste.lastChild.remove();
 }
+// The file's own name stays readable in a narrow column; its folder follows in the second line.
+const parRecence = (a, b) => (Number(b.changeId) || 0) - (Number(a.changeId) || 0);
+const dossierDe = chemin => chemin.slice(0, Math.max(0, chemin.lastIndexOf('/')));
 function majListeChangements() {
   const cont = $('#chg-liste'), cpt = $('#chg-compte');
   if (!cont) return;
-  const mods = [...fichiersTouches.values()].filter(f => f.etat !== 'r');
+  const mods = [...fichiersTouches.values()].filter(f => f.etat !== 'r').sort(parRecence);
   if (cpt) cpt.textContent = String(mods.length);
   cont.replaceChildren(...mods.map(info => {
-    const row = Object.assign(document.createElement('div'), { className: 'chg-item', title: info.chemin });
+    const row = Object.assign(document.createElement('div'), { className: 'chg-item', title: [info.chemin, info.outil].filter(Boolean).join(' · ') });
     const left = Object.assign(document.createElement('div'), { className: 'chg-item-info' });
-    left.append(Object.assign(document.createElement('span'), { className: 'chg-item-nom', textContent: info.chemin }));
+    left.append(Object.assign(document.createElement('span'), { className: 'chg-item-nom', textContent: info.chemin.split('/').pop() }));
     const meta = Object.assign(document.createElement('div'), { className: 'chg-item-meta' });
     const stats = (info.plus || info.moins) ? `<span class="diff-plus">+${info.plus}</span><span class="diff-moins">−${info.moins}</span>` : '';
-    meta.innerHTML = `${info.sessionId ? badgeSessionHtml(info.sessionId) : ''}${stats}<span>${echappeHtml(info.outil)}</span>`;
+    meta.innerHTML = `${info.sessionId ? badgeSessionHtml(info.sessionId) : ''}${stats}<span class="chg-item-dir">${echappeHtml(dossierDe(info.chemin))}</span>`;
     left.append(meta);
     row.append(left);
     if (info.changeId) {
@@ -5135,6 +5221,7 @@ let tlReplayTimer = null;
 let tlReplayActif = false;
 let tlReplayVitesse = 1;
 let tlReplayGen = 0;
+let dureeEtapeMs = 1500;   // at 1x; corrected by each replay really played
 let archiveMode = null; // { id, title, createdAt, endedAt, liveBackup }
 let savedSessionsList = [];
 let sessionsSauveesErreur = '';
@@ -5148,7 +5235,6 @@ function majBarreTimeline() {
   const btnPrev = $('#tl-prev');
   const btnNext = $('#tl-next');
   const selSpeed = $('#tl-speed');
-  const btnRecReplay = $('#filmer-replay');
   const archBadge = $('#tl-archive-badge');
   if (!bar) return;
   const isMulti = vueMultiActive;
@@ -5177,7 +5263,7 @@ function majBarreTimeline() {
   if (btnPrev) btnPrev.disabled = !canScrub || pasSuivant(list, curIdx, -1, tlFiltre) < 0;
   if (btnNext) btnNext.disabled = !canScrub || pasSuivant(list, curIdx, 1, tlFiltre) < 0;
   if (selSpeed) selSpeed.disabled = !canScrub;
-  if (btnRecReplay) btnRecReplay.disabled = !canScrub || !!film;
+  if ($('#film-pop') && !$('#film-pop').hidden) majMenuFilm();
 
   if (archBadge) {
     archBadge.hidden = !inArchive;
@@ -5203,6 +5289,7 @@ function majBarreTimeline() {
       const prefix = isMulti && snap && snap.folder ? `[${snap.folder}] ` : '';
       info.textContent = `${t('ui.studio.timeline_step', { cur: curIdx + 1, total })}${snap && snap.label ? ` · ${prefix}${snap.label}` : ''}${snap && snap.perdu ? ` · ${t('ui.studio.tl_content_lost')}` : ''}`;
     }
+    info.title = info.textContent;
   }
   if (btnLive) {
     btnLive.setAttribute('aria-pressed', String(!inArchive && isLast && !tlReplayActif));
@@ -5232,10 +5319,13 @@ function arreterReplay(majUi = true) {
 
 async function pauseReplay(ms, gen, expectedMulti = false) {
   const speed = Number(tlReplayVitesse) > 0 ? Number(tlReplayVitesse) : 1;
-  const end = Date.now() + Math.max(25, Math.round(ms / speed));
-  while (Date.now() < end) {
+  let reste = Math.max(25, Math.round(ms / speed));
+  while (reste > 0) {
     if (!tlReplayActif || gen !== tlReplayGen || vueMultiActive !== expectedMulti) return false;
-    await pause(Math.min(40, end - Date.now()));
+    const avant = Date.now();
+    await pause(Math.min(40, reste));
+    // A paused recording holds the replay too, otherwise its steps would be missing from the video.
+    if (!(filmerReplayActif && film && film.state === 'paused')) reste -= Math.max(1, Date.now() - avant);
   }
   return tlReplayActif && gen === tlReplayGen && vueMultiActive === expectedMulti;
 }
@@ -5575,6 +5665,7 @@ async function boucleReplay(gen, startIdx, onFinish = null, isMulti = false) {
   for (let i = startIdx; i < list.length; i++) {
     if (!tlReplayActif || gen !== tlReplayGen || vueMultiActive !== isMulti) return;
     if (tlFiltre && pasSuivant(list, i - 1, 1, tlFiltre) !== i) continue;
+    const debutEtape = Date.now();
     if (isMulti) {
       multiTimelineIdx = i;
       multiLiveFollow = false;
@@ -5591,6 +5682,7 @@ async function boucleReplay(gen, startIdx, onFinish = null, isMulti = false) {
     if (i < list.length - 1) {
       const ok = await pauseReplay(320, gen, isMulti);
       if (!ok) return;
+      if (!film || film.state !== 'paused') dureeEtapeMs += ((Date.now() - debutEtape) * tlReplayVitesse - dureeEtapeMs) * 0.2;
     }
   }
   if (gen === tlReplayGen && tlReplayActif && vueMultiActive === isMulti) {
@@ -6031,40 +6123,72 @@ $('#sessions-import-input')?.addEventListener('change', ev => {
   if (f) importerSessionArchiveFichier(f);
 });
 
-$('#filmer-replay')?.addEventListener('click', ev => {
-  ev.stopPropagation();
-  const pop = $('#replay-rec-pop');
-  if (!pop) return;
-  const ouvert = !pop.hidden;
-  fermerTousMenus('replay-rec');
-  pop.hidden = ouvert;
-  $('#filmer-replay').setAttribute('aria-expanded', String(!ouvert));
-  if (!ouvert) {
-    const list = vueMultiActive ? multiTimeline : historiqueScene;
-    const rawIdx = vueMultiActive ? multiTimelineIdx : timelineIdx;
-    const total = list.length;
-    const cur = total > 0 ? Math.max(0, Math.min(total - 1, rawIdx < 0 ? total - 1 : rawIdx)) + 1 : 1;
-    const lbl = $('#replay-rec-cur-lbl');
-    if (lbl) lbl.textContent = t('ui.studio.rec_replay_from_current', { cur, total });
-    const spd = $('#replay-rec-speed');
-    if (spd) spd.value = ['1', '2', '4'].includes(String(tlReplayVitesse)) ? String(tlReplayVitesse) : '1';
-  }
-});
-$('#replay-rec-fermer')?.addEventListener('click', () => {
-  if ($('#replay-rec-pop')) $('#replay-rec-pop').hidden = true;
-  $('#filmer-replay')?.setAttribute('aria-expanded', 'false');
-});
-$('#filmer-replay-go')?.addEventListener('click', () => {
+// ---- "Record" menu: live, or the replay (same steps as the auto-replay, filter included) ----
+function dureeEnMots(ms) {
+  const s = Math.max(5, Math.round(ms / 5000) * 5);
+  const min = Math.floor(s / 60), reste = s % 60;
+  return [min ? `${min} min` : '', reste ? `${reste} s` : ''].filter(Boolean).join(' ');
+}
+function etapesReplay(list, debut) {
+  let n = 0;
+  for (let i = debut; i < list.length; i++) if (!tlFiltre || pasSuivant(list, i - 1, 1, tlFiltre) === i) n += 1;
+  return n;
+}
+function choixReplay() {
   const list = vueMultiActive ? multiTimeline : historiqueScene;
-  const rawIdx = vueMultiActive ? multiTimelineIdx : timelineIdx;
-  const rangeVal = document.querySelector('input[name="replay-rec-range"]:checked')?.value || 'start';
-  const speedVal = Number($('#replay-rec-speed')?.value) || 1;
-  const startIdx = rangeVal === 'current'
-    ? Math.max(0, Math.min(list.length - 1, rawIdx < 0 ? 0 : rawIdx))
-    : 0;
-  if ($('#replay-rec-pop')) $('#replay-rec-pop').hidden = true;
-  $('#filmer-replay')?.setAttribute('aria-expanded', 'false');
-  filmer({ mode: 'replay', startIdx, speed: speedVal });
+  const brut = vueMultiActive ? multiTimelineIdx : timelineIdx;
+  const cur = Math.max(0, Math.min(list.length - 1, brut < 0 ? list.length - 1 : brut));
+  const depuisCourante = document.querySelector('input[name="replay-rec-range"]:checked')?.value === 'current';
+  const vitesse = Number($('#replay-rec-speed')?.value) || 1;
+  const debut = depuisCourante && cur < list.length - 1 ? cur : 0;
+  return { list, cur, debut, vitesse, etapes: etapesReplay(list, debut) };
+}
+function majMenuFilm() {
+  const radio = document.querySelector('input[name="replay-rec-range"][value="current"]');
+  const { list, cur } = choixReplay();
+  const total = list.length;
+  const aDebut = total >= 2 && cur < total - 1;
+  if (radio) {
+    radio.disabled = !aDebut;
+    if (!aDebut && radio.checked) document.querySelector('input[name="replay-rec-range"][value="start"]').checked = true;
+  }
+  const { etapes, vitesse } = choixReplay();
+  $('#replay-rec-cur-lbl').textContent = aDebut
+    ? t('ui.studio.rec_replay_from_current', { cur: cur + 1, total })
+    : t('ui.studio.film_from_current_hint');
+  $('#film-replay-opts').hidden = total < 2;
+  $('#filmer-replay-go').disabled = total < 2 || etapes === 0;
+  $('#film-replay-info').textContent = total < 2
+    ? t('ui.studio.rec_replay_need_steps')
+    : (etapes === 0
+      ? t('ui.studio.film_replay_filtered')
+      : t('ui.studio.film_replay_info', { count: etapes, time: dureeEnMots(etapes * dureeEtapeMs / vitesse) }));
+}
+function fermerMenuFilm() {
+  const pop = $('#film-pop');
+  if (!pop || pop.hidden) return;
+  pop.hidden = true;
+  $('#filmer')?.setAttribute('aria-expanded', 'false');
+}
+$('#filmer')?.addEventListener('click', ev => {
+  ev.stopPropagation();
+  const pop = $('#film-pop');
+  if (!pop) return;
+  if (!pop.hidden) { fermerMenuFilm(); return; }
+  fermerTousMenus('film');
+  $('#replay-rec-speed').value = String(tlReplayVitesse);
+  pop.hidden = false;
+  $('#filmer').setAttribute('aria-expanded', 'true');
+  majMenuFilm();
+  positionnerPopover(pop);
+});
+$('#film-pop')?.addEventListener('change', majMenuFilm);
+$('#film-pop-fermer')?.addEventListener('click', () => { fermerMenuFilm(); $('#filmer')?.focus(); });
+$('#filmer-direct')?.addEventListener('click', () => { fermerMenuFilm(); filmer({ mode: 'live' }); });
+$('#filmer-replay-go')?.addEventListener('click', () => {
+  const { debut, vitesse } = choixReplay();
+  fermerMenuFilm();
+  filmer({ mode: 'replay', startIdx: debut, speed: vitesse });
 });
 
 majBarreTimeline();
@@ -7609,7 +7733,7 @@ function majStatutGlobalMulti() {
   const agentsPill = $('#barre-agents-pill');
   if (agentsPill) {
     agentsPill.hidden = totalAgents < 2;
-    agentsPill.classList.toggle('en-cours', totalAgents >= 2);
+    agentsPill.classList.toggle('au-travail', totalAgents >= 2);
     agentsPill.classList.toggle('multi-sess', totalAgents >= 2);
     if (totalAgents >= 2) {
       const nextSig = `multi:${totalAgents}`;
@@ -7645,6 +7769,7 @@ function majVueMultiUI(forceRender = false) {
   document.body.classList.toggle('vue-studio-multi', vueMultiActive);
   if (grid) grid.hidden = !vueMultiActive;
   if (ctrls) ctrls.hidden = !vueMultiActive;
+  if (changed) recadrerFilm();
   if ($('#studio-vue-solo')) $('#studio-vue-solo').setAttribute('aria-pressed', String(!vueMultiActive));
   if ($('#studio-vue-multi')) $('#studio-vue-multi').setAttribute('aria-pressed', String(vueMultiActive));
   if (vueMultiActive && $('#studio-multi-dot')) $('#studio-multi-dot').hidden = true;
@@ -8638,7 +8763,7 @@ function nbChangementsActifs(m) {
   return ((m && m.changements) || []).filter(c => !c.annule).length;
 }
 function rendreChangementsTuileMulti(refs, st) {
-  const mods = [...st.files.values()].filter(f => f.etat !== 'r');
+  const mods = [...st.files.values()].filter(f => f.etat !== 'r').sort(parRecence);
   refs.inspChgCount.textContent = String(mods.length);
   if (!mods.length) {
     refs.chgList.replaceChildren(Object.assign(document.createElement('div'), {
@@ -8648,12 +8773,12 @@ function rendreChangementsTuileMulti(refs, st) {
     return;
   }
   refs.chgList.replaceChildren(...mods.map(info => {
-    const row = Object.assign(document.createElement('div'), { className: 'chg-item', title: info.chemin });
+    const row = Object.assign(document.createElement('div'), { className: 'chg-item', title: [info.chemin, info.outil].filter(Boolean).join(' · ') });
     const left = Object.assign(document.createElement('div'), { className: 'chg-item-info' });
-    left.append(Object.assign(document.createElement('span'), { className: 'chg-item-nom', textContent: info.chemin }));
+    left.append(Object.assign(document.createElement('span'), { className: 'chg-item-nom', textContent: info.chemin.split('/').pop() }));
     const meta = Object.assign(document.createElement('div'), { className: 'chg-item-meta' });
     const stats = (info.plus || info.moins) ? `<span class="diff-plus">+${info.plus}</span><span class="diff-moins">−${info.moins}</span>` : '';
-    meta.innerHTML = `${stats}<span>${echappeHtml(info.outil || 'edit')}</span>`;
+    meta.innerHTML = `${stats}<span class="chg-item-dir">${echappeHtml(dossierDe(info.chemin))}</span>`;
     left.append(meta);
     row.append(left);
     if (info.changeId) {
@@ -11774,7 +11899,7 @@ function majBandeauSessionsStudio(sessList, enCours = []) {
     act.className = 'sess-card-act';
     const actMain = curTool
       ? `${ico} ${curTool}${curTarget ? ' · ' + curTarget : ''}`
-      : `${ico} ${s.calls || 0} ${t('ui.session.kpi_calls').toLowerCase()}`;
+      : `${ico} ${t('ui.studio.calls_count', { count: s.calls || 0 })}`;
     const actSpan = Object.assign(document.createElement('span'), { className: 'sess-card-act-txt', textContent: actMain });
     act.append(actSpan);
     if (!isActif && (s.idleSec != null || s.lastActionAt)) {
@@ -11843,7 +11968,7 @@ function majSessionsSeance(sessList) {
     const curTarget = s.activeTarget || s.lastTarget || '';
     const detailParts = [
       s.client || 'MCP',
-      `${s.calls} ${t('ui.session.kpi_calls').toLowerCase()}${s.errors ? ` (${s.errors} err)` : ''}`
+      `${t('ui.studio.calls_count', { count: s.calls || 0 })}${s.errors ? ` (${s.errors} err)` : ''}`
     ];
     if (curTool) detailParts.push(`${curTool}${curTarget ? ' · ' + curTarget : ''}`);
     if (!s.active && (s.idleSec != null || s.lastActionAt)) {
@@ -14442,6 +14567,16 @@ async function rendrePanneauIntegrer() {
     $, api, t, toast, animerCopie, creerIconeProjet, nomDossier, confirmerAction,
     JETON, instancePort, dernierMcp,
   });
+}
+
+// ---- Browser tab (lazy-loaded native ES module: interface/modules/browser.js) ----
+let _navigateurModPromise = null;
+async function afficherPanneauNavigateur(visible) {
+  if (!visible && !_navigateurModPromise) return;
+  if (readOnlyAuthMode || !Object.keys(TEXTES.en || {}).length) return;
+  if (!_navigateurModPromise) _navigateurModPromise = import('./modules/browser.js');
+  const mod = await _navigateurModPromise;
+  mod.showBrowserPanel(ongletActuel === 'navigateur', { $, api, t, toast, confirmerAction, JETON });
 }
 
 // ---- Modular Embed Runtime (?widget=<id>, ?modules=a,b,c, postMessage bridge, auto-resize) ----
@@ -17571,6 +17706,7 @@ async function chargerConfig() {
       items.push(
         { group: t('ui.palette.grp_nav'), ico: '📁', title: t('ui.tab.projects'), sub: '', kbd: 'Alt+1', run: () => ouvrirOnglet('lancer') },
         { group: t('ui.palette.grp_nav'), ico: '✦', title: t('ui.tab.studio'), sub: '', kbd: 'Alt+2', run: () => ouvrirOnglet('studio') },
+        { group: t('ui.palette.grp_nav'), ico: '🌐', title: t('ui.tab.browser'), sub: '', kbd: 'Alt+5', run: () => ouvrirOnglet('navigateur') },
         { group: t('ui.palette.grp_nav'), ico: '🔌', title: t('ui.bar.integrate'), sub: '', kbd: 'Alt+3', run: () => ouvrirOnglet('integrer') },
         { group: t('ui.palette.grp_nav'), ico: '⚡', title: t('ui.studio.session_drawer_heading'), sub: t('ui.tab.studio'), run: () => ouvrirOnglet('seance') },
         { group: t('ui.palette.grp_nav'), ico: '⚙', title: t('ui.tab.settings'), sub: '', kbd: 'Alt+4', run: () => ouvrirOnglet('reglages') },

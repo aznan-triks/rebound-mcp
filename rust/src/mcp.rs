@@ -226,8 +226,41 @@ pub fn shorten_session_target(raw: &str) -> String {
     }
 }
 
+/// Tools whose target is a command line, not a file or a page.
+fn targets_a_command(tool: &str) -> bool {
+    matches!(tool, "execute_command" | "start_job")
+}
+
+/// What a session works on, as shown next to its tool: a command keeps its beginning (the program),
+/// it is never cut like a path, which would leave the tail of its last argument.
+fn shorten_tool_target(tool: &str, raw: &str) -> String {
+    if !targets_a_command(tool) {
+        return shorten_session_target(raw);
+    }
+    let line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= 34 {
+        return line;
+    }
+    line.chars().take(33).chain(['…']).collect()
+}
+
+fn remember_target(s: &mut McpSession, tool: &str, target: &str) {
+    s.last_target = target.chars().take(120).collect();
+    if targets_a_command(tool) {
+        return;
+    }
+    let short = shorten_session_target(target);
+    if short.is_empty() {
+        return;
+    }
+    s.recent_targets.retain(|x| x != &short);
+    s.recent_targets.push_front(short);
+    s.recent_targets.truncate(4);
+}
+
+/// Title of a session nobody named: its latest file or page. A command says nothing about the subject.
 fn infer_session_focus(s: &McpSession) -> String {
-    let from_last = shorten_session_target(&s.last_target);
+    let from_last = if targets_a_command(&s.last_tool) { String::new() } else { shorten_session_target(&s.last_target) };
     if !from_last.is_empty() {
         return from_last;
     }
@@ -810,10 +843,10 @@ impl SessionHub {
                     "errors": total_errors,
                     "active": active,
                     "activeTool": active_tool,
-                    "activeTarget": shorten_session_target(active_target),
+                    "activeTarget": shorten_tool_target(active_tool, active_target),
                     "idleSec": idle_sec,
                     "lastTool": s.last_tool,
-                    "lastTarget": shorten_session_target(&s.last_target),
+                    "lastTarget": shorten_tool_target(&s.last_tool, &s.last_target),
                     "recentTargets": recent_targets,
                     "lastZone": s.last_zone,
                     "createdAt": s.created_at.to_rfc3339(),
@@ -887,15 +920,7 @@ impl SessionHub {
                 s.last_tool = tool.to_string();
             }
             if !target.is_empty() {
-                s.last_target = target.chars().take(120).collect();
-                let short = shorten_session_target(target);
-                if !short.is_empty() {
-                    s.recent_targets.retain(|x| x != &short);
-                    s.recent_targets.push_front(short);
-                    while s.recent_targets.len() > 4 {
-                        s.recent_targets.pop_back();
-                    }
-                }
+                remember_target(s, tool, target);
             }
             if !zone.is_empty() {
                 s.last_zone = zone.to_string();
@@ -957,15 +982,7 @@ impl SessionHub {
                         s.last_tool = tool.to_string();
                     }
                     if !cible.is_empty() {
-                        s.last_target = cible.chars().take(120).collect();
-                        let short = shorten_session_target(&cible);
-                        if !short.is_empty() {
-                            s.recent_targets.retain(|x| x != &short);
-                            s.recent_targets.push_front(short);
-                            while s.recent_targets.len() > 4 {
-                                s.recent_targets.pop_back();
-                            }
-                        }
+                        remember_target(s, tool, &cible);
                     }
                 }
             }
@@ -1667,6 +1684,27 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert!(list.iter().any(|v| v["id"] == "s1" && v["title"] == "Refonte notifications alertes" && v["displayName"] == "Gemini #1 · Refonte notifications alertes"));
         assert!(list.iter().any(|v| v["id"] == "s2" && v["title"] == "Fix build Linux" && v["displayName"] == "Gemini #2 · Fix build Linux"));
+    }
+
+    #[test]
+    fn a_command_never_names_a_session() {
+        let mut hub = SessionHub::default();
+        let cmd = r#"ssh -i "D:/keys/some_key" -o BatchMode=yes host uptime"#;
+        let run = |hub: &mut SessionHub, tool: &str, target: &str| {
+            hub.set_session_activity("s-cmd", tool, target, "project");
+            let call = hub.start_active_call(tool, target, "s-cmd");
+            hub.finish_call(call, tool, true, 3, target.to_string(), "s-cmd");
+        };
+        hub.touch_session("s-cmd", Some("Gemini Web"), None);
+        run(&mut hub, "execute_command", cmd);
+        let s = &hub.list_sessions()[0];
+        assert_eq!(s["autoFocus"], "", "a command is not a subject: {s}");
+        assert!(s["lastTarget"].as_str().unwrap().starts_with("ssh -i"), "a command keeps its beginning: {s}");
+
+        run(&mut hub, "read_file", "src/main.rs");
+        run(&mut hub, "execute_command", cmd);
+        let s = &hub.list_sessions()[0];
+        assert_eq!(s["autoFocus"], "src/main.rs", "the last file stays the subject: {s}");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "easy-mcp"
-version = "3.67.1"
+version = "3.68.0"
 
 edition = "2024"
 description = "Cross-platform rebound-mcp server, Studio UI server, supervisor, and Docker sandbox controller"
@@ -11,6 +11,7 @@ anyhow = "1"
 axum = { version = "0.8", features = ["json"] }
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
+crc32fast = "1"
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
 futures-util = "0.3"

@@ -85,6 +85,23 @@ document.getElementById('btn-open').addEventListener('click', () => {
   chrome.tabs.create({ url: 'https://aistudio.google.com/prompts/new_chat' });
 });
 
+// The tab in front, seen and used in the Browser tab of rebound-mcp once switched on here.
+const btnShow = document.getElementById('btn-show');
+chrome.tabs.query({ active: true, currentWindow: true }, ([tab] = []) => {
+  if (!tab || !/^https?:/.test(tab.url || '') || /Firefox\//.test(navigator.userAgent)) { btnShow.hidden = true; return; }
+  let shown = false;
+  const ask = async on => {
+    const r = await sendBg({ type: 'SHOW_IN_REBOUND', on, tab: { url: tab.url, title: tab.title } });
+    if (r && r.ok) shown = r.shown;
+    else if (on !== undefined) msgEl.textContent = (r && r.error) || 'rebound-mcp is not running.';
+    btnShow.textContent = shown ? 'Stop showing this tab in rebound-mcp' : 'Show this tab in rebound-mcp';
+    btnShow.setAttribute('aria-pressed', String(shown));
+    btnShow.classList.toggle('primary', shown);
+  };
+  btnShow.addEventListener('click', () => ask(!shown));
+  ask();
+});
+
 sendBg({ type: 'GET_STATE', autoConnect: true }).then(r => {
   if (r && r.state) render(r.state);
 });

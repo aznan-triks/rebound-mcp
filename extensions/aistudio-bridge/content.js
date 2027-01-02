@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const BRIDGE_VERSION = '3.63.6';
+  const BRIDGE_VERSION = '3.68.0';
   function compareBridgeSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
     const pa = parse(a);
@@ -460,6 +460,8 @@
   let scanTimer = null;
   let stabilityTimer = null;
 
+  let shownInRebound = false;
+  let shownAskedAt = 0;
   function sendBg(msg) {
     if (typeof window.__reboundCdpSend === 'function') {
       return Promise.resolve(window.__reboundCdpSend(msg)).catch(err => ({
@@ -4964,7 +4966,24 @@
         b.addEventListener('click', fn);
         return b;
       };
+      // This tab, seen and used in the Browser tab of rebound-mcp once switched on here.
+      const bShow = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm', title: 'See and use this tab in the Browser tab of rebound-mcp' });
+      const askShow = async on => {
+        const r = await sendBg({ type: 'SHOW_IN_REBOUND', on }).catch(err => ({ ok: false, error: String(err) }));
+        if (r && r.ok) shownInRebound = Boolean(r.shown);
+        else if (on !== undefined) showToast((r && r.error) || 'rebound-mcp is not running.', true);
+        paintShow();
+      };
+      const paintShow = () => {
+        bShow.textContent = shownInRebound ? 'Shown in Rebound ✓' : 'Show in Rebound';
+        bShow.setAttribute('aria-pressed', String(Boolean(shownInRebound)));
+      };
+      bShow.addEventListener('click', () => askShow(!shownInRebound));
+      paintShow();
+      // It can also be stopped from rebound-mcp: asked again while the panel is open.
+      if (Date.now() - shownAskedAt > 3000) { shownAskedAt = Date.now(); askShow(); }
       actGrid.append(
+        bShow,
         mkAct(
           lastOutputLength ? `Max Output (${Math.round(lastOutputLength / 1024)}k)` : 'Max Output',
           'Auto-open Advanced settings and set AI Studio Output length to the active model maximum (e.g. 65536)',

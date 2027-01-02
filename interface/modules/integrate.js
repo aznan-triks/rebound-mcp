@@ -300,7 +300,7 @@ export async function rendrePanneauIntegrer(ctx) {
   const renderAiStudioPane = () => {
     const linkFallbackMsg = (snips && snips.linkError) || t('ui.session.link_pending');
     const aiStudioHint = t('ui.integrate.aistudio_hint', { dir: (snips && snips.aiStudioExtDir) || 'extensions/aistudio-bridge' });
-    const aiStudioFirefoxHint = t('ui.integrate.ais_firefox_hint', { dir: (snips && snips.aiStudioFirefoxExtDir) || 'extension/aistudio-bridge-firefox' });
+    const aiStudioFirefoxHint = t('ui.integrate.ais_firefox_hint', { file: (snips && snips.aiStudioFirefoxPackage) || 'rebound-mcp-firefox.xpi' });
     const userscriptBasePath = (snips && snips.userscriptPath) || '/api/userscript/rebound-mcp-bridge.user.js';
     const userscriptInstallUrl = `${location.origin}${userscriptBasePath}${JETON ? `?t=${encodeURIComponent(JETON)}` : ''}`;
     const userscriptDownloadUrl = `${location.origin}${userscriptBasePath}?download=1${JETON ? `&t=${encodeURIComponent(JETON)}` : ''}`;
@@ -826,7 +826,15 @@ export async function rendrePanneauIntegrer(ctx) {
     ffBtn.addEventListener('click', async () => {
       if (await agir({ nom: 'aistudio-open-firefox-ext-dir' })) toast(t('ui.integrate.ais_open_firefox_ok'));
     });
-    ffHead.append(ffHint, ffBtn);
+    const ffDl = Object.assign(document.createElement('a'), {
+      className: 'mini-btn principal',
+      href: `${location.origin}${(snips && snips.firefoxPackagePath) || '/api/extension/rebound-mcp-firefox.xpi'}${JETON ? `?t=${encodeURIComponent(JETON)}` : ''}`,
+      download: 'rebound-mcp-firefox.xpi',
+      textContent: t('ui.integrate.ais_firefox_download'),
+    });
+    const ffActs = Object.assign(document.createElement('div'), { className: 'ais-browser-acts' });
+    ffActs.append(ffDl, ffBtn);
+    ffHead.append(ffHint, ffActs);
     const tmHead = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
     const tmHint = Object.assign(document.createElement('p'), { className: 'aide doux', textContent: t('ui.integrate.ais_tampermonkey_hint') });
     const tmActs = Object.assign(document.createElement('div'), { className: 'ais-browser-acts' });

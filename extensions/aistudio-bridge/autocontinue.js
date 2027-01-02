@@ -6,6 +6,8 @@
   }
   if (root) {
     root.ReboundAutoContinue = api;
+    // Firefox content scripts: `globalThis` and `window` are two objects, and the other scripts read `window`.
+    if (typeof window !== 'undefined' && window !== root) window.ReboundAutoContinue = api;
     if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       api.autoBoot();
     }
@@ -13,7 +15,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.67.1';
+  const AUTOCONTINUE_VERSION = '3.68.0';
 
   function compareSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
@@ -14620,6 +14622,22 @@
           },
         });
       });
+      // This tab, seen and used in the Browser tab of rebound-mcp once switched on here.
+      const bShow = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm', title: 'See and use this tab in the Browser tab of rebound-mcp' });
+      const askShow = async on => {
+        const r = await sendToolBridgeMsg({ type: 'SHOW_IN_REBOUND', on }).catch(err => ({ ok: false, error: String(err) }));
+        if (r && r.ok) state.shownInRebound = Boolean(r.shown);
+        else if (on !== undefined) addLog('browser', (r && r.error) || 'rebound-mcp is not running.', false);
+        paintShow();
+      };
+      const paintShow = () => {
+        bShow.textContent = state.shownInRebound ? 'Shown in Rebound ✓' : 'Show in Rebound';
+        bShow.setAttribute('aria-pressed', String(Boolean(state.shownInRebound)));
+      };
+      bShow.addEventListener('click', () => askShow(!state.shownInRebound));
+      paintShow();
+      // It can also be stopped from rebound-mcp: asked again while the panel is open.
+      if (Date.now() - (state.shownAskedAt || 0) > 3000) { state.shownAskedAt = Date.now(); askShow(); }
       const bHarness = Object.assign(document.createElement('button'), {
         type: 'button',
         className: 'btn sm',
@@ -14653,13 +14671,13 @@
         }
       });
       if (adapter.supportsToolBridge) {
-        btnRow.append(bManual, bReset);
+        btnRow.append(bManual, bShow, bReset);
         const advToolRow = document.createElement('div');
         advToolRow.className = 'act-grid-sm';
         advToolRow.append(bExtract, bHarness);
         advBody.append(advToolRow);
       } else {
-        btnRow.append(bManual, bExtract, bHarness, bReset);
+        btnRow.append(bManual, bShow, bExtract, bHarness, bReset);
       }
       ctrl.append(btnRow, advDetails);
 

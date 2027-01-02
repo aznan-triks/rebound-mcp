@@ -5,6 +5,8 @@
   }
   if (root) {
     root.ReboundProtocol = api;
+    // Firefox content scripts: `globalThis` and `window` are two objects, and the other scripts read `window`.
+    if (typeof window !== 'undefined' && window !== root) window.ReboundProtocol = api;
   }
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';

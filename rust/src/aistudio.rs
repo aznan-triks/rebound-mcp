@@ -169,6 +169,21 @@ pub fn sync_unpacked_extension_dir() -> PathBuf {
     managed
 }
 
+/// True for the sites rebound-mcp works in.
+pub(crate) fn is_bridged_page(url: &str) -> bool {
+    classify_cdp_target_url(url).is_some()
+}
+
+/// Content of `bridge-local.json`: where the extension finds this app.
+fn bridge_config_bytes(ui_port: u16, ext_token: &str) -> Option<Vec<u8>> {
+    serde_json::to_vec_pretty(&json!({
+        "uiPort": ui_port,
+        "extToken": ext_token.trim(),
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+    .ok()
+}
+
 /// Writes the ephemeral local extension bridge bootstrap file (`bridge-local.json`)
 /// containing the UI loopback port and a dedicated least-privilege `extToken` (never the UI admin token).
 /// The file is NOT listed in `manifest.json`'s `web_accessible_resources`, so only the extension's
@@ -177,12 +192,8 @@ pub fn sync_extension_bridge_config(ui_port: u16, ext_token: &str, repo_root: &P
     if ui_port == 0 || ext_token.trim().is_empty() {
         return;
     }
-    let payload = json!({
-        "uiPort": ui_port,
-        "extToken": ext_token.trim(),
-        "version": env!("CARGO_PKG_VERSION"),
-    });
-    let Ok(bytes) = serde_json::to_vec_pretty(&payload) else {
+    firefox_package::sync_firefox_package(ui_port, ext_token);
+    let Some(bytes) = bridge_config_bytes(ui_port, ext_token) else {
         return;
     };
     let mut dirs = collect_extension_sync_dirs(Some(repo_root), true);
@@ -1271,6 +1282,10 @@ fn build_aistudio_surface_url(surface: &str, account_prefix: &str, model: Option
 pub(crate) mod ws;
 use ws::*;
 mod browser_link;
+mod firefox_package;
+mod shown_tabs;
+pub(crate) use shown_tabs::*;
+pub use firefox_package::{build_firefox_package, firefox_package_path};
 pub use browser_link::run_browser_link;
 
 mod discovery;
@@ -4017,6 +4032,10 @@ enum CdpControlCmd {
         wait_for_event: Option<(String, String)>,
         reply: tokio::sync::oneshot::Sender<Result<Value>>,
     },
+    /// Sent as is, nobody waits for the answer.
+    Notify { session_id: Option<String>, method: String, params: Value },
+    /// Every event of this session also goes to `events`, which closes when the session ends.
+    Listen { session_id: String, events: mpsc::UnboundedSender<Value> },
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -4847,6 +4866,7 @@ impl AiStudioManager {
         match kind {
             "GET_AUTOCONTINUE_GROUND_TRUTH" => handle_ground_truth_unlocked(client).await,
             "NOTIFY_AGENT_ASK" => handle_notify_agent_ask(&msg, None),
+            "SHOW_IN_REBOUND" => self.show_extension_tab(&msg).await,
             "ACCOUNT_GUARD_CHECK"
             | "ACCOUNT_GUARD_STATUS"
             | "ACCOUNT_GUARD_RECORD"
@@ -5194,6 +5214,38 @@ impl AiStudioManager {
             Ok(Err(_)) => bail!("CDP bridge closed while executing '{method}'."),
             Err(_) => bail!("Timed out waiting for CDP '{method}' on shared bridge."),
         }
+    }
+
+    fn ctrl_tx_on_port(&self, port: u16) -> Option<mpsc::UnboundedSender<CdpControlCmd>> {
+        let map = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+        map.values().find_map(|slot| {
+            let st = slot.status.lock().unwrap_or_else(|e| e.into_inner());
+            let slot_port = if st.cdp_port > 0 { st.cdp_port } else { slot.cdp_port };
+            if slot_port != port || !st.connected {
+                return None;
+            }
+            slot.ctrl_tx.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        })
+    }
+
+    /// A command whose answer does not matter. Unlike `send_raw_cdp_command`, it may bring the browser forward:
+    /// only for what the user asks for.
+    pub fn notify_cdp(&self, port: u16, session_id: Option<&str>, method: &str, params: Value) {
+        if let Some(tx) = self.ctrl_tx_on_port(port) {
+            let _ = tx.send(CdpControlCmd::Notify {
+                session_id: session_id.map(str::to_string),
+                method: method.to_string(),
+                params,
+            });
+        }
+    }
+
+    /// The events of one session, until it ends or the browser is unlinked.
+    pub fn listen_cdp(&self, port: u16, session_id: &str) -> Option<mpsc::UnboundedReceiver<Value>> {
+        let (events, rx) = mpsc::unbounded_channel();
+        let cmd = CdpControlCmd::Listen { session_id: session_id.to_string(), events };
+        self.ctrl_tx_on_port(port)?.send(cmd).ok()?;
+        Some(rx)
     }
 
     fn pick_active_ctrl_tx_strict(&self, family: &str) -> Option<mpsc::UnboundedSender<CdpControlCmd>> {
@@ -6943,6 +6995,7 @@ async fn run_cdp_bridge_loop(
         reply: tokio::sync::oneshot::Sender<Result<Value>>,
     }
     let mut pending_raw_cmds: HashMap<u64, PendingRawEntry> = HashMap::new();
+    let mut listeners: HashMap<String, mpsc::UnboundedSender<Value>> = HashMap::new();
     enum PendingAttachStep {
         EvalInput { sid: String, req_id: String, files: Vec<String>, warnings: Vec<String> },
         DescribeInput { sid: String, req_id: String, files: Vec<String>, warnings: Vec<String> },
@@ -7167,6 +7220,18 @@ async fn run_cdp_bridge_loop(
                             }
                             break;
                         }
+                    }
+                    CdpControlCmd::Notify { session_id, method, params } => {
+                        let mut req = json!({ "id": next_id(), "method": method, "params": params });
+                        if let Some(sid) = session_id {
+                            req["sessionId"] = json!(sid);
+                        }
+                        if ws_tx.send_text(&req.to_string()).await.is_err() {
+                            break;
+                        }
+                    }
+                    CdpControlCmd::Listen { session_id, events } => {
+                        listeners.insert(session_id, events);
                     }
                     CdpControlCmd::CloseSwarmTabs => {
                         pending_siblings.retain(|pc| pc.role.is_none());
@@ -7840,6 +7905,20 @@ async fn run_cdp_bridge_loop(
                             continue;
                         }
 
+                        if !listeners.is_empty() {
+                            if v["method"] == "Target.detachedFromTarget" {
+                                listeners.remove(v["params"]["sessionId"].as_str().unwrap_or(""));
+                            }
+                            if let Some(events) = v["sessionId"].as_str().and_then(|sid| listeners.get(sid)) {
+                                // Pictures are heavy and for the listener alone.
+                                if v["method"] == "Page.screencastFrame" {
+                                    let _ = events.send(v);
+                                    continue;
+                                }
+                                let _ = events.send(v.clone());
+                            }
+                        }
+
                         let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
                         // Match any shared CDP proxy command waiting for a specific event (e.g. Page.fileChooserOpened)
                         if !method.is_empty() && !pending_raw_cmds.is_empty() {
@@ -8106,6 +8185,12 @@ async fn run_cdp_bridge_loop(
                                             tokio::time::sleep(Duration::from_millis(ms)).await;
                                             let _ = tx.send(cdp_reply_cmd(eval_id, &ev_sid, &reply_ctx, &req_id, &json!({ "ok": true })));
                                         });
+                                        continue;
+                                    }
+                                    if msg_type == "SHOW_IN_REBOUND" {
+                                        let tab = attached_sessions.get(&ev_sid).map(String::as_str).unwrap_or("");
+                                        let answer = answer_show_in_rebound(tab, msg["on"].as_bool());
+                                        let _ = out_tx.send(cdp_reply_cmd(next_id(), &ev_sid, &reply_ctx, &req_id, &answer));
                                         continue;
                                     }
                                     if msg_type == "CDP_INSERT_TEXT" {
