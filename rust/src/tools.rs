@@ -929,6 +929,10 @@ pub fn tool_definitions(skip_jail: bool, sandbox: bool, allow_private_network: b
             }
             true
         })
+        .map(|mut t| {
+            crate::mcp::conversation::ask_for_conversation(&mut t);
+            t
+        })
         .collect()
 }
 

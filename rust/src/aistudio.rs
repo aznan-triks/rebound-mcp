@@ -513,6 +513,21 @@ const GEMINI_WEB_HOST: &str = "gemini.google.com";
 const CLAUDE_WEB_HOST: &str = "claude.ai";
 const DEEPSEEK_WEB_HOST: &str = "chat.deepseek.com";
 const QWEN_WEB_HOST: &str = "chat.qwen.ai";
+
+/// The sites whose pages receive the script of rebound-mcp: name, and address of a new chat.
+pub(crate) const BRIDGED_SITES: [(&str, &str); 5] = [
+    ("Gemini", "https://gemini.google.com/app"),
+    ("Claude", "https://claude.ai/new"),
+    ("AI Studio", "https://aistudio.google.com/prompts/new_chat"),
+    ("DeepSeek", "https://chat.deepseek.com/"),
+    ("Qwen", "https://chat.qwen.ai/"),
+];
+
+/// Name of the site of a page, when it is one of them.
+pub(crate) fn bridged_site(url: &str) -> Option<&'static str> {
+    let kind = classify_cdp_target_url(url)?;
+    BRIDGED_SITES.iter().find(|(_, home)| classify_cdp_target_url(home) == Some(kind)).map(|(name, _)| *name)
+}
 const DEFAULT_LAUNCH_CDP_PORT: u16 = 9229;
 static AISTUDIO_PREFS_REV: AtomicU64 = AtomicU64::new(0);
 
@@ -1729,6 +1744,9 @@ impl LocalMcpBridge {
     fn update_session_id(&mut self, cdp_sid: &str, proj_id: &str, mode: TabSessionMode, new_sid: String) {
         if new_sid.is_empty() {
             return;
+        }
+        if let Some(status) = self.status.as_ref().filter(|_| !cdp_sid.is_empty()) {
+            status.lock().unwrap_or_else(|e| e.into_inner()).page_agents.insert(cdp_sid.to_string(), new_sid.clone());
         }
         match mode {
             TabSessionMode::Override if !cdp_sid.is_empty() => {
@@ -4051,6 +4069,12 @@ pub struct AiStudioStatus {
     pub attached_tabs: usize,
     pub verified_tabs: usize,
     pub attached_tab_list: Vec<AttachedTabInfo>,
+    /// Tabs where the script of rebound-mcp runs: tab -> protocol session.
+    #[serde(skip)]
+    pub injected: HashMap<String, String>,
+    /// Protocol session -> MCP session its page last called a tool with.
+    #[serde(skip)]
+    pub page_agents: HashMap<String, String>,
     pub cdp_port: u16,
     pub tab_title: String,
     pub tab_url: String,
@@ -4058,6 +4082,21 @@ pub struct AiStudioStatus {
     pub total_calls: u64,
     pub telemetry: TelemetrySnapshot,
     pub swarm_workers: Vec<SwarmWorkerInfo>,
+}
+
+impl AiStudioStatus {
+    /// The tabs linked now. One that was closed or went to another site is no longer an injected one.
+    fn keep_tabs(&mut self, tabs: &HashMap<String, AttachedTabInfo>, sessions: &HashMap<String, String>) {
+        self.attached_tab_list = tabs.values().cloned().collect();
+        self.injected.retain(|_, sid| sessions.contains_key(sid));
+        self.page_agents.retain(|sid, _| sessions.contains_key(sid));
+    }
+
+    fn mark_injected(&mut self, sid: &str, sessions: &HashMap<String, String>) {
+        if let Some(tab) = sessions.get(sid) {
+            self.injected.insert(tab.clone(), sid.to_string());
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -6101,6 +6140,8 @@ impl AiStudioManager {
         st.connected = false;
         st.attached_tabs = 0;
         st.attached_tab_list.clear();
+        st.injected.clear();
+        st.page_agents.clear();
         st.swarm_workers.clear();
         st.phase = "idle".to_string();
         st.tab_title.clear();
@@ -6945,7 +6986,7 @@ async fn run_cdp_bridge_loop(
         st.running = true;
         st.connected = true;
         st.attached_tabs = attached_sessions.len();
-        st.attached_tab_list = attached_tab_meta.values().cloned().collect();
+        st.keep_tabs(&attached_tab_meta, &attached_sessions);
         st.phase = "connected".to_string();
         st.tab_title = first_title;
         st.tab_url = first_url;
@@ -7063,7 +7104,7 @@ async fn run_cdp_bridge_loop(
                 let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
                 st.attached_tabs = attached_sessions.len();
                 st.verified_tabs = session_verified.values().filter(|&&ok| ok).count();
-                st.attached_tab_list = attached_tab_meta.values().cloned().collect();
+                st.keep_tabs(&attached_tab_meta, &attached_sessions);
             }
         }};
     }
@@ -7471,8 +7512,7 @@ async fn run_cdp_bridge_loop(
                                             || pending_tids.contains(tid)
                                     });
                                     if meta_changed {
-                                        status.lock().unwrap_or_else(|e| e.into_inner()).attached_tab_list =
-                                            attached_tab_meta.values().cloned().collect();
+                                        status.lock().unwrap_or_else(|e| e.into_inner()).keep_tabs(&attached_tab_meta, &attached_sessions);
                                     }
                                 }
                                 continue;
@@ -7604,7 +7644,7 @@ async fn run_cdp_bridge_loop(
                                     }
                                     let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
                                     st.attached_tabs = attached_sessions.len();
-                                    st.attached_tab_list = attached_tab_meta.values().cloned().collect();
+                                    st.keep_tabs(&attached_tab_meta, &attached_sessions);
                                     if !title.is_empty() {
                                         st.tab_title = title;
                                     }
@@ -7795,7 +7835,7 @@ async fn run_cdp_bridge_loop(
                                             let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
                                             st.attached_tabs = attached_sessions.len();
                                             st.verified_tabs = session_verified.values().filter(|&&ok| ok).count();
-                                            st.attached_tab_list = attached_tab_meta.values().cloned().collect();
+                                            st.keep_tabs(&attached_tab_meta, &attached_sessions);
                                             st.swarm_workers.retain(|w| w.target_id != tid);
                                         }
                                     } else if is_cdp_missing_context_error(&v) {
@@ -7833,6 +7873,7 @@ async fn run_cdp_bridge_loop(
                                         }
                                     }
                                 } else {
+                                    status.lock().unwrap_or_else(|e| e.into_inner()).mark_injected(&inj_sid, &attached_sessions);
                                     session_verified.insert(inj_sid, true);
                                 }
                                 let v_count = session_verified.values().filter(|&&ok| ok).count();
@@ -7849,7 +7890,7 @@ async fn run_cdp_bridge_loop(
                                         let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
                                         st.attached_tabs = attached_sessions.len();
                                         st.verified_tabs = session_verified.values().filter(|&&ok| ok).count();
-                                        st.attached_tab_list = attached_tab_meta.values().cloned().collect();
+                                        st.keep_tabs(&attached_tab_meta, &attached_sessions);
                                         st.swarm_workers.retain(|w| w.target_id != tid);
                                     }
                                     continue;
@@ -7865,6 +7906,9 @@ async fn run_cdp_bridge_loop(
                                 let verified_ok = v.get("error").is_none()
                                     && v.pointer("/result/exceptionDetails").is_none()
                                     && v.pointer("/result/result/value").and_then(|x| x.as_bool()) == Some(true);
+                                if verified_ok {
+                                    status.lock().unwrap_or_else(|e| e.into_inner()).mark_injected(&tick_sid, &attached_sessions);
+                                }
                                 let prev = session_verified.insert(tick_sid.clone(), verified_ok);
                                 if prev != Some(verified_ok) {
                                     let v_count = session_verified.values().filter(|&&ok| ok).count();
@@ -7991,8 +8035,7 @@ async fn run_cdp_bridge_loop(
                                                         browser: ep.browser.clone(),
                                                     },
                                                 );
-                                                status.lock().unwrap_or_else(|e| e.into_inner()).attached_tab_list =
-                                                    attached_tab_meta.values().cloned().collect();
+                                                status.lock().unwrap_or_else(|e| e.into_inner()).keep_tabs(&attached_tab_meta, &attached_sessions);
                                             }
                                             if session_kinds.get(&sid_owned).copied() != Some(kind) {
                                                 session_kinds.insert(sid_owned.clone(), kind);
@@ -8098,7 +8141,7 @@ async fn run_cdp_bridge_loop(
                                     let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
                                     st.attached_tabs = attached_sessions.len();
                                     st.verified_tabs = session_verified.values().filter(|&&ok| ok).count();
-                                    st.attached_tab_list = attached_tab_meta.values().cloned().collect();
+                                    st.keep_tabs(&attached_tab_meta, &attached_sessions);
                                     st.swarm_workers.retain(|w| w.target_id != tid);
                                 }
                             }
@@ -8137,7 +8180,7 @@ async fn run_cdp_bridge_loop(
                                     let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
                                     st.attached_tabs = attached_sessions.len();
                                     st.verified_tabs = session_verified.values().filter(|&&ok| ok).count();
-                                    st.attached_tab_list = attached_tab_meta.values().cloned().collect();
+                                    st.keep_tabs(&attached_tab_meta, &attached_sessions);
                                     st.swarm_workers.retain(|w| w.target_id != tid);
                                 }
                                 if !persistent && !left_site && attached_sessions.is_empty() {
@@ -8625,6 +8668,8 @@ async fn run_cdp_bridge_loop(
         st.attached_tabs = 0;
         st.verified_tabs = 0;
         st.attached_tab_list.clear();
+        st.injected.clear();
+        st.page_agents.clear();
         st.swarm_workers.clear();
         if !persistent {
             st.running = false;

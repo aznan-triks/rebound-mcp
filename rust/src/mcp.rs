@@ -12,6 +12,8 @@ use tokio::sync::mpsc;
 use crate::config::APP_VERSION;
 use crate::tools::{execute_tool_rich, extract_target, tool_definitions, ToolContext};
 
+pub mod conversation;
+
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 
 #[derive(Debug, Clone, Serialize)]
@@ -259,6 +261,29 @@ fn remember_target(s: &mut McpSession, tool: &str, target: &str) {
 }
 
 /// Title of a session nobody named: its latest file or page. A command says nothing about the subject.
+/// One agent as Studio shows it, with every session it was seen through.
+struct VisibleSession<'a> {
+    session: &'a McpSession,
+    active: u64,
+    calls: u64,
+    errors: u64,
+    title: String,
+    last_action_at: Option<DateTime<Utc>>,
+    ids: Vec<String>,
+}
+
+fn alone(s: &McpSession, active: u64) -> VisibleSession<'_> {
+    VisibleSession {
+        session: s,
+        active,
+        calls: s.calls,
+        errors: s.errors,
+        title: s.title.trim().to_string(),
+        last_action_at: s.last_action_at,
+        ids: vec![s.id.clone()],
+    }
+}
+
 fn infer_session_focus(s: &McpSession) -> String {
     let from_last = if targets_a_command(&s.last_tool) { String::new() } else { shorten_session_target(&s.last_target) };
     if !from_last.is_empty() {
@@ -352,6 +377,9 @@ impl SessionHub {
         };
         if s.context_injected {
             return false;
+        }
+        if conversation::is_named_agent(session_id) {
+            return true; // another chat of the same site was told nothing
         }
         let client_key = readable_client_name(&s.client);
         if let Some(prev) = self.last_context_injected_by_client.get(&client_key) {
@@ -601,7 +629,7 @@ impl SessionHub {
         before.saturating_sub(self.pending_attachments.len())
     }
 
-    fn visible_sessions_ranked(&self) -> Vec<(&McpSession, u64, u64, u64, String, Option<DateTime<Utc>>)> {
+    fn visible_sessions_ranked(&self) -> Vec<VisibleSession<'_>> {
         let now = Utc::now();
         let mut active_by_session: HashMap<&str, u64> = HashMap::new();
         for c in self.active_calls.values() {
@@ -631,20 +659,13 @@ impl SessionHub {
                 .then(b.calls.cmp(&a.calls))
         });
 
-        let merge_last_action = |a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>| match (a, b) {
-            (Some(ta), Some(tb)) => Some(ta.max(tb)),
-            (Some(ta), None) => Some(ta),
-            (None, Some(tb)) => Some(tb),
-            (None, None) => None,
-        };
-
         // Collapse stateless per-request sessions from the same client/discussion so
         // clients that re-initialize on every request (e.g. Gemini Web) don't spawn
         // duplicate agent cards in Studio, while preserving:
         //   - truly concurrent live sessions (active > 0 or open SSE stream),
         //   - distinct client apps (e.g. Claude Code vs Gemini),
         //   - distinct explicitly-titled discussions on the same client.
-        let mut kept: Vec<(&McpSession, u64, u64, u64, String, Option<DateTime<Utc>>)> = Vec::new();
+        let mut kept: Vec<VisibleSession> = Vec::new();
         for (s, active, _is_live) in candidates {
             let base = readable_client_name(&s.client).to_ascii_lowercase();
             let title_trim = s.title.trim();
@@ -653,52 +674,48 @@ impl SessionHub {
             // Only truly concurrent active sessions (currently executing a tool) bypass
             // deduplication; idle SSE streams from the same client/discussion collapse cleanly.
             if active > 0 {
-                kept.push((s, active, s.calls, s.errors, title_trim.to_string(), s.last_action_at));
+                kept.push(alone(s, active));
+                continue;
+            }
+            if conversation::is_named_agent(&s.id) {
+                kept.push(alone(s, active)); // already one entry per conversation
+                if kept.len() >= 12 {
+                    break;
+                }
                 continue;
             }
 
-            // 1. Exact match on (client, title): merge idle repeat into the fresher kept entry.
-            if let Some(existing) = kept.iter_mut().find(|(ks, _, _, _, kt, _)| {
-                readable_client_name(&ks.client).to_ascii_lowercase() == base
-                    && kt.trim().to_ascii_lowercase() == title_key
-            }) {
-                existing.2 = existing.2.saturating_add(s.calls);
-                existing.3 = existing.3.saturating_add(s.errors);
-                existing.5 = merge_last_action(existing.5, s.last_action_at);
+            // 1. Same client and title, or 2. no title here and a single unnamed or titled entry of
+            //    that client, or 3. a title for the only entry of that client, still without one.
+            //    A client with a named agent, or with two titled ones, is several chats: an unnamed
+            //    call then stays apart, because nothing says whose it is.
+            let of_client = |k: &VisibleSession| readable_client_name(&k.session.client).to_ascii_lowercase() == base;
+            let several = self.sessions.values().any(|o| {
+                conversation::is_named_agent(&o.id) && readable_client_name(&o.client).to_ascii_lowercase() == base
+            }) || kept.iter().filter(|k| of_client(k) && !k.title.is_empty()).count() > 1;
+            let same = kept.iter().position(|k| {
+                of_client(k) && !conversation::is_named_agent(&k.session.id) && k.title.to_ascii_lowercase() == title_key
+            });
+            let titled = kept.iter().any(|k| of_client(k) && !k.title.is_empty());
+            let target = same.or_else(|| {
+                if several || (titled && !title_key.is_empty()) {
+                    return None;
+                }
+                kept.iter().position(|k| of_client(k))
+            });
+            if let Some(i) = target {
+                let k = &mut kept[i];
+                k.calls = k.calls.saturating_add(s.calls);
+                k.errors = k.errors.saturating_add(s.errors);
+                k.last_action_at = k.last_action_at.max(s.last_action_at);
+                k.ids.push(s.id.clone());
+                if k.title.is_empty() {
+                    k.title = title_trim.to_string();
+                }
                 continue;
             }
 
-            // 2. Idle untitled follow-up for a client that already has a kept session: merge into it.
-            if title_key.is_empty() {
-                if let Some(existing) = kept
-                    .iter_mut()
-                    .find(|(ks, _, _, _, _, _)| readable_client_name(&ks.client).to_ascii_lowercase() == base)
-                {
-                    existing.2 = existing.2.saturating_add(s.calls);
-                    existing.3 = existing.3.saturating_add(s.errors);
-                    existing.5 = merge_last_action(existing.5, s.last_action_at);
-                    continue;
-                }
-            } else {
-                // 3. Idle titled session while a newer untitled stateless request from the same
-                //    client is already kept: inherit the title instead of creating a duplicate card.
-                let already_has_titled = kept.iter().any(|(ks, _, _, _, kt, _)| {
-                    readable_client_name(&ks.client).to_ascii_lowercase() == base && !kt.is_empty()
-                });
-                if !already_has_titled {
-                    if let Some(existing) = kept.iter_mut().find(|(ks, _, _, _, kt, _)| {
-                        readable_client_name(&ks.client).to_ascii_lowercase() == base && kt.is_empty()
-                    }) {
-                        existing.2 = existing.2.saturating_add(s.calls);
-                        existing.3 = existing.3.saturating_add(s.errors);
-                        existing.4 = title_trim.to_string();
-                        existing.5 = merge_last_action(existing.5, s.last_action_at);
-                        continue;
-                    }
-                }
-            }
-
-            kept.push((s, active, s.calls, s.errors, title_trim.to_string(), s.last_action_at));
+            kept.push(alone(s, active));
             if kept.len() >= 12 {
                 break;
             }
@@ -711,7 +728,7 @@ impl SessionHub {
         let mut kept: Vec<&McpSession> = self
             .visible_sessions_ranked()
             .into_iter()
-            .map(|(s, _, _, _, _, _)| s)
+            .map(|k| k.session)
             .collect();
         kept.sort_by(|a, b| a.slot.cmp(&b.slot).then(a.created_at.cmp(&b.created_at)));
 
@@ -737,6 +754,16 @@ impl SessionHub {
             out.insert(s.id.clone(), label);
         }
         out
+    }
+
+    /// "Gemini" when the title alone tells the agents apart, "Gemini #2" when two share it.
+    fn name_before_title(&self, s: &McpSession, label: &str) -> String {
+        let base = readable_client_name(&s.client);
+        let twin = self
+            .sessions
+            .values()
+            .any(|o| o.id != s.id && o.title.eq_ignore_ascii_case(&s.title) && readable_client_name(&o.client) == base);
+        if twin { label.to_string() } else { base }
     }
 
     /// Returns `(client_name, conversation_title)` for `session_id` (empty strings if unknown).
@@ -774,7 +801,7 @@ impl SessionHub {
             String::new()
         };
         let display = if !title.is_empty() {
-            format!("{label} · {title}")
+            format!("{} · {title}", self.name_before_title(s, &label))
         } else if !auto_focus.is_empty() {
             format!("{label} · {auto_focus}")
         } else {
@@ -798,7 +825,8 @@ impl SessionHub {
         }
         self.visible_sessions_ranked()
             .into_iter()
-            .map(|(s, active, total_calls, total_errors, effective_title, merged_last_action)| {
+            .map(|k| {
+                let VisibleSession { session: s, active, calls: total_calls, errors: total_errors, title: effective_title, last_action_at: merged_last_action, ids } = k;
                 let label = labels
                     .get(&s.id)
                     .cloned()
@@ -809,7 +837,7 @@ impl SessionHub {
                     String::new()
                 };
                 let display_name = if !effective_title.is_empty() {
-                    format!("{label} · {effective_title}")
+                    format!("{} · {effective_title}", self.name_before_title(s, &label))
                 } else if !auto_focus.is_empty() {
                     format!("{label} · {auto_focus}")
                 } else {
@@ -831,8 +859,11 @@ impl SessionHub {
                     .take(3)
                     .cloned()
                     .collect();
+                let tab_id = crate::web_agent_sessions::tab_of_agent(&effective_title);
                 json!({
                     "id": s.id,
+                    "ids": ids,
+                    "tabId": tab_id,
                     "slot": s.slot,
                     "label": label,
                     "title": effective_title,
@@ -1517,7 +1548,16 @@ pub async fn handle_rpc(
         }
         "tools/call" => {
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let mut tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let conversation = conversation::take_conversation(&mut tool_args);
+            let (agent, client) = {
+                let mut hub = hub.lock().unwrap();
+                (hub.agent_of_call(session_id, &conversation), hub.session_client_and_title(session_id).0)
+            };
+            if agent != session_id {
+                crate::hooks::register_session_client(&agent, &client);
+            }
+            let session_id = agent.as_str();
             let cible = extract_target(tool_name, &tool_args);
             let active_guard = ActiveCallGuard::new(hub, tool_name, &cible, session_id);
             let t0 = Instant::now();
@@ -1675,15 +1715,15 @@ mod tests {
         let (lbl2, t2, disp2) = hub.session_display_info("s2").unwrap();
         assert_eq!(lbl1, "Gemini #1");
         assert_eq!(t1, "Refonte notifications alertes");
-        assert_eq!(disp1, "Gemini #1 · Refonte notifications alertes");
+        assert_eq!(disp1, "Gemini · Refonte notifications alertes");
         assert_eq!(lbl2, "Gemini #2");
         assert_eq!(t2, "Fix build Linux");
-        assert_eq!(disp2, "Gemini #2 · Fix build Linux");
+        assert_eq!(disp2, "Gemini · Fix build Linux");
 
         let list = hub.list_sessions();
         assert_eq!(list.len(), 2);
-        assert!(list.iter().any(|v| v["id"] == "s1" && v["title"] == "Refonte notifications alertes" && v["displayName"] == "Gemini #1 · Refonte notifications alertes"));
-        assert!(list.iter().any(|v| v["id"] == "s2" && v["title"] == "Fix build Linux" && v["displayName"] == "Gemini #2 · Fix build Linux"));
+        assert!(list.iter().any(|v| v["id"] == "s1" && v["title"] == "Refonte notifications alertes" && v["displayName"] == "Gemini · Refonte notifications alertes"));
+        assert!(list.iter().any(|v| v["id"] == "s2" && v["title"] == "Fix build Linux" && v["displayName"] == "Gemini · Fix build Linux"));
     }
 
     #[test]

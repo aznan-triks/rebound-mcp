@@ -325,7 +325,7 @@
 
         <div class="seg-group studio-vue-switch" id="studio-vue-switch" hidden role="group" data-t-aria-label="ui.studio.multi_switch_label" aria-label="Studio view mode">
           <button type="button" class="mini-btn seg-btn" id="studio-vue-solo" aria-pressed="true" data-t="ui.studio.view_solo" data-t-title="ui.studio.view_solo_title" title="Solo view: code, file tree, terminal, and inspector for the active project">Solo</button>
-          <button type="button" class="mini-btn seg-btn" id="studio-vue-multi" aria-pressed="false" data-t-title="ui.studio.view_multi_title" title="Multi view: monitor all running projects side by side (Ctrl+M)">
+          <button type="button" class="mini-btn seg-btn" id="studio-vue-multi" aria-pressed="false" data-t-title="ui.studio.view_multi_title" title="Multi view: every project and every agent side by side (Ctrl+M)">
             <span data-t="ui.studio.view_multi">Multi</span>
             <span class="multi-count" id="studio-multi-count">0</span>
             <span class="multi-alert-dot" id="studio-multi-dot" hidden aria-hidden="true"></span>
@@ -990,10 +990,11 @@
         <button type="button" class="mini-btn" id="nav-precedent" data-t-title="ui.browser.back" title="Back" data-t-aria-label="ui.browser.back" aria-label="Back"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M9.5 3.5 5 8l4.5 4.5"/></svg></button>
         <button type="button" class="mini-btn" id="nav-suivant" data-t-title="ui.browser.forward" title="Forward" data-t-aria-label="ui.browser.forward" aria-label="Forward"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M6.5 3.5 11 8l-4.5 4.5"/></svg></button>
         <button type="button" class="mini-btn" id="nav-recharger" data-t-title="ui.browser.reload" title="Reload" data-t-aria-label="ui.browser.reload" aria-label="Reload"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.5v2.6h-2.6"/></svg></button>
-        <input type="text" id="nav-adresse" spellcheck="false" data-t-aria-label="ui.browser.address" aria-label="Address" data-t-placeholder="ui.browser.address" placeholder="Address or search">
+        <input type="text" id="nav-adresse" spellcheck="false" data-t-aria-label="ui.browser.address" aria-label="Address" data-t-placeholder="ui.browser.address" placeholder="Address of a chat">
         <button type="button" class="mini-btn" id="nav-montrer" data-t-title="ui.browser.show_real" title="Show in the real browser" data-t-aria-label="ui.browser.show_real" aria-label="Show in the real browser"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M9.5 2.5h4v4M13.5 2.5 8 8M11.5 9v4.5h-9v-9H7"/></svg></button>
         <button type="button" class="mini-btn" id="nav-fermer" data-t-title="ui.browser.close_tab" title="Close this tab" data-t-aria-label="ui.browser.close_tab" aria-label="Close this tab"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg></button>
       </form>
+      <div class="nav-qui" id="nav-qui" hidden></div>
       <div class="nav-scene" id="nav-scene">
         <canvas id="nav-ecran" hidden></canvas>
         <textarea id="nav-clavier" data-t-aria-label="ui.browser.page" aria-label="Page of the browser" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>

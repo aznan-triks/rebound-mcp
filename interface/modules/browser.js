@@ -4,6 +4,7 @@
 
 const LIST_EVERY = 3000;
 const RETRY_EVERY = 1500;
+const OPENING_LIMIT = 15000;
 const RESIZE_WAIT = 250;
 const MAX_EVENTS_PER_CALL = 60;
 const BUTTONS = ['left', 'middle', 'right', 'back', 'forward'];
@@ -19,13 +20,14 @@ let listTimer = 0;
 let retryTimer = 0;
 let queue = [];
 let sending = false;
-let othersOpen = false;
+let agents = []; // of every project, to tell who works from which tab
+let sites = []; // where rebound-mcp is injected: { name, url }
+let adding = ''; // group whose "+" is open
 let known = null; // tabs already seen as chosen: a new one was chosen in the browser, it comes up here
 
 const el = (tag, cls, text) => Object.assign(document.createElement(tag), { className: cls || '', textContent: text || '' });
 const browserOf = id => browsers.find(b => b.id === id);
 const tabOf = c => browserOf(c?.browser)?.tabs.find(x => x.id === c.tab);
-const hostOf = url => { try { const u = new URL(url); return u.host || url; } catch { return url; } };
 
 async function act(op, more = {}) {
   const r = await ctx.api('browser/act', { browser: chosen?.browser, tab: chosen?.tab, session: live?.session, op, ...more });
@@ -42,6 +44,8 @@ async function refreshList() {
   try {
     const r = await ctx.api('browser/tabs');
     browsers = r.browsers || [];
+    agents = r.agents || [];
+    sites = r.sites || [];
     ui.root.dataset.offline = '';
   } catch {
     ui.root.dataset.offline = 'yes';
@@ -82,14 +86,61 @@ async function hideTab(b, x) {
   else renderList();
 }
 
-function tabButton(b, x) {
+// ---- Who is who ----
+
+/** The tabs of a browser, one group per profile. */
+function groupsOf(b) {
+  const groups = new Map();
+  for (const x of b.tabs) {
+    const key = `${b.id}|${x.profile?.folder || x.context || ''}`;
+    if (!groups.has(key)) groups.set(key, { key, profile: x.profile || null, tabs: [] });
+    groups.get(key).tabs.push(x);
+  }
+  if (!groups.size) groups.set(b.id, { key: b.id, profile: null, tabs: [] });
+  return [...groups.values()];
+}
+
+function profileName(b, g) {
+  if (g.profile) return g.profile.name;
+  return b.live && g.tabs.length ? ctx.t('ui.browser.profile_unknown') : '';
+}
+
+/** Everything that tells a tab from the others, in the words shown. */
+function identity(b, x) {
+  const { t } = ctx;
+  const own = ctx.agentsDeLOnglet(agents, x, browsers.flatMap(o => o.tabs));
+  const at = own[0];
+  const idle = at && !at.active ? ctx.duree(Math.floor((at.idleSec || 0) / 60) * 60) : '';
+  return {
+    title: ctx.titreDiscussion(x.title) || t('ui.browser.new_chat'),
+    site: x.site,
+    profile: x.profile?.name || '',
+    account: x.account || '',
+    project: [...new Set(own.map(a => a.project))].join(', '),
+    state: !at ? '' : at.active ? t('ui.browser.agent_works') : (at.idleSec || 0) < 60 ? t('ui.browser.agent_just') : t('ui.browser.agent_idle', { dur: idle }),
+    works: Boolean(at?.active),
+    color: at ? ctx.couleurAgent(at.id) : '',
+  };
+}
+
+function agentLine(who) {
+  const line = el('span', 'nav-onglet-agent');
+  const dot = el('i', `nav-point${who.works ? ' actif' : ''}`);
+  dot.style.setProperty('--sess-c', who.color);
+  line.append(dot, el('span', '', `${who.project} · ${who.state}`));
+  return line;
+}
+
+function tabButton(b, x, who) {
   const on = chosen?.browser === b.id && chosen?.tab === x.id;
   const row = el('button', 'nav-onglet');
   row.type = 'button';
   row.dataset.tab = x.id;
   row.setAttribute('aria-current', on ? 'true' : 'false');
-  row.title = `${x.title || ''}\n${x.url}`.trim();
-  row.append(el('span', 'nav-onglet-titre', x.title || hostOf(x.url)), el('span', 'nav-onglet-site', hostOf(x.url)));
+  const hint = b.live && !x.shown ? ctx.t('ui.browser.show_here') : '';
+  row.title = [who.title, [who.site, who.account].filter(Boolean).join(' · '), who.project && `${who.project} · ${who.state}`, x.url, hint].filter(Boolean).join('\n');
+  row.append(el('span', 'nav-onglet-titre', who.title), el('span', 'nav-onglet-site', [who.site, who.account].filter(Boolean).join(' · ')));
+  if (who.project) row.append(agentLine(who));
   row.addEventListener('click', () => showTab(b, x));
   if (!x.shown) return row;
   const line = el('div', 'nav-active');
@@ -102,57 +153,102 @@ function tabButton(b, x) {
   return line;
 }
 
+function groupHead(b, g) {
+  const { t } = ctx;
+  const head = el('div', 'nav-navigateur-tete');
+  const name = profileName(b, g);
+  const who = el('div', 'nav-profil');
+  const mail = g.profile?.account || '';
+  who.append(el('strong', '', name || b.name));
+  if (name) who.append(el('span', 'doux', [b.name, mail].filter(Boolean).join(' · ')));
+  who.title = [name && t('ui.browser.in_profile', { profile: name }), b.name, mail, g.profile?.folder].filter(Boolean).join('\n');
+  const add = el('button', 'mini-btn', '+');
+  add.type = 'button';
+  add.title = name ? t('ui.browser.new_chat_in', { profile: name }) : t('ui.browser.new_chat');
+  add.setAttribute('aria-label', add.title);
+  add.setAttribute('aria-expanded', String(adding === g.key));
+  add.addEventListener('click', () => { adding = adding === g.key ? '' : g.key; renderList(); });
+  head.append(who, add);
+  return head;
+}
+
+function siteChoice(b, g) {
+  const row = el('div', 'nav-sites');
+  for (const s of sites) {
+    const go = el('button', 'mini-btn', s.name);
+    go.type = 'button';
+    go.addEventListener('click', () => { adding = ''; renderList(); openTab(b, g, s); });
+    row.append(go);
+  }
+  return row;
+}
+
 function renderList() {
   const { t } = ctx;
-  const sign = JSON.stringify([browsers, chosen, othersOpen, document.documentElement.lang]);
+  const view = browsers.map(b => ({ b, groups: groupsOf(b).map(g => ({ g, tabs: g.tabs.map(x => ({ x, who: identity(b, x) })) })) }));
+  renderWho();
+  const sign = JSON.stringify([view, chosen, adding, document.documentElement.lang]);
   if (sign === listed) return;
   listed = sign;
   const focused = document.activeElement?.closest?.('.nav-onglet')?.dataset.tab;
-  const blocks = browsers.map(b => {
+  const blocks = view.flatMap(({ b, groups }) => groups.map(({ g, tabs }) => {
     const block = el('section', 'nav-navigateur');
-    const head = el('div', 'nav-navigateur-tete');
-    const add = el('button', 'mini-btn', '+');
-    add.type = 'button';
-    add.title = t('ui.browser.new_tab');
-    add.setAttribute('aria-label', t('ui.browser.new_tab'));
-    add.addEventListener('click', () => openTab(b));
-    head.append(el('strong', '', b.name), add);
-    block.append(head);
+    block.append(groupHead(b, g));
+    if (adding === g.key) block.append(siteChoice(b, g));
     if (!b.live) block.append(el('p', 'doux nav-note', t('ui.browser.list_only')));
     if (b.error) block.append(el('p', 'doux nav-note', b.error));
-    const mine = b.tabs.filter(x => x.shown || !b.live);
-    // The pages rebound-mcp works in come first.
-    const others = b.tabs.filter(x => !mine.includes(x)).sort((a, c) => c.controlled - a.controlled);
-    block.append(...mine.map(x => tabButton(b, x)));
-    if (others.length) {
-      const more = el('details', 'nav-autres');
-      more.open = othersOpen || !mine.length;
-      const title = el('summary', 'doux', mine.length ? t('ui.browser.other_tabs', { n: others.length }) : `${t('ui.browser.tabs')} (${others.length})`);
-      title.addEventListener('click', () => { othersOpen = !more.open; });
-      more.append(title, ...others.map(x => tabButton(b, x)));
-      block.append(more);
-    }
+    else if (!tabs.length) block.append(el('p', 'doux nav-note', t('ui.browser.no_tab')));
+    block.append(...tabs.map(({ x, who }) => tabButton(b, x, who)));
     return block;
-  });
+  }));
   ui.list.replaceChildren(...blocks);
   if (focused) ui.list.querySelector(`[data-tab="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
 }
 
-async function openTab(b) {
+/** Above the picture: whose page this is. */
+function renderWho() {
+  const b = browserOf(chosen?.browser);
+  const x = tabOf(chosen);
+  ui.who.hidden = !x;
+  if (!x) { ui.who.replaceChildren(); return; }
+  const { t } = ctx;
+  const who = identity(b, x);
+  const chip = (label, value) => {
+    if (!value) return null;
+    const c = el('span', 'nav-puce');
+    c.append(el('span', 'doux', label), el('strong', '', value));
+    c.title = `${label} ${value}`;
+    return c;
+  };
+  const parts = [
+    chip(t('ui.browser.who_profile'), who.profile || (b.live ? t('ui.browser.profile_unknown') : '')),
+    chip(t('ui.browser.who_site'), who.site),
+    chip(t('ui.browser.who_account'), who.account || x.profile?.account),
+    who.project ? agentLine(who) : null,
+  ].filter(Boolean);
+  const sign = parts.map(p => p.textContent).join('|') + who.color + who.works;
+  if (ui.who.dataset.sign === sign) return;
+  ui.who.dataset.sign = sign;
+  ui.who.replaceChildren(...parts);
+}
+
+async function openTab(b, group, site) {
   const before = new Set(b.tabs.map(x => x.id));
-  const beside = (chosen?.browser === b.id && chosen.tab) || b.tabs.find(x => x.controlled)?.id || b.tabs[0]?.id || '';
   try {
-    await act('open', { browser: b.id, tab: beside, url: 'https://www.google.com/' });
+    await act('open', { browser: b.id, tab: group.tabs[0]?.id || '', url: site.url });
   } catch (e) {
     tell(e);
     return;
   }
-  for (let i = 0; i < 10 && visible; i++) {
+  ctx.toast(ctx.t('ui.browser.opening_site', { site: site.name }));
+  const end = Date.now() + OPENING_LIMIT;
+  while (visible && Date.now() < end) {
     await refreshList();
     const fresh = browserOf(b.id)?.tabs.find(x => !before.has(x.id));
     if (fresh) { await showTab(browserOf(b.id), fresh); return; }
-    await new Promise(r => setTimeout(r, 300));
+    await new Promise(r => setTimeout(r, 400));
   }
+  if (visible) ctx.toast(ctx.t('ui.browser.not_inside_yet', { site: site.name }), true);
 }
 
 // ---- The chosen page ----
@@ -395,7 +491,7 @@ function build() {
   const $ = ctx.$;
   ui = {
     root: $('#panneau-navigateur'), list: $('#nav-liste'), stage: $('#nav-scene'), screen: $('#nav-ecran'), keys: $('#nav-clavier'),
-    address: $('#nav-adresse'), message: $('#nav-message'), messageTitle: $('#nav-message-titre'), messageText: $('#nav-message-texte'),
+    address: $('#nav-adresse'), who: $('#nav-qui'), message: $('#nav-message'), messageTitle: $('#nav-message-titre'), messageText: $('#nav-message-texte'),
     integrate: $('#nav-integrer'), dialog: $('#nav-dialogue'), dialogText: $('#nav-dialogue-texte'), dialogValue: $('#nav-dialogue-valeur'),
     dialogOk: $('#nav-dialogue-ok'), dialogCancel: $('#nav-dialogue-annuler'),
     pageButtons: ['#nav-precedent', '#nav-suivant', '#nav-recharger'].map(x => $(x)),

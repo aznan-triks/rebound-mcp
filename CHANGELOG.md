@@ -3,6 +3,39 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.69.0] - 2027-01-02 — One Section per Agent
+
+### Added
+
+**Plain** :
+- **Several agents on the same project now each have their own section in the Multi view**: their file, cursor, terminal, activity and number of calls, with a colour that is the same in Solo. Three chats opened by a lead agent give three sections. The Multi view is offered as soon as one project has two agents.
+- **Each agent is called by its conversation**: "Gemini · Mobile menu" instead of "Gemini #2". For a tab that rebound-mcp opened itself, the name is the title of the conversation shown by the browser.
+- **Who is who in the Browser tab**: tabs are grouped by browser profile, and each one says its chat, its site, the account it is signed in with, and the project an agent works on from it. The same line stands above the picture. The Studio names the profile on each agent too, even when there is only one.
+- Actions that do not say where they come from go to a section named "unnamed chat", never to another agent.
+- **After this update, refresh the rebound-mcp connector in your chat** (or remove and add it again): the sites keep the old list of tools, which does not ask for the name.
+
+**Technical** :
+- Web chats open a new MCP session for almost every call, so a session is not an agent. Every tool now asks for `conversation`; it is removed from the arguments before any tool or hook sees them, and it is the identity used for calls, scene, changes, worktrees and context (`rust/src/mcp/conversation.rs`). A call without it is accepted as before.
+- `web_agent_sessions` spawn gives each worker a role no other worker has and tells it to sign its calls with it, which links the agent to its tab (`tabId` in the session list).
+- `agentsDuProjet()` and `agentDeLAction()` in `interface/scene-logique.js`; `test-agents.js` runs three interleaved chats against the real server and window.
+
+### Changed
+
+**Plain** :
+- **The Browser tab only lists the tabs where rebound-mcp is**: Gemini, Claude, AI Studio, DeepSeek and Qwen chats. Your other tabs never appear, and cannot be shown or used from rebound-mcp. A tab that goes to another site leaves the list until it comes back.
+- **+** opens a new chat on the site you pick, in the profile it stands next to.
+
+**Technical** :
+- A tab is listed once its injected script has answered (`AiStudioManager::injected_tabs()`, or `injectedOnly` asked to the extension), not from its address alone. `/api/browser/tabs`, `/live` and `/act` all refuse the others (`rust/src/ui/browser_tabs.rs`, `may_use_tab()`).
+- A profile is read from the browser windows on Windows; elsewhere, or in doubt, it is said to be unknown rather than guessed.
+
+### Fixed
+
+**Plain** :
+- A second chat on the same site now receives the project context. Only the first one did.
+- In the Multi view, the name of the open file is shown as soon as the agent writes, not after the animation.
+- Agents first seen through an action no longer all get the same colour.
+
 ## [3.68.0] - 2027-01-02 — Your Open Browser, Inside rebound-mcp
 
 ### Added

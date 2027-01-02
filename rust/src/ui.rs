@@ -866,6 +866,8 @@ async fn run_ui_server_inner(
     Ok(())
 }
 
+mod browser_tabs;
+use browser_tabs::*;
 mod browser_view;
 use browser_view::*;
 

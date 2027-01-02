@@ -85,13 +85,16 @@ document.getElementById('btn-open').addEventListener('click', () => {
   chrome.tabs.create({ url: 'https://aistudio.google.com/prompts/new_chat' });
 });
 
-// The tab in front, seen and used in the Browser tab of rebound-mcp once switched on here.
+// The tab in front, seen and used in the Browser tab of rebound-mcp once switched on here. Offered only when
+// rebound-mcp answers that it is in this tab.
 const btnShow = document.getElementById('btn-show');
+btnShow.hidden = true;
 chrome.tabs.query({ active: true, currentWindow: true }, ([tab] = []) => {
-  if (!tab || !/^https?:/.test(tab.url || '') || /Firefox\//.test(navigator.userAgent)) { btnShow.hidden = true; return; }
+  if (!tab || !/^https?:/.test(tab.url || '') || /Firefox\//.test(navigator.userAgent)) return;
   let shown = false;
   const ask = async on => {
     const r = await sendBg({ type: 'SHOW_IN_REBOUND', on, tab: { url: tab.url, title: tab.title } });
+    if (on === undefined) btnShow.hidden = !(r && r.ok);
     if (r && r.ok) shown = r.shown;
     else if (on !== undefined) msgEl.textContent = (r && r.error) || 'rebound-mcp is not running.';
     btnShow.textContent = shown ? 'Stop showing this tab in rebound-mcp' : 'Show this tab in rebound-mcp';

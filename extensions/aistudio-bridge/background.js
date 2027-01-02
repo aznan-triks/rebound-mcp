@@ -1421,6 +1421,14 @@ async function execTypedTabScript(tabId, func, args, world) {
   return Array.isArray(results) && results.length ? results[0].result : null;
 }
 
+/** Runs in a page: null when the rebound-mcp script is not there, else the account the page is signed in with. */
+function injectedPageInfo() {
+  if (!window.__reboundAutoContinueMounted && !window.__reboundAiStudioBridgeLoaded) return null;
+  const nodes = document.querySelectorAll('a[aria-label*="Google" i], button[aria-label*="Google" i], button[aria-label*="Account" i], button[aria-label*="Compte" i], [data-testid="user-menu-button"]');
+  const labels = Array.from(nodes, el => String(el.getAttribute('aria-label') || el.innerText || '').replace(/\s+/g, ' ').trim());
+  return { account: (labels.find(l => l.includes('@')) || '').slice(0, 120) };
+}
+
 async function handleExtensionBridgeCommand(cmd) {
   if (!cmd || typeof cmd !== 'object') {
     return { ok: false, error: 'Invalid extension command' };
@@ -1499,9 +1507,16 @@ async function handleExtensionBridgeCommand(cmd) {
     }
     const queryObj = cmd.supportedOnly ? { url: EXT_SUPPORTED_TAB_PATTERNS } : {};
     const allTabs = await chrome.tabs.query(queryObj);
-    const tabs = (Array.isArray(allTabs) ? allTabs : [])
+    let listed = (Array.isArray(allTabs) ? allTabs : [])
       .filter(t => t && typeof t.id === 'number' && (t.url || t.pendingUrl))
-      .slice(0, 120)
+      .slice(0, 120);
+    const accounts = new Map();
+    if (cmd.injectedOnly) {
+      const inside = await Promise.all(listed.map(t => execTypedTabScript(t.id, injectedPageInfo).catch(() => null)));
+      listed.forEach((t, i) => { if (inside[i]) accounts.set(t.id, inside[i].account); });
+      listed = listed.filter(t => accounts.has(t.id));
+    }
+    const tabs = listed
       .map(t => ({
         targetId: `ext:${clientId}:${t.id}`,
         tabId: t.id,
@@ -1512,6 +1527,7 @@ async function handleExtensionBridgeCommand(cmd) {
         url: String(t.url || t.pendingUrl || '').trim(),
         active: Boolean(t.active),
         incognito: Boolean(t.incognito),
+        account: accounts.get(t.id) || '',
       }));
     return { ok: true, result: { clientId, browser, tabs } };
   }

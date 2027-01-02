@@ -177,6 +177,14 @@ pub fn browser_data_dir_of(ep: &CdpEndpoint) -> Option<PathBuf> {
     })
 }
 
+/// Address and data folder of the running browser that listens on this port.
+pub(crate) fn running_browser(port: u16, family: &str) -> Option<(String, PathBuf)> {
+    candidate_devtools_active_port_files().into_iter().filter(|(label, _)| normalize_browser_family(label) == family).find_map(|(_, file)| {
+        let (found, ws_path) = parse_devtools_active_port(&std::fs::read_to_string(&file).ok()?)?;
+        (found == port).then(|| Some((ws_path, file.parent()?.to_path_buf())))?
+    })
+}
+
 /// Same folder for every browser the user may have, running or not (Rebound's own windows left out).
 pub fn browser_data_dirs() -> Vec<PathBuf> {
     let ours = easy_mcp_home();

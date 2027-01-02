@@ -70,7 +70,39 @@ fn same_tab(found: &[(String, Value)], url: &str, title: &str, browser: &str) ->
     }
 }
 
+/// A tab where the script of rebound-mcp runs.
+#[derive(Debug, Clone)]
+pub(crate) struct InjectedTab {
+    pub tab: String,
+    /// Protocol session of the script, already open.
+    pub session: String,
+    /// MCP session the page calls its tools with, empty when it called none.
+    pub agent: String,
+}
+
 impl AiStudioManager {
+    /// The tabs of a browser where rebound-mcp really is, whatever else is open.
+    pub(crate) fn injected_tabs(&self, port: u16) -> Vec<InjectedTab> {
+        let map = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for slot in map.values() {
+            let st = slot.status.lock().unwrap_or_else(|e| e.into_inner());
+            if st.connected && port == if st.cdp_port > 0 { st.cdp_port } else { slot.cdp_port } {
+                out.extend(st.injected.iter().map(|(tab, sid)| InjectedTab {
+                    tab: tab.clone(),
+                    session: sid.clone(),
+                    agent: st.page_agents.get(sid).cloned().unwrap_or_default(),
+                }));
+            }
+        }
+        out
+    }
+
+    /// Chosen by the user, and rebound-mcp is still in it.
+    pub(crate) fn may_use_tab(&self, port: u16, tab: &str) -> bool {
+        is_tab_shown(tab) && self.injected_tabs(port).iter().any(|t| t.tab == tab)
+    }
+
     /// The extension does not know the browser's identifier of a tab: it is found by its address.
     pub(super) async fn show_extension_tab(&self, msg: &Value) -> Value {
         let text = |k: &str| msg[k].as_str().unwrap_or("").to_string();
@@ -80,15 +112,17 @@ impl AiStudioManager {
             let ask = self.send_raw_cdp_command(Some(port), None, "Target.getTargets".into(), json!({}), None, Duration::from_secs(5));
             if let Ok(r) = ask.await {
                 let family = b["family"].as_str().unwrap_or("").to_string();
-                found.extend(r["targetInfos"].as_array().into_iter().flatten().map(|t| (family.clone(), t.clone())));
+                let injected = self.injected_tabs(port);
+                let ours = r["targetInfos"].as_array().into_iter().flatten().filter(|t| injected.iter().any(|i| t["targetId"] == i.tab.as_str()));
+                found.extend(ours.map(|t| (family.clone(), t.clone())));
             }
         }
-        if found.is_empty() {
+        if self.list_connected_cdp_browsers().is_empty() {
             return json!({ "ok": false, "error": "Link this browser in rebound-mcp first (Integrate > Browser bridge)." });
         }
         match same_tab(&found, &text("url"), &text("title"), &text("browser")) {
             Some(tab) => answer_show_in_rebound(&tab, msg["on"].as_bool()),
-            None => json!({ "ok": false, "error": "Choose this tab in rebound-mcp, in the Browser tab." }),
+            None => json!({ "ok": false, "error": "rebound-mcp is not in this tab, or several tabs look the same: choose it in rebound-mcp, in the Browser tab." }),
         }
     }
 }

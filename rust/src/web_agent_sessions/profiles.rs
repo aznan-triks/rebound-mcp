@@ -187,6 +187,43 @@ pub(super) fn learn(ep: &CdpEndpoint, tabs: &[CdpTab]) {
     }
 }
 
+/// Profile of an open page, as its owner knows it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PageProfile {
+    pub folder: String,
+    pub name: String,
+    /// Account the profile itself is signed in with, empty when there is none.
+    pub account: String,
+}
+
+fn account_in(local_state: &str, folder: &str) -> String {
+    let state: Value = serde_json::from_str(local_state).unwrap_or_default();
+    state["profile"]["info_cache"][folder]["user_name"].as_str().unwrap_or("").to_string()
+}
+
+/// Profile of each `(context, title)` of a browser, for those that are certain. Blocking: reads files and windows.
+pub fn page_profiles(port: u16, family: &str, pid: Option<u32>, pages: &[(String, String)]) -> HashMap<String, PageProfile> {
+    let Some((ws_path, dir)) = crate::aistudio::running_browser(port, family) else { return HashMap::new() };
+    let local_state = std::fs::read_to_string(dir.join("Local State")).unwrap_or_default();
+    let known = read_profiles(&local_state);
+    let ep = CdpEndpoint { browser: family.into(), port, ws_path, source: String::new(), pid, profiles: Vec::new(), window_titles: Vec::new() };
+    let tabs: Vec<CdpTab> =
+        pages.iter().map(|(ctx, title)| CdpTab { browser_context_id: ctx.clone(), title: title.clone(), ..Default::default() }).collect();
+    learn(&ep, &tabs);
+    let live: BTreeSet<&str> = pages.iter().map(|(ctx, _)| ctx.as_str()).collect();
+    let seen = contexts().lock().unwrap();
+    live.iter()
+        .filter_map(|ctx| {
+            // A browser with one profile and no private window leaves no doubt.
+            let only = (known.len() == 1 && live.len() == 1).then(|| known[0].0.clone());
+            let folder = seen.get(&context_key(&ep, ctx)).cloned().or(only)?;
+            let name = known.iter().find(|(f, _)| *f == folder).map_or_else(|| folder.clone(), |(_, n)| n.clone());
+            let account = account_in(&local_state, &folder);
+            Some((ctx.to_string(), PageProfile { folder, name, account }))
+        })
+        .collect()
+}
+
 /// Opens `url` in the profile: behind one of its open pages when there is one, else by asking the
 /// running browser (`ask`) for a page of ours that no other tab can be mistaken for.
 pub(super) async fn open(
@@ -313,6 +350,13 @@ mod tests {
             assert_eq!(choose(None, Some("Agents"), site, None).as_deref(), Some("Agents"), "an agent outside the browser");
             assert_eq!(choose(Some("Work"), Some("Agents"), site, Some(site)).as_deref(), Some("Work"));
         }
+    }
+
+    #[test]
+    fn a_profile_says_which_account_it_is_signed_in_with() {
+        let state = r#"{"profile":{"info_cache":{"Profile 6":{"name":"Work","user_name":"me@work.test"},"Default":{"name":"Home"}}}}"#;
+        assert_eq!(account_in(state, "Profile 6"), "me@work.test");
+        assert_eq!((account_in(state, "Default"), account_in("", "Default")), (String::new(), String::new()));
     }
 
     #[test]

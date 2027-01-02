@@ -332,7 +332,6 @@ async function ouvrirReglagesProjet(dossier) {
 let favorisDossiers = (() => { try { return JSON.parse(localStorage.getItem('dossiers_favoris') || '[]'); } catch { return []; } })();
 const SESSION_COULEURS = ['#38bdf8', '#a855f7', '#10b981', '#f59e0b', '#ec4899', '#6366f1'];
 const sessionMetaMap = new Map();
-let nextSessionColorIdx = 0;
 let chatAliases = (() => { try { return JSON.parse(localStorage.getItem('studio_chat_names') || '{}'); } catch { return {}; } })();
 function sauverAliasChat(id, nom) {
   const clean = String(nom || '').trim().slice(0, 80);
@@ -426,31 +425,52 @@ function obtenirInactiviteMcp(m, nowMs = Date.now()) {
   }
   return null;
 }
-function couleurPourLabel(label, fallbackIdx = null) {
-  const s = String(label || '');
-  const mS = /^S(\d+)$/.exec(s);
-  if (mS) return SESSION_COULEURS[Math.max(0, Number(mS[1]) - 1) % SESSION_COULEURS.length];
-  const mHash = /#(\d+)$/.exec(s);
-  if (mHash) return SESSION_COULEURS[Math.max(0, Number(mHash[1]) - 1) % SESSION_COULEURS.length];
-  if (typeof fallbackIdx === 'number') return SESSION_COULEURS[fallbackIdx % SESSION_COULEURS.length];
-  let h = 0;
-  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
-  return SESSION_COULEURS[h % SESSION_COULEURS.length];
+// Where each agent lives: the chat, site, browser profile and account of its tab, as the browser shows them.
+let ongletsAgents = new Map(); // session -> { titre, site, profil, compte }
+const ONGLETS_AGENTS_MS = 15000;
+let ongletsAgentsLusA = 0;
+function lireOngletsAgents(sessList) {
+  if (!(sessList || []).length || readOnlyAuthMode || Date.now() - ongletsAgentsLusA < ONGLETS_AGENTS_MS) return;
+  ongletsAgentsLusA = Date.now();
+  api('browser/tabs').then(r => {
+    const lus = new Map();
+    const onglets = (r.browsers || []).flatMap(b => b.tabs || []);
+    for (const o of onglets) {
+      const ou = { titre: titreDiscussion(o.title), site: o.site, profil: o.profile ? o.profile.name : '', compte: o.account || (o.profile ? o.profile.account : '') };
+      for (const a of agentsDeLOnglet(r.agents || [], o, onglets)) for (const id of [a.id, ...(a.ids || [])]) lus.set(id, ou);
+    }
+    ongletsAgents = lus;
+  }).catch(() => {}); // the agent keeps the name it gave itself
+}
+const ouEstAgent = id => {
+  const o = ongletsAgents.get(id);
+  return o ? [o.profil && t('ui.browser.in_profile', { profile: o.profil }), o.compte].filter(Boolean).join(' · ') : '';
+};
+// One colour per agent, the same in Solo and in Multi, free among the agents on screen.
+const couleursAgents = new Map();
+function couleurAgent(id) {
+  if (!couleursAgents.has(id)) {
+    const vus = [...sessionMetaMap.keys(), ...[...multiStates.values()].filter(s => s.agent).map(s => s.agent.sessions[0].id)];
+    const prises = new Set(vus.map(k => couleursAgents.get(k)));
+    couleursAgents.set(id, SESSION_COULEURS.find(c => !prises.has(c)) || SESSION_COULEURS[couleursAgents.size % SESSION_COULEURS.length]);
+  }
+  return couleursAgents.get(id);
 }
 function syncSessionsMeta(sessList) {
+  lireOngletsAgents(sessList);
   const actifs = new Set((sessList || []).map(s => s.id));
   for (const k of [...sessionMetaMap.keys()]) if (!actifs.has(k)) sessionMetaMap.delete(k);
-  const usedColors = new Set([...sessionMetaMap.values()].map(v => v.couleur));
   for (const s of (sessList || [])) {
-    const baseLabel = s.label || 'S1';
-    const srvTitle = String(s.title || '').trim();
+    const ongletTitre = ongletsAgents.get(s.id)?.titre || '';
+    const srvTitle = ongletTitre || String(s.title || '').trim();
     const alias = String(chatAliases[s.id] || '').trim();
     const effectiveTitle = alias || srvTitle;
+    const baseLabel = effectiveTitle ? String(s.label || 'S1').replace(/ #\d+$/, '') : (s.label || 'S1'); // a name needs no number
     const autoFocus = effectiveTitle ? '' : String(s.autoFocus || '').trim();
     const focus = effectiveTitle || autoFocus;
-    const label = focus
-      ? `${baseLabel} · ${focus}`
-      : (s.displayName || baseLabel);
+    const label = alias || ongletTitre || !s.displayName
+      ? (focus ? `${baseLabel} · ${focus}` : baseLabel)
+      : s.displayName;
     const prev = sessionMetaMap.get(s.id);
     if (prev) {
       prev.baseLabel = baseLabel;
@@ -472,9 +492,7 @@ function syncSessionsMeta(sessList) {
       if (Array.isArray(s.recentTargets)) prev.recentTargets = s.recentTargets;
       continue;
     }
-    let couleur = SESSION_COULEURS.find(c => !usedColors.has(c));
-    if (!couleur) couleur = couleurPourLabel(baseLabel, nextSessionColorIdx++);
-    usedColors.add(couleur);
+    const couleur = couleurAgent(s.id);
     sessionMetaMap.set(s.id, {
       id: s.id,
       baseLabel,
@@ -505,7 +523,7 @@ function infoSession(id) {
   const alias = String(chatAliases[id] || '').trim();
   const info = {
     id, baseLabel: 'S1', title: alias, autoFocus: '', hasExplicitTitle: Boolean(alias),
-    focus: alias, label: alias || 'S1', couleur: SESSION_COULEURS[0],
+    focus: alias, label: alias || 'S1', couleur: couleurAgent(id),
     active: 0, activeTool: '', activeTarget: '', idleSec: 0, calls: 0, errors: 0, client: '',
     lastZone: 'project', lastTool: '', lastTarget: '', recentTargets: []
   };
@@ -533,8 +551,8 @@ function libelleSessionAlerte(sid, obj = null, sessionsList = null) {
 const echappeHtml = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 function badgeSessionCourt(s) {
   if (!s) return 'S1';
-  const base = String(s.baseLabel || s.label || 'S1').trim();
-  return base.length > 14 ? base.slice(0, 13) + '…' : base;
+  const base = String(s.title || s.baseLabel || s.label || 'S1').trim();
+  return base.length > 18 ? base.slice(0, 17) + '…' : base;
 }
 function badgeSessionHtml(id) {
   if (sessionMetaMap.size < 2) return '';
@@ -2093,13 +2111,13 @@ addEventListener('keydown', e => {
     ouvrirOnglet(RACCOURCIS_ONGLETS[Number(e.key) - 1]);
   }
   // Vague 3B: in Multi, editor shortcuts act on the selected tile instead of the hidden Solo editor
-  const refsCible = (ongletActuel === 'studio' && vueMultiActive) ? multiTileEls.get(portCibleSeance()) : null;
+  const refsCible = (ongletActuel === 'studio' && vueMultiActive) ? multiTileEls.get(cleCibleMulti()) : null;
   if (refsCible && e.altKey && !e.ctrlKey && !e.shiftKey) {
     if (e.key === 'ArrowUp') { e.preventDefault(); refsCible.bPrevHunk.click(); return; }
     if (e.key === 'ArrowDown') { e.preventDefault(); refsCible.bNextHunk.click(); return; }
     if (e.key.toLowerCase() === 'd') {
       e.preventDefault();
-      const stC = multiStates.get(portCibleSeance());
+      const stC = multiStates.get(cleCibleMulti());
       ((stC && stC.editorMode === 'code') ? refsCible.bDiff : refsCible.bCode).click();
       return;
     }
@@ -2126,7 +2144,7 @@ addEventListener('keydown', e => {
     if (e.key.toLowerCase() === 'b') { e.preventDefault(); $('#toggle-arbre').click(); }
     else if (e.key.toLowerCase() === 'j') { e.preventDefault(); $('#toggle-terminal').click(); }
     else if (e.key.toLowerCase() === 'f') { e.preventDefault(); ouvrirRechercheEditeur(); }
-    else if (e.key.toLowerCase() === 'm' && instancesConnues.length >= 2) {
+    else if (e.key.toLowerCase() === 'm' && peutMulti()) {
       e.preventDefault();
       basculerVueMulti(!vueMultiActive);
     }
@@ -2262,7 +2280,7 @@ function majDispositionStudio() {
     mg.classList.toggle('wrap', wrapEditeur);
     if (vueMultiActive) {
       for (const st of multiStates.values()) {
-        const refs = multiTileEls.get(st.port);
+        const refs = multiTileEls.get(st.cle);
         if (refs) appliquerPanneauxTuileMulti(refs, st);
       }
     }
@@ -3541,7 +3559,7 @@ $('#filmer-pause')?.addEventListener('click', () => {
 });
 
 // ---- Studio: live file tree, live typed code, scrolling terminal (data: /api/scene?pre=1; fallback: scene-logique.js) ----
-const { diffLignes, fenetre, surligner, choisirEntree, reperes, choisirFilm, opType, opText, enrichirOpsDiffIntra, marquerPlagesHtml, peutAnimer, dureeCurseur, SEUILS_RATTRAPAGE, entreeLecture, majEntreeLecture, allegerFrise, pasSuivant, annulablesDepuis } = window.SceneLogique;
+const { diffLignes, fenetre, surligner, choisirEntree, reperes, choisirFilm, opType, opText, enrichirOpsDiffIntra, marquerPlagesHtml, peutAnimer, dureeCurseur, SEUILS_RATTRAPAGE, entreeLecture, majEntreeLecture, allegerFrise, pasSuivant, annulablesDepuis, agentsDuProjet, agentDeLAction, agentsDeLOnglet, titreDiscussion } = window.SceneLogique;
 const FRAPPE_MS = 380, CONTEXTE = 40, TERMINAL_MAX = 80, FICHIERS_MAX = 25, ONGLETS_MAX = 20, FIL_MAX = 100, TIMELINE_MAX = 60, RATTRAPAGE = SEUILS_RATTRAPAGE.solo, RATTRAPAGE_MULTI = SEUILS_RATTRAPAGE.multi, MEM_BUDGET_TEXTE = 4 * 1024 * 1024;
 const pause = ms => new Promise(r => setTimeout(r, ms));
 // ---- Moteur d'animation Studio : une seule politique pour Solo et Multi ----
@@ -5526,9 +5544,11 @@ function effacerFocusTimelineMulti() {
 
 function pousserTimelineMulti(st, snap) {
   if (!st || !snap) return;
+  if (st.agents.length) return; // each agent's own section tells it
   const entry = Object.assign({
     port: st.port,
-    folder: nomDossier(st.dossier),
+    cle: st.cle,
+    folder: st.agent ? nomAgentMulti(st.agent) : nomDossier(st.dossier),
     ts: Number(snap.ts) || Date.now(),
   }, snap);
   if (multiTimeline.length > 0 && entry.ts < multiTimeline[multiTimeline.length - 1].ts) {
@@ -5552,8 +5572,8 @@ function pousserTimelineMulti(st, snap) {
 function appliquerEtapeTimelineMulti(snap) {
   if (!snap) return;
   effacerFocusTimelineMulti();
-  const st = multiStates.get(snap.port);
-  const refs = multiTileEls.get(snap.port);
+  const st = multiStates.get(snap.cle);
+  const refs = multiTileEls.get(snap.cle);
   if (!st || !refs || !refs.root.isConnected) return;
   refs.root.classList.add('multi-tl-focus');
   if (typeof refs.root.scrollIntoView === 'function') {
@@ -5623,8 +5643,8 @@ async function rejouerEtapeMultiAnimee(snap, gen) {
   const estAnnule = () => !tlReplayActif || gen !== tlReplayGen || !vueMultiActive;
   if (!snap || estAnnule()) return;
   appliquerEtapeTimelineMulti(snap);
-  const st = multiStates.get(snap.port);
-  const refs = multiTileEls.get(snap.port);
+  const st = multiStates.get(snap.cle);
+  const refs = multiTileEls.get(snap.cle);
   if (!st || !refs || !refs.root.isConnected || !animerActif()) return;
   const vite = Number(tlReplayVitesse) >= 4;
   if (snap.type === 'ecrit') {
@@ -6975,7 +6995,7 @@ function notifierDemandesAcces(port, projet, demandes, sessions) {
 function totalPendingAccessMulti() {
   let n = 0;
   for (const st of multiStates.values()) {
-    if (Array.isArray(st.accessRequests)) n += st.accessRequests.length;
+    if (!st.agent && Array.isArray(st.accessRequests)) n += st.accessRequests.length;
   }
   return n;
 }
@@ -7110,7 +7130,7 @@ function evaluerAlertesBlocage(m) {
       seenPorts.add(portKey);
     }
     for (const [p, st] of multiStates.entries()) {
-      if (seenPorts.has(p) || !st || !st.mcp || !st.mcp.enMarche) continue;
+      if (seenPorts.has(p) || !st || st.agent || !st.mcp || !st.mcp.enMarche) continue;
       seenPorts.add(p);
       sources.push({ port: p, proj: nomDossier(st.dossier), mcp: st.mcp });
     }
@@ -7363,8 +7383,17 @@ let seanceTargetPort = 0;
 let multiZoomPort = 0;
 let multiFilterQuery = '';
 
+// A section is a project (key = its port) or one agent of it (key = "port~agent").
+const portDeCle = cle => Number(String(cle).split('~')[0]) || 0;
+let seanceTargetCle = 0;
+function cleCibleMulti() {
+  const p = portCibleSeance();
+  if (portDeCle(seanceTargetCle) === p && multiTileEls.has(seanceTargetCle)) return seanceTargetCle;
+  const st = multiStates.get(p);
+  return st && st.agents.length ? cleAgentMulti(p, st.agents[0]) : p;
+}
 function portCibleSeance() {
-  if (vueMultiActive && instancesConnues.length >= 2) {
+  if (vueMultiActive && peutMulti()) {
     if (seanceTargetPort && instancesConnues.some(i => i.port === seanceTargetPort)) return seanceTargetPort;
     if (instancePort && instancesConnues.some(i => i.port === instancePort)) return instancePort;
     return instancesConnues[0].port || 0;
@@ -7372,7 +7401,7 @@ function portCibleSeance() {
   return instancePort || (dernierMcp && dernierMcp.port) || 0;
 }
 function obtenirMcpSeance() {
-  if (vueMultiActive && instancesConnues.length >= 2) {
+  if (vueMultiActive && peutMulti()) {
     const p = portCibleSeance();
     const st = multiStates.get(p);
     if (st && st.mcp) return st.mcp;
@@ -7389,14 +7418,14 @@ function fermerPlansTuilesMulti(saufPort = 0) {
     if (refs.tilePlan) refs.tilePlan.setAttribute('aria-expanded', 'false');
   }
 }
-function selectionnerCibleSeanceMulti(port, opts = {}) {
-  const nextPort = Number(port) || 0;
+function selectionnerCibleSeanceMulti(cle, opts = {}) {
+  const nextPort = portDeCle(cle);
   if (!nextPort) return;
   if (nextPort !== portCibleSeance()) fermerConfirm();
   seanceTargetPort = nextPort;
-  for (const [p, refs] of multiTileEls.entries()) {
-    refs.root.classList.toggle('selectionne', p === seanceTargetPort);
-  }
+  seanceTargetCle = cle;
+  const choisie = cleCibleMulti();
+  for (const [c, refs] of multiTileEls.entries()) refs.root.classList.toggle('selectionne', c === choisie);
   if (typeof majTiroirSeance === 'function') majTiroirSeance();
   const st = multiStates.get(seanceTargetPort);
   if (vueMultiActive && st && !st.mcp) {
@@ -7410,8 +7439,7 @@ function selectionnerCibleSeanceMulti(port, opts = {}) {
   }
   if (opts && opts.openDrawer) ouvrirSeanceTiroir(true);
 }
-function basculerZoomTuileMulti(port) {
-  const p = Number(port) || 0;
+function basculerZoomTuileMulti(p) {
   multiZoomPort = (p && multiZoomPort === p) ? 0 : p;
   if (multiZoomPort) selectionnerCibleSeanceMulti(multiZoomPort);
   const grid = $('#studio-multi-grid');
@@ -7429,7 +7457,7 @@ function basculerZoomTuileMulti(port) {
 
 function cleProjetMulti(instOrSt) {
   const d = (instOrSt && instOrSt.dossier) ? String(instOrSt.dossier).trim().toLowerCase() : '';
-  return d || ('port:' + String((instOrSt && instOrSt.port) || 0));
+  return (d || ('port:' + String((instOrSt && instOrSt.port) || 0))) + (instOrSt && instOrSt.agent ? '~' + instOrSt.agent.cle : '');
 }
 function sauverLayoutMulti() {
   try {
@@ -7443,16 +7471,19 @@ function aLayoutMultiPerso() {
 }
 function ordreVisiblesMulti(list) {
   if (!multiOrder.length) return list;
-  const idxMap = new Map(multiOrder.map((k, i) => [k, i]));
-  return [...list].sort((a, b) => {
-    const ia = idxMap.has(cleProjetMulti(a)) ? idxMap.get(cleProjetMulti(a)) : 9999;
-    const ib = idxMap.has(cleProjetMulti(b)) ? idxMap.get(cleProjetMulti(b)) : 9999;
-    return ia - ib;
-  });
+  // A new agent stands with its project, wherever the user put that project.
+  const rang = x => {
+    const exact = multiOrder.indexOf(cleProjetMulti(x));
+    if (exact >= 0) return exact;
+    const projet = cleProjetMulti({ dossier: x.dossier, port: x.port });
+    const voisin = multiOrder.findIndex(k => k === projet || k.startsWith(projet + '~'));
+    return voisin >= 0 ? voisin : 9999;
+  };
+  return [...list].sort((a, b) => rang(a) - rang(b));
 }
 function reordonnerTuilesMulti(srcKey, dstKey) {
   if (!srcKey || !dstKey || srcKey === dstKey) return;
-  const curKeys = ordreVisiblesMulti(instancesConnues).map(cleProjetMulti);
+  const curKeys = ordreVisiblesMulti(sectionsMulti()).map(cleProjetMulti);
   const from = curKeys.indexOf(srcKey);
   const to = curKeys.indexOf(dstKey);
   if (from < 0 || to < 0) return;
@@ -7472,10 +7503,122 @@ function reinitialiserLayoutMulti() {
   appliquerGeometrieMulti(true);
 }
 
+const cleAgentMulti = (port, agent) => `${port}~${agent.cle}`;
+const cleSection = x => x.agent ? cleAgentMulti(x.port, x.agent) : x.port;
+const nomAgentMulti = a => {
+  const titre = ongletsAgents.get(a.sessions[0].id)?.titre;
+  return titre ? `${a.client} · ${titre}` : a.nom || t('ui.studio.agent_unnamed', { client: a.client });
+};
+// Solo filters on one session: possible for an agent known by a single one.
+const filtreSoloDe = st => st.agent && st.agent.ids.length === 1 ? st.agent.ids[0] : undefined;
+const MULTI_BRUT_MAX = 120;
+
+// What Multi shows: a project, or each of its agents when it has several.
+function sectionsMulti() {
+  return instancesConnues.flatMap(inst => {
+    const st = multiStates.get(inst.port);
+    return st && st.agents.length ? st.agents.map(agent => ({ ...inst, agent })) : [inst];
+  });
+}
+const peutMulti = () => instancesConnues.length >= 2 || sectionsMulti().length >= 2;
+
+// The project as one agent sees it: only what this agent did.
+function mcpDeLAgent(m, agents, agent) {
+  const sien = x => x && agentDeLAction(agents, x.sessionId || '') === agent;
+  const garde = liste => Array.isArray(liste) ? liste.filter(sien) : liste;
+  const somme = champ => agent.sessions.reduce((n, s) => n + Number(s[champ] || 0), 0);
+  return {
+    ...m, sessions: agent.sessions, appels: somme('calls'), erreurs: somme('errors'),
+    enCours: garde(m.enCours), derniers: garde(m.derniers), changements: garde(m.changements), taches: garde(m.taches),
+    plan: m.plan && (!m.plan.sessionId || sien(m.plan)) ? m.plan : null,
+  };
+}
+
+function oublierSectionMulti(cle) {
+  multiStates.delete(cle);
+  const refs = multiTileEls.get(cle);
+  if (refs && refs.root && refs.root.isConnected) refs.root.remove();
+  multiTileEls.delete(cle);
+}
+
+// Starts a section again from the events its project already received.
+function rejouerSectionMulti(st, base, scene) {
+  for (let i = multiTimeline.length - 1; i >= 0; i--) if (multiTimeline[i].cle === st.cle) multiTimeline.splice(i, 1);
+  multiTimelineIdx = Math.min(multiTimelineIdx, multiTimeline.length - 1);
+  viderSceneMulti(st);
+  ingererSceneMulti(st, { seq: base.seq, arbre: base.tree || undefined, arbreCoupe: base.treeTruncated, apercu: base.apercuBase, entreeApercu: base.apercuPage, accessRequests: scene.accessRequests, evenements: base.brut });
+  st.animQueue.length = 0;
+}
+
+// One answer of a project: its agents first, then what happened, told to each section it concerns.
+function recevoirMulti(inst, mcp, scene) {
+  const base = obtenirEtatMulti(inst);
+  if (mcp) base.mcp = mcp;
+  let actif = !!(mcp && Array.isArray(mcp.enCours) && mcp.enCours.length);
+  if (actif) base.lastEventTs = Date.now();
+  const avant = base.agents.length;
+  if (base.mcp) {
+    lireOngletsAgents(base.mcp.sessions);
+    base.agents = agentsDuProjet(base.mcp.sessions);
+  }
+  const gardees = new Set(base.agents.map(a => cleAgentMulti(inst.port, a)));
+  for (const c of [...multiStates.keys()]) if (c !== inst.port && portDeCle(c) === inst.port && !gardees.has(c)) oublierSectionMulti(c);
+  const s = scene && !scene.absent && !scene.erreur ? scene : null;
+  const nouvelles = [];
+  for (const agent of base.agents) {
+    const neuve = !multiStates.has(cleAgentMulti(inst.port, agent));
+    const st = obtenirEtatMulti({ ...inst, agent });
+    st.agent = agent;
+    st.mcp = mcpDeLAgent(base.mcp, base.agents, agent);
+    if (st.mcp.enCours && st.mcp.enCours.length) st.lastEventTs = Date.now();
+    if (neuve) nouvelles.push(st);
+  }
+  if (!avant !== !base.agents.length) {
+    if (base.agents.length) {
+      const refs = multiTileEls.get(inst.port);
+      if (refs) { refs.root.remove(); multiTileEls.delete(inst.port); }
+    }
+    rejouerSectionMulti(base, { ...base }, s || {});
+  }
+  for (const st of nouvelles) rejouerSectionMulti(st, base, s || {});
+  if (s) {
+    if (ingererSceneMulti(base, s)) actif = true;
+    if (base.agents.length) base.animQueue.length = 0;
+    for (const agent of base.agents) ingererSceneMulti(multiStates.get(cleAgentMulti(inst.port, agent)), s);
+  }
+  return actif;
+}
+
+function viderSceneMulti(st) {
+  st.seq = 0;
+  st.sceneSeen = false;
+  st.files.clear();
+  st.tabOrder.length = 0;
+  st.feed.length = 0;
+  st.cmds.length = 0;
+  st.animQueue.length = 0;
+  st.tree = null;
+  st.treeLoaded = false;
+  st.selectedFile = '';
+  st.lastCmd = null;
+  st.editedCount = 0;
+  st.cmdCount = 0;
+  st.dirtyCode = true;
+  st.dirtyTabs = true;
+  st.dirtyFeed = true;
+  st.dirtyTree = true;
+  st.dirtyTerm = true;
+}
+
 function obtenirEtatMulti(inst) {
-  let st = multiStates.get(inst.port);
+  const cle = cleSection(inst);
+  let st = multiStates.get(cle);
   if (!st) {
     st = {
+      cle,
+      agent: inst.agent || null, // the agent this section shows, null for a whole project
+      agents: [], // on a project: its agents, each in its own section
+      brut: [], // on a project: its last events as received
       port: inst.port,
       dossier: inst.dossier || '',
       sandbox: !!inst.sandbox,
@@ -7518,7 +7661,7 @@ function obtenirEtatMulti(inst) {
       thinkTm: null,
       codeRenderToken: 0,
     };
-    multiStates.set(inst.port, st);
+    multiStates.set(cle, st);
   } else {
     st.dossier = inst.dossier || st.dossier;
     st.sandbox = !!inst.sandbox;
@@ -7696,16 +7839,17 @@ function brancherResizeMulti() {
 
 function majStatutGlobalMulti() {
   if (!vueMultiActive) return;
-  const total = instancesConnues.length;
+  const sections = sectionsMulti();
+  const total = sections.length;
   let actifs = 0, totalAgents = 0, earliestStart = 0;
-  for (const inst of instancesConnues) {
-    const st = multiStates.get(inst.port);
+  for (const section of sections) {
+    const st = multiStates.get(cleSection(section));
     const list = (st && st.mcp && Array.isArray(st.mcp.enCours)) ? st.mcp.enCours : [];
     const n = list.length;
     if (n > 0) {
       actifs++;
       totalAgents += n;
-      const t0 = debutAppelMs(list[0], `p:${inst.port}:${cleAppelActif(list[0])}`);
+      const t0 = debutAppelMs(list[0], `p:${st.cle}:${cleAppelActif(list[0])}`);
       if (!earliestStart || t0 < earliestStart) earliestStart = t0;
     }
   }
@@ -7747,17 +7891,16 @@ function majStatutGlobalMulti() {
     }
   }
   if ($('#live-texte')) {
-    $('#live-texte').textContent = actifs > 0
-      ? t('ui.studio.multi_status_active', { active: actifs, total })
-      : t('ui.studio.multi_status_idle', { total });
+    const cle = sections.some(x => x.agent) ? 'ui.studio.multi_status_agents' : 'ui.studio.multi_status';
+    $('#live-texte').textContent = t(`${cle}_${actifs > 0 ? 'active' : 'idle'}`, { active: actifs, total });
   }
 }
 
 function majVueMultiUI(forceRender = false) {
-  const canMulti = instancesConnues.length >= 2;
+  const canMulti = peutMulti();
   const sw = $('#studio-vue-switch');
   if (sw) sw.hidden = !canMulti;
-  if ($('#studio-multi-count')) $('#studio-multi-count').textContent = String(instancesConnues.length);
+  if ($('#studio-multi-count')) $('#studio-multi-count').textContent = String(sectionsMulti().length);
   const nextActive = canMulti && vueMultiPref;
   const changed = nextActive !== vueMultiActive;
   vueMultiActive = nextActive;
@@ -7810,7 +7953,7 @@ function majVueMultiUI(forceRender = false) {
 }
 
 function basculerVueMulti(oui) {
-  if (oui && instancesConnues.length < 2) return;
+  if (oui && !peutMulti()) return;
   vueMultiPref = !!oui;
   localStorage.setItem('studio_vue_multi', vueMultiPref ? '1' : '0');
   sauverPrefs({ studioMulti: vueMultiPref });
@@ -7826,11 +7969,12 @@ function basculerVueMulti(oui) {
 
 function focusProjetDepuisMulti(port, filtre = sessionFiltre) {
   if (!port) return;
+  const voulu = filtre !== sessionFiltre;
   const change = port !== instancePort || filtre !== sessionFiltre;
   vueMultiPref = false;
   localStorage.setItem('studio_vue_multi', '0');
   sauverPrefs({ studioMulti: false });
-  if (change) choisirProjet(port, { filtre: port !== instancePort && filtre === sessionFiltre ? '' : filtre });
+  if (change) choisirProjet(port, { filtre: port !== instancePort && !voulu ? '' : filtre });
   majVueMultiUI(false);
   sonder();
   sonderScene();
@@ -7844,10 +7988,10 @@ function majMultiInstances(insts) {
 
   const alivePorts = new Set(list.map(i => i.port));
   for (const p of [...multiStates.keys()]) {
-    if (!alivePorts.has(p)) multiStates.delete(p);
+    if (!alivePorts.has(portDeCle(p))) multiStates.delete(p);
   }
   for (const [p, refs] of [...multiTileEls.entries()]) {
-    if (!alivePorts.has(p)) {
+    if (!alivePorts.has(portDeCle(p))) {
       if (refs.root && refs.root.isConnected) refs.root.remove();
       multiTileEls.delete(p);
     }
@@ -7855,7 +7999,7 @@ function majMultiInstances(insts) {
   for (const inst of list) obtenirEtatMulti(inst);
 
   if (dernierMcp && dernierMcp.port && multiStates.has(dernierMcp.port)) {
-    multiStates.get(dernierMcp.port).mcp = dernierMcp;
+    recevoirMulti(list.find(i => i.port === dernierMcp.port), dernierMcp, null);
   }
   majVueMultiUI(prevSig !== nextSig);
   if (typeof syncFluxMultiSSE === 'function') syncFluxMultiSSE(prevSig !== nextSig);
@@ -7864,25 +8008,11 @@ function majMultiInstances(insts) {
 
 function ingererSceneMulti(st, s) {
   if (!s || s.absent || s.erreur) return false;
+  const agents = st.agent ? multiStates.get(st.port).agents : [];
+  const deCetteSection = x => !st.agent || agentDeLAction(agents, x.sessionId || '') === st.agent;
   if (typeof s.seq === 'number' && s.seq < st.seq) {
-    st.seq = 0;
-    st.sceneSeen = false;
-    st.files.clear();
-    st.tabOrder.length = 0;
-    st.feed.length = 0;
-    st.cmds.length = 0;
-    st.animQueue.length = 0;
-    st.tree = null;
-    st.treeLoaded = false;
-    st.selectedFile = '';
-    st.lastCmd = null;
-    st.editedCount = 0;
-    st.cmdCount = 0;
-    st.dirtyCode = true;
-    st.dirtyTabs = true;
-    st.dirtyFeed = true;
-    st.dirtyTree = true;
-    st.dirtyTerm = true;
+    viderSceneMulti(st);
+    st.brut = [];
   }
   if (Array.isArray(s.arbre)) {
     st.tree = s.arbre.slice();
@@ -7900,7 +8030,7 @@ function ingererSceneMulti(st, s) {
   } else if (s.apercu && !st.apercuBase) {
     st.apercuBase = s.apercu;
   }
-  const reqs = Array.isArray(s.accessRequests) ? s.accessRequests.filter(r => r && r.status === 'pending') : [];
+  const reqs = Array.isArray(s.accessRequests) ? s.accessRequests.filter(r => r && r.status === 'pending' && deCetteSection(r)) : [];
   const prevReqSig = st.accessRequests.map(r => r.id).join(',');
   const nextReqSig = reqs.map(r => r.id).join(',');
   if (prevReqSig !== nextReqSig) {
@@ -7909,7 +8039,7 @@ function ingererSceneMulti(st, s) {
     majTitreFenetre();
   }
   const multiSessList = Array.isArray(s.sessions) ? s.sessions : ((st.mcp && Array.isArray(st.mcp.sessions)) ? st.mcp.sessions : []);
-  notifierDemandesAcces(st.port, nomDossier(st.dossier), reqs, multiSessList);
+  if (!st.agent) notifierDemandesAcces(st.port, nomDossier(st.dossier), reqs, multiSessList);
   if (st.tabOrder.length > 4) {
     for (let i = 4; i < st.tabOrder.length; i++) {
       const stalePath = st.tabOrder[i];
@@ -7926,9 +8056,11 @@ function ingererSceneMulti(st, s) {
   const wasSeen = st.sceneSeen;
   st.sceneSeen = true;
   const rawEvs = Array.isArray(s.evenements) ? s.evenements : [];
-  const evs = prevSeq > 0
+  const neufs = prevSeq > 0
     ? rawEvs.filter(e => !e || typeof e.seq !== 'number' || e.seq > prevSeq)
     : rawEvs;
+  if (!st.agent && rawEvs !== st.brut) st.brut = [...st.brut, ...neufs].slice(-MULTI_BRUT_MAX);
+  const evs = st.agent ? neufs.filter(e => e && deCetteSection(e)) : neufs;
   if (typeof s.seq === 'number' && s.seq > st.seq) st.seq = s.seq;
   if (!evs.length) return false;
 
@@ -8068,7 +8200,7 @@ function ingererSceneMulti(st, s) {
   // After the events, so the warning stays at the top of the capped feed
   if (s.perdus && prevSeq > 0) {
     const msg = t('ui.studio.lost_events', { count: s.perdus });
-    toast(`${nomDossier(st.dossier)} · ${msg}`, true);
+    if (!st.agent) toast(`${nomDossier(st.dossier)} · ${msg}`, true);
     st.feed.unshift({ ico: '⚠️', txt: msg, meta: '', chemin: '' });
     if (st.feed.length > MULTI_FEED_MAX) st.feed.pop();
     st.dirtyFeed = true;
@@ -8426,6 +8558,15 @@ async function animerCodeTuileMulti(refs, st, info, vite) {
   }
 }
 
+// Name and state of the open file: said as soon as it opens, not after its animation.
+function majEnteteCodeTuile(refs, info) {
+  appliquerBadgeModeEditeur(refs.edBadge, info.etat);
+  if (refs.edTitle) { refs.edTitle.textContent = info.chemin; refs.edTitle.title = info.chemin; }
+  if (refs.bCopyPath) refs.bCopyPath.disabled = !info.chemin;
+  if (refs.bOpenOs) refs.bOpenOs.disabled = !info.chemin || !info.existe;
+  appliquerStatsDiffEl(refs.edStats, info.plus, info.moins, false);
+}
+
 async function jouerSceneTuileMulti(st) {
   if (st.animating) return;
   st.animating = true;
@@ -8433,7 +8574,7 @@ async function jouerSceneTuileMulti(st) {
   try {
     while (st.animQueue.length && vueMultiActive && ongletActuel === 'studio') {
       const e = st.animQueue.shift();
-      const refs = multiTileEls.get(st.port);
+      const refs = multiTileEls.get(st.cle);
       if (!refs || !refs.root.isConnected) continue;
       const vite = !animerActif() || st.animQueue.length >= RATTRAPAGE_MULTI;
 
@@ -8449,6 +8590,7 @@ async function jouerSceneTuileMulti(st) {
         st.dirtyTabs = true;
         st.dirtyCode = false;
         majTuileMulti(st, false, true);
+        majEnteteCodeTuile(refs, info);
         if (!vite) {
           const flashCls = !info.existe ? 'tile-flash-delete'
             : e.outil === 'undo_change' ? 'tile-flash-undo'
@@ -8495,6 +8637,7 @@ async function jouerSceneTuileMulti(st) {
           st.dirtyTabs = true;
           st.dirtyCode = false;
           majTuileMulti(st, false);
+          majEnteteCodeTuile(refs, info);
           const debutLu = Number(info.debut) || 0;
           const baseW = info.winDebut || 1;
           const needsFetch = info.existe && !info.raison && !info.erreur && (
@@ -8584,7 +8727,7 @@ async function jouerSceneTuileMulti(st) {
     }
   } finally {
     st.animating = false;
-    const refs = multiTileEls.get(st.port);
+    const refs = multiTileEls.get(st.cle);
     if (refs && refs.root.isConnected) {
       if ((st.dirtyTree || st.dirtyTabs || st.dirtyCode) && vueMultiActive && ongletActuel === 'studio') {
         majTuileMulti(st, false);
@@ -8625,7 +8768,7 @@ function montrerFichierTuile(st, chemin) {
   st.dirtyTabs = true;
   st.dirtyCode = true;
   majTuileMulti(st);
-  const refs = multiTileEls.get(st.port);
+  const refs = multiTileEls.get(st.cle);
   if (refs && st.dirtyCode && !multiLiveFollow && !st.animating) {
     st.dirtyCode = false;
     rendreCodeTuileMulti(refs, st);
@@ -8811,7 +8954,7 @@ function synchroniserTerminalTuileMulti(refs, st) {
 
   const activeKeys = new Map();
   for (const a of liveCmds) {
-    const k = `p:${st.port}:${cleAppelActif(a)}`;
+    const k = `p:${st.cle}:${cleAppelActif(a)}`;
     activeKeys.set(k, a);
     debutAppelMs(a, k);
   }
@@ -8871,15 +9014,19 @@ function creerTuileMulti(st) {
   const root = document.createElement('article');
   root.className = 'multi-tile';
   root.dataset.port = String(st.port);
+  if (st.agent) {
+    root.dataset.agent = st.agent.cle;
+    root.style.setProperty('--sess-c', couleurAgent(st.agent.sessions[0].id));
+  }
   root.dataset.projKey = projKey;
   root.addEventListener('click', () => {
-    if (vueMultiActive && portCibleSeance() !== st.port) selectionnerCibleSeanceMulti(st.port);
+    if (vueMultiActive && cleCibleMulti() !== st.cle) selectionnerCibleSeanceMulti(st.cle);
   });
 
   const head = document.createElement('div');
   head.className = 'multi-tile-head';
   head.draggable = true;
-  head.addEventListener('dblclick', () => focusProjetDepuisMulti(st.port));
+  head.addEventListener('dblclick', () => focusProjetDepuisMulti(st.port, filtreSoloDe(st)));
   head.addEventListener('dragstart', ev => {
     multiDragKey = root.dataset.projKey || projKey;
     root.classList.add('dragging');
@@ -8923,8 +9070,10 @@ function creerTuileMulti(st) {
   nom.className = 'multi-tile-nom';
   const portEl = document.createElement('span');
   portEl.className = 'multi-tile-port';
-  portEl.textContent = ':' + st.port;
-  ident.append(dragGrip, dot, ico, sbBadge, nom, portEl);
+  portEl.textContent = st.agent ? nomDossier(st.dossier) : ':' + st.port;
+  portEl.classList.toggle('dossier', !!st.agent);
+  const ou = Object.assign(document.createElement('span'), { className: 'multi-tile-port dossier multi-tile-ou', hidden: true });
+  ident.append(dragGrip, dot, ico, sbBadge, nom, portEl, ou);
 
   const status = document.createElement('span');
   status.className = 'multi-tile-status';
@@ -8944,10 +9093,10 @@ function creerTuileMulti(st) {
   tilePlan.addEventListener('click', ev => {
     ev.stopPropagation();
     const open = tilePlanPop.hidden;
-    fermerPlansTuilesMulti(open ? st.port : 0);
+    fermerPlansTuilesMulti(open ? st.cle : 0);
     tilePlanPop.hidden = !open;
     tilePlan.setAttribute('aria-expanded', String(open));
-    if (vueMultiActive && portCibleSeance() !== st.port) selectionnerCibleSeanceMulti(st.port);
+    if (vueMultiActive && cleCibleMulti() !== st.cle) selectionnerCibleSeanceMulti(st.cle);
   });
 
   const paneBtns = document.createElement('div');
@@ -8961,8 +9110,8 @@ function creerTuileMulti(st) {
     });
     b.addEventListener('click', ev => {
       ev.stopPropagation();
-      const cur = multiStates.get(st.port);
-      const r = multiTileEls.get(st.port);
+      const cur = multiStates.get(st.cle);
+      const r = multiTileEls.get(st.cle);
       if (!cur || !r) return;
       const paneEl = key === 'tree' ? r.treePane : key === 'term' ? r.termPane : r.sidePane;
       const currentlyShown = paneEl && paneEl.offsetWidth > 0 && paneEl.offsetHeight > 0;
@@ -8987,7 +9136,7 @@ function creerTuileMulti(st) {
   });
   bCopy.addEventListener('click', ev => {
     ev.stopPropagation();
-    const cur = multiStates.get(st.port);
+    const cur = multiStates.get(st.cle);
     const url = cur && cur.mcp && cur.mcp.lien ? String(cur.mcp.lien) : '';
     avecChargement(bCopy, async () => {
       const r = await api('action', { nom: 'lien', port: st.port }).catch(e => ({ ok: false, message: e.message }));
@@ -9006,7 +9155,7 @@ function creerTuileMulti(st) {
   bControls.innerHTML = '<svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M9.1 1.4 2.6 9h4.6l-.3 5.6L13.4 7H8.8l.3-5.6z"/></svg>';
   bControls.addEventListener('click', ev => {
     ev.stopPropagation();
-    selectionnerCibleSeanceMulti(st.port, { openDrawer: true });
+    selectionnerCibleSeanceMulti(st.cle, { openDrawer: true });
   });
   const bZoom = Object.assign(document.createElement('button'), {
     type: 'button',
@@ -9017,7 +9166,7 @@ function creerTuileMulti(st) {
   bZoom.innerHTML = '<svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/></svg>';
   bZoom.addEventListener('click', ev => {
     ev.stopPropagation();
-    basculerZoomTuileMulti(st.port);
+    basculerZoomTuileMulti(st.cle);
   });
   const bFocus = Object.assign(document.createElement('button'), {
     type: 'button',
@@ -9027,7 +9176,7 @@ function creerTuileMulti(st) {
   });
   bFocus.addEventListener('click', ev => {
     ev.stopPropagation();
-    focusProjetDepuisMulti(st.port);
+    focusProjetDepuisMulti(st.port, filtreSoloDe(st));
   });
   const headMore = creerMenuOverflow('multi-head', [paneBtns, bCopy]);
   acts.append(headMore, bControls, bZoom, bFocus);
@@ -9057,8 +9206,8 @@ function creerTuileMulti(st) {
     autocomplete: 'off'
   });
   treeFilter.addEventListener('input', () => {
-    const cur = multiStates.get(st.port);
-    const r = multiTileEls.get(st.port);
+    const cur = multiStates.get(st.cle);
+    const r = multiTileEls.get(st.cle);
     if (!cur || !r) return;
     cur.treeFilter = treeFilter.value || '';
     rendreArbreTuileMulti(r, cur);
@@ -9074,13 +9223,13 @@ function creerTuileMulti(st) {
     type: 'button', className: 'mini-btn seg-btn', textContent: t('ui.studio.only_touched')
   });
   treeAllBtn.addEventListener('click', () => {
-    const cur = multiStates.get(st.port), r = multiTileEls.get(st.port);
+    const cur = multiStates.get(st.cle), r = multiTileEls.get(st.cle);
     if (!cur || !r) return;
     cur.treeModifiedOnly = false;
     rendreArbreTuileMulti(r, cur);
   });
   treeModBtn.addEventListener('click', () => {
-    const cur = multiStates.get(st.port), r = multiTileEls.get(st.port);
+    const cur = multiStates.get(st.cle), r = multiTileEls.get(st.cle);
     if (!cur || !r) return;
     cur.treeModifiedOnly = true;
     rendreArbreTuileMulti(r, cur);
@@ -9146,13 +9295,13 @@ function creerTuileMulti(st) {
   const bDiff = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn seg-btn', textContent: t('ui.studio.view_diff') });
   const bCode = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn seg-btn', textContent: t('ui.studio.view_code') });
   bDiff.addEventListener('click', () => {
-    const cur = multiStates.get(st.port), r = multiTileEls.get(st.port);
+    const cur = multiStates.get(st.cle), r = multiTileEls.get(st.cle);
     if (!cur || !r) return;
     cur.editorMode = 'diff';
     rendreCodeTuileMulti(r, cur);
   });
   bCode.addEventListener('click', () => {
-    const cur = multiStates.get(st.port), r = multiTileEls.get(st.port);
+    const cur = multiStates.get(st.cle), r = multiTileEls.get(st.cle);
     if (!cur || !r) return;
     cur.editorMode = 'code';
     rendreCodeTuileMulti(r, cur);
@@ -9163,7 +9312,7 @@ function creerTuileMulti(st) {
     type: 'button', className: 'mini-btn', hidden: true, textContent: t('ui.studio.undo_file'), title: t('ui.studio.undo_file_title')
   });
   bUndo.addEventListener('click', () => {
-    const cur = multiStates.get(st.port);
+    const cur = multiStates.get(st.cle);
     const info = cur && cur.selectedFile ? cur.files.get(cur.selectedFile) : null;
     if (!info || !info.changeId) return;
     confirmerAction(t('ui.confirm.undo_file', { path: info.chemin || cur.selectedFile }), () => avecChargement(bUndo, async () => {
@@ -9176,7 +9325,7 @@ function creerTuileMulti(st) {
     type: 'button', className: 'mini-btn mini-ico', disabled: true, textContent: '📋', title: t('ui.studio.copy_path_title')
   });
   bCopyPath.addEventListener('click', async () => {
-    const cur = multiStates.get(st.port);
+    const cur = multiStates.get(st.cle);
     if (!cur || !cur.selectedFile) return;
     try {
       await navigator.clipboard.writeText(cur.selectedFile);
@@ -9187,7 +9336,7 @@ function creerTuileMulti(st) {
     type: 'button', className: 'mini-btn mini-ico', disabled: true, textContent: '↗', title: t('ui.studio.open_in_editor_title')
   });
   bOpenOs.addEventListener('click', () => {
-    const cur = multiStates.get(st.port);
+    const cur = multiStates.get(st.cle);
     if (!cur || !cur.selectedFile) return;
     avecChargement(bOpenOs, async () => {
       const r = await api('action', { nom: 'ouvrir-fichier', chemin: cur.selectedFile, port: st.port }).catch(e => ({ ok: false, message: e.message }));
@@ -9198,7 +9347,7 @@ function creerTuileMulti(st) {
     type: 'button', className: 'mini-btn', disabled: true, textContent: t('ui.studio.copy_code')
   });
   bCopyCode.addEventListener('click', async () => {
-    const cur = multiStates.get(st.port);
+    const cur = multiStates.get(st.cle);
     const info = cur && cur.selectedFile ? cur.files.get(cur.selectedFile) : null;
     if (!info) return;
     let txt = info.apres ?? info.avant ?? null;
@@ -9213,7 +9362,7 @@ function creerTuileMulti(st) {
     type: 'button', className: 'mini-btn btn-suivre', textContent: t('ui.studio.follow_live'), title: t('ui.studio.follow_live_title')
   });
   bFollow.addEventListener('click', () => {
-    const cur = multiStates.get(st.port), r = multiTileEls.get(st.port);
+    const cur = multiStates.get(st.cle), r = multiTileEls.get(st.cle);
     if (!cur || !r) return;
     cur.followLive = !cur.followLive;
     if (cur.followLive && cur.tabOrder.length && cur.selectedFile !== cur.tabOrder[0]) {
@@ -9302,7 +9451,7 @@ function creerTuileMulti(st) {
     b.append(lbl);
     if (extraEl) b.append(extraEl);
     b.addEventListener('click', () => {
-      const cur = multiStates.get(st.port), r = multiTileEls.get(st.port);
+      const cur = multiStates.get(st.cle), r = multiTileEls.get(st.cle);
       if (!cur || !r) return;
       cur.inspTab = key;
       appliquerPanneauxTuileMulti(r, cur);
@@ -9349,7 +9498,7 @@ function creerTuileMulti(st) {
   vpGroup.append(...vpBtns);
   const apercuReload = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn mini-ico', textContent: '↻', title: t('ui.studio.reload_preview') });
   apercuReload.addEventListener('click', () => {
-    const cur = multiStates.get(st.port), r = multiTileEls.get(st.port);
+    const cur = multiStates.get(st.cle), r = multiTileEls.get(st.cle);
     if (cur && r && (cur.apercuCapture || (cur.apercuBase && cur.apercuPage))) chargerApercuTuileMulti(r, cur, true);
   });
   const apercuOpen = Object.assign(document.createElement('a'), { className: 'mini-btn mini-ico', target: '_blank', rel: 'noopener', hidden: true, textContent: '↗', title: t('ui.studio.open_preview') });
@@ -9389,7 +9538,7 @@ function creerTuileMulti(st) {
     ev.stopPropagation();
     const count = Number(bUndoAll.dataset.count || '0');
     if (!count) return;
-    const cur = multiStates.get(st.port);
+    const cur = multiStates.get(st.cle);
     confirmerAction(t('ui.session.undo_all_confirm_proj', { count, folder: nomDossier(cur ? cur.dossier : st.dossier) }), () => avecChargement(bUndoAll, async () => {
       const r = await api('mcp-annuler-tout', { port: st.port }).catch(e => ({ ok: false, message: e.message }));
       toast(r.message, !r.ok);
@@ -9420,7 +9569,7 @@ function creerTuileMulti(st) {
   });
   bTermErrOnly.setAttribute('aria-pressed', 'false');
   bTermErrOnly.addEventListener('click', () => {
-    const cur = multiStates.get(st.port), r = multiTileEls.get(st.port);
+    const cur = multiStates.get(st.cle), r = multiTileEls.get(st.cle);
     if (!cur || !r) return;
     cur.termErrorsOnly = !cur.termErrorsOnly;
     bTermErrOnly.setAttribute('aria-pressed', String(cur.termErrorsOnly));
@@ -9433,7 +9582,7 @@ function creerTuileMulti(st) {
   });
   const bClearTerm = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.studio.clear_terminal') });
   bClearTerm.addEventListener('click', () => {
-    const cur = multiStates.get(st.port), r = multiTileEls.get(st.port);
+    const cur = multiStates.get(st.cle), r = multiTileEls.get(st.cle);
     if (!cur || !r) return;
     cur.cmds.length = 0;
     cur.lastCmd = null;
@@ -9467,7 +9616,7 @@ function creerTuileMulti(st) {
 
   root.append(head, tilePlanPop, accessBox, direct, body, termPane, foot, ondes, cursor);
   const refs = {
-    root, dot, ico, sbBadge, nom, status, tilePlan, tilePlanTxt, tilePlanFill, tilePlanPop, bTree, bTerm, bInsp, bCopy, bControls, bZoom, bFocus,
+    root, dot, ico, sbBadge, nom, ou, status, tilePlan, tilePlanTxt, tilePlanFill, tilePlanPop, bTree, bTerm, bInsp, bCopy, bControls, bZoom, bFocus,
     accessBox, direct,
     treePane, treeFilter, treeCount, treeAllBtn, treeModBtn, treeList,
     tabs, edBar, edProgress, edProgressFill, edBadge, edTitle, edStats,
@@ -9481,7 +9630,7 @@ function creerTuileMulti(st) {
     directSig: '', footSig: '', planSig: ''
   };
   appliquerPanneauxTuileMulti(refs, st);
-  multiTileEls.set(st.port, refs);
+  multiTileEls.set(st.cle, refs);
   return refs;
 }
 
@@ -9569,11 +9718,7 @@ function rendreCodeTuileMulti(refs, st, opts = {}) {
     majPinTuileMulti(refs, st);
     return;
   }
-  appliquerBadgeModeEditeur(refs.edBadge, info.etat);
-  if (refs.edTitle) { refs.edTitle.textContent = info.chemin; refs.edTitle.title = info.chemin; }
-  if (refs.bCopyPath) refs.bCopyPath.disabled = !info.chemin;
-  if (refs.bOpenOs) refs.bOpenOs.disabled = !info.chemin || !info.existe;
-  appliquerStatsDiffEl(refs.edStats, info.plus, info.moins, false);
+  majEnteteCodeTuile(refs, info);
   if (refs.bUndo) refs.bUndo.hidden = !info.changeId;
   if (refs.bCopyCode) refs.bCopyCode.disabled = info.avant === null && info.apres === null && !info.ops && !info.lignesHtml && (!info.existe || !!info.raison);
 
@@ -9687,7 +9832,7 @@ function rendreCodeTuileMulti(refs, st, opts = {}) {
 }
 
 function majTuileMulti(st, forceAll = false, fromAnim = false) {
-  let refs = multiTileEls.get(st.port);
+  let refs = multiTileEls.get(st.cle);
   if (!refs) refs = creerTuileMulti(st);
   const m = st.mcp;
   const enCours = (m && Array.isArray(m.enCours)) ? m.enCours : [];
@@ -9697,8 +9842,8 @@ function majTuileMulti(st, forceAll = false, fromAnim = false) {
   const isFlash = st.lastEventTs && (Date.now() - st.lastEventTs < 1200);
 
   refs.root.classList.toggle('actif', isActif);
-  refs.root.classList.toggle('selectionne', st.port === portCibleSeance());
-  refs.root.classList.toggle('tile-zoomed', multiZoomPort === st.port);
+  refs.root.classList.toggle('selectionne', st.cle === cleCibleMulti());
+  refs.root.classList.toggle('tile-zoomed', multiZoomPort === st.cle);
   refs.root.classList.toggle('flash', !isActif && isFlash);
   const isEditing = enCours.some(a => /^(write_file|write_files|edit_file|apply_patch)$/.test(a.outil));
   refs.root.classList.toggle('en-edition-live', isEditing);
@@ -9706,8 +9851,14 @@ function majTuileMulti(st, forceAll = false, fromAnim = false) {
   majIconeProjetEl(refs.ico, st.dossier);
   if (refs.sbBadge) refs.sbBadge.hidden = !st.sandbox;
   const folderName = nomDossier(st.dossier);
-  refs.nom.textContent = folderName;
-  refs.nom.title = st.dossier;
+  const nomTuile = st.agent ? nomAgentMulti(st.agent) : folderName;
+  refs.nom.textContent = nomTuile;
+  const ou = st.agent ? ongletsAgents.get(st.agent.sessions[0].id) : null;
+  const ouTexte = st.agent ? ouEstAgent(st.agent.sessions[0].id) : '';
+  refs.nom.title = st.agent ? [nomTuile, ouTexte, st.dossier].filter(Boolean).join('\n') : st.dossier;
+  refs.ou.textContent = ou ? ou.profil || ou.compte : '';
+  refs.ou.title = ouTexte;
+  refs.ou.hidden = !refs.ou.textContent;
   const tileLinkOk = m && (m.lienValide !== undefined ? !!m.lienValide : !!m.lien);
   refs.bCopy.disabled = !tileLinkOk;
   refs.bCopy.title = (tileLinkOk && m && m.lien)
@@ -9715,7 +9866,7 @@ function majTuileMulti(st, forceAll = false, fromAnim = false) {
     : t('ui.studio.multi_copy_link');
   if (refs.bControls) refs.bControls.title = t('ui.studio.multi_controls_btn_title', { folder: folderName });
   if (refs.bZoom) {
-    const zoomed = multiZoomPort === st.port;
+    const zoomed = multiZoomPort === st.cle;
     refs.bZoom.setAttribute('aria-pressed', String(zoomed));
     refs.bZoom.title = zoomed ? t('ui.studio.multi_zoom_exit_title') : t('ui.studio.multi_zoom_title');
   }
@@ -9733,7 +9884,7 @@ function majTuileMulti(st, forceAll = false, fromAnim = false) {
       : cat === 'cmd' ? 'ui.studio.status_running'
       : 'ui.studio.status_working';
     const baseTxt = enCours.length >= 2 ? t('ui.studio.status_multi', { count: enCours.length }) : t(key);
-    const callKey = `p:${st.port}:${cleAppelActif(enCours[0])}`;
+    const callKey = `p:${st.cle}:${cleAppelActif(enCours[0])}`;
     const t0 = debutAppelMs(enCours[0], callKey);
     refs.status.dataset.callKey = callKey;
     refs.status.dataset.baseTxt = baseTxt;
@@ -9853,7 +10004,7 @@ function majTuileMulti(st, forceAll = false, fromAnim = false) {
 
   // Live tool strip: reconcile active pills in-place so timers never reset their sweeping CSS animation
   refs.direct.dataset.vide = t('ui.studio.waiting');
-  const portPrefix = `p:${st.port}:`;
+  const portPrefix = `p:${st.cle}:`;
   const multiActiveKeys = new Set();
   const activeEntries = enCours.map(a => {
     const key = `${portPrefix}${cleAppelActif(a)}`;
@@ -9958,7 +10109,7 @@ function majTuileMulti(st, forceAll = false, fromAnim = false) {
   }
   if (refs.bUndoAll) {
     const annulables = nbChangementsActifs(st.mcp);
-    refs.bUndoAll.hidden = annulables < 2;
+    refs.bUndoAll.hidden = annulables < 2 || !!st.agent; // it undoes the whole project, not one agent
     refs.bUndoAll.dataset.count = String(annulables);
   }
 
@@ -10058,19 +10209,19 @@ function rendreGrilleMulti(forceAll = false) {
   if (!grid || !vueMultiActive) return;
 
   const fq = (multiFilterQuery || '').trim().toLowerCase();
-  const visibles = ordreVisiblesMulti(instancesConnues.filter(inst => {
+  const visibles = ordreVisiblesMulti(sectionsMulti().filter(inst => {
     if (fq) {
-      const hay = `${nomDossier(inst.dossier)} ${inst.dossier || ''} :${inst.port}`.toLowerCase();
+      const hay = `${nomDossier(inst.dossier)} ${inst.dossier || ''} :${inst.port} ${inst.agent ? nomAgentMulti(inst.agent) : ''}`.toLowerCase();
       if (!hay.includes(fq)) return false;
     }
     if (!vueMultiActifsSeulement) return true;
-    const st = multiStates.get(inst.port);
+    const st = multiStates.get(cleSection(inst));
     if (!st) return false;
     const enCours = (st.mcp && Array.isArray(st.mcp.enCours)) ? st.mcp.enCours.length : 0;
     const recent = st.lastEventTs && (Date.now() - st.lastEventTs < MULTI_ACTIVE_IDLE_MS);
     return enCours > 0 || recent || st.accessRequests.length > 0;
   }));
-  if (multiZoomPort && !visibles.some(i => i.port === multiZoomPort)) {
+  if (multiZoomPort && !visibles.some(i => cleSection(i) === multiZoomPort)) {
     multiZoomPort = 0;
   }
   grid.classList.toggle('multi-zoomed', !!multiZoomPort);
@@ -10091,7 +10242,7 @@ function rendreGrilleMulti(forceAll = false) {
   const desiredNodes = visibles.map(inst => {
     const st = obtenirEtatMulti(inst);
     majTuileMulti(st, forceAll);
-    return multiTileEls.get(inst.port).root;
+    return multiTileEls.get(st.cle).root;
   });
   const desiredSet = new Set(desiredNodes);
   for (const child of [...grid.children]) {
@@ -10135,7 +10286,7 @@ function lancerAnimationsMultiEnAttente() {
   if (!vueMultiActive || ongletActuel !== 'studio') return;
   for (const st of multiStates.values()) {
     if (!st.animating && st.animQueue.length) {
-      const refs = multiTileEls.get(st.port);
+      const refs = multiTileEls.get(st.cle);
       if (refs && refs.root.isConnected) jouerSceneTuileMulti(st);
     }
   }
@@ -10161,18 +10312,9 @@ function appliquerPayloadMulti(data) {
       dossier: item.dossier || '',
       sandbox: !!item.sandbox,
     };
-    const st = obtenirEtatMulti(inst);
-    if (item.mcp) {
-      st.mcp = item.mcp;
-      if (Array.isArray(st.mcp.enCours) && st.mcp.enCours.length > 0) {
-        st.lastEventTs = Date.now();
-        anyActive = true;
-      }
-    }
-    if (item.scene) {
-      if (ingererSceneMulti(st, item.scene)) anyActive = true;
-    }
+    if (recevoirMulti(inst, item.mcp, item.scene)) anyActive = true;
   }
+  if (String(sectionsMulti().length) !== $('#studio-multi-count').textContent) majVueMultiUI(); // an agent came or left
   if (vueMultiActive) {
     rendreGrilleMulti(false);
     majStatutGlobalMulti();
@@ -10188,7 +10330,7 @@ function syncFluxMultiSSE(forceReconnect = false) {
   const canStream = typeof EventSource === 'function'
     && !document.hidden
     && ongletActuel === 'studio'
-    && instancesConnues.length >= 2
+    && peutMulti()
     && Boolean(JETON);
   if (!canStream) {
     fermerFluxMultiSSE();
@@ -10233,7 +10375,7 @@ function syncFluxMultiSSE(forceReconnect = false) {
 }
 
 async function sonderMultiMaintenant() {
-  if (multiSondeEnCours || document.hidden || instancesConnues.length < 2) return false;
+  if (multiSondeEnCours || document.hidden || !peutMulti()) return false;
   multiSondeEnCours = true;
   let anyActive = false;
   try {
@@ -10250,16 +10392,8 @@ async function sonderMultiMaintenant() {
             api(`mcp?port=${inst.port}&lite=1`),
             api(`scene?port=${inst.port}&depuis=${st.seq}&pre=1&arbre=${st.treeLoaded ? 0 : 1}`)
           ]);
-          if (mcpRes.status === 'fulfilled' && mcpRes.value) {
-            st.mcp = mcpRes.value;
-            if (Array.isArray(st.mcp.enCours) && st.mcp.enCours.length > 0) {
-              st.lastEventTs = Date.now();
-              anyActive = true;
-            }
-          }
-          if (sceneRes.status === 'fulfilled' && sceneRes.value) {
-            if (ingererSceneMulti(st, sceneRes.value)) anyActive = true;
-          }
+          const recu = r => r.status === 'fulfilled' ? r.value : null;
+          if (recevoirMulti(inst, recu(mcpRes), recu(sceneRes))) anyActive = true;
         }));
         rendreGrilleMulti(false);
         majStatutGlobalMulti();
@@ -10747,7 +10881,7 @@ function afficherMcp(m) {
 }
 
 function majTiroirSeance() {
-  const isMulti = !!(vueMultiActive && instancesConnues.length >= 2);
+  const isMulti = !!(vueMultiActive && peutMulti());
   const targetPort = portCibleSeance();
   const multiBar = $('#seance-multi-bar');
   const chipsCont = $('#seance-multi-chips');
@@ -11813,8 +11947,9 @@ function majBandeauSessionsStudio(sessList, enCours = []) {
   const strip = $('#studio-sessions-strip');
   if (!strip) return;
   const list = Array.isArray(sessList) ? sessList : [];
-  strip.hidden = list.length < 2;
-  if (list.length < 2) {
+  // A lone agent is named too, as soon as there is something to say about it.
+  strip.hidden = !list.some(s => list.length > 1 || infoSession(s.id).hasExplicitTitle || ouEstAgent(s.id));
+  if (strip.hidden) {
     if (strip.dataset.sig) {
       strip.dataset.sig = '';
       strip.replaceChildren();
@@ -11830,7 +11965,7 @@ function majBandeauSessionsStudio(sessList, enCours = []) {
   const sig = list.map(s => {
     const meta = infoSession(s.id);
     const live = liveBySess.get(s.id);
-    return `${s.id}:${meta.label}:${meta.hasExplicitTitle ? 1 : 0}:${s.active || 0}:${(live && live.outil) || s.activeTool || ''}:${(live && live.cible) || s.activeTarget || ''}:${s.lastTool || ''}:${s.lastTarget || ''}:${s.calls || 0}`;   // the idle time is refreshed in place (data-idle-since)
+    return `${s.id}:${meta.label}:${meta.hasExplicitTitle ? 1 : 0}:${s.active || 0}:${(live && live.outil) || s.activeTool || ''}:${(live && live.cible) || s.activeTarget || ''}:${s.lastTool || ''}:${s.lastTarget || ''}:${s.calls || 0}:${ouEstAgent(s.id)}`;   // the idle time is refreshed in place (data-idle-since)
   }).join('|') + '|' + sessionFiltre + '|' + langue;
   if (strip.dataset.sig === sig) return;
   strip.dataset.sig = sig;
@@ -11868,7 +12003,7 @@ function majBandeauSessionsStudio(sessList, enCours = []) {
     const recentTxt = Array.isArray(s.recentTargets) && s.recentTargets.length
       ? `\n${s.recentTargets.join(', ')}`
       : '';
-    card.title = `${meta.label} (${s.client || 'MCP'} · ${t('ui.studio.calls_count', { count: s.calls || 0 })})${recentTxt}\n${t('ui.studio.session_filter_hint')}`;
+    card.title = `${meta.label} (${s.client || 'MCP'} · ${t('ui.studio.calls_count', { count: s.calls || 0 })})${ouEstAgent(s.id) ? '\n' + ouEstAgent(s.id) : ''}${recentTxt}\n${t('ui.studio.session_filter_hint')}`;
 
     const head = document.createElement('div');
     head.className = 'sess-card-head';
@@ -11882,6 +12017,8 @@ function majBandeauSessionsStudio(sessList, enCours = []) {
       });
       head.append(topic);
     }
+    const ou = ouEstAgent(s.id);
+    if (ou) head.append(Object.assign(document.createElement('span'), { className: 'sess-card-ou', textContent: ongletsAgents.get(s.id).profil || ongletsAgents.get(s.id).compte, title: ou }));
     const renBtn = Object.assign(document.createElement('button'), {
       type: 'button',
       className: 'sess-card-rename',
@@ -14576,7 +14713,7 @@ async function afficherPanneauNavigateur(visible) {
   if (readOnlyAuthMode || !Object.keys(TEXTES.en || {}).length) return;
   if (!_navigateurModPromise) _navigateurModPromise = import('./modules/browser.js');
   const mod = await _navigateurModPromise;
-  mod.showBrowserPanel(ongletActuel === 'navigateur', { $, api, t, toast, confirmerAction, JETON });
+  mod.showBrowserPanel(ongletActuel === 'navigateur', { $, api, t, toast, confirmerAction, JETON, agentsDeLOnglet, titreDiscussion, couleurAgent, duree: formaterDureeCompacte });
 }
 
 // ---- Modular Embed Runtime (?widget=<id>, ?modules=a,b,c, postMessage bridge, auto-resize) ----
@@ -17691,7 +17828,7 @@ async function chargerConfig() {
           });
         }
       }
-      if (instancesConnues.length >= 2) {
+      if (peutMulti()) {
         items.push({
           group: t('ui.palette.grp_nav'),
           ico: '⊞',
@@ -17931,7 +18068,7 @@ async function chargerConfig() {
     const boucleMulti = async () => {
       if (document.hidden) { multiTimer = null; fermerFluxMultiSSE(); return; }
       let actif = false;
-      if (ongletActuel === 'studio' && instancesConnues.length >= 2) {
+      if (ongletActuel === 'studio' && peutMulti()) {
         syncFluxMultiSSE();
         if (!multiSseActif) {
           try { actif = await sonderMultiMaintenant(); } catch {}
@@ -17946,7 +18083,7 @@ async function chargerConfig() {
         ? 4500
         : vueMultiActive
           ? (unfocused ? (actif ? 2400 : 4500) : (actif ? 1100 : 2600))
-          : (ongletActuel === 'studio' && instancesConnues.length >= 2 ? 4500 : 5000);
+          : (ongletActuel === 'studio' && peutMulti() ? 4500 : 5000);
       multiTimer = setTimeout(boucleMulti, delai);
     };
     boucleMulti();

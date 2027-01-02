@@ -12,6 +12,7 @@ const path = require('path');
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const PATIENCE = process.env.CI ? 3 : 1;
+const TOKEN = 'b'.repeat(48);
 const exe = process.platform === 'win32' ? 'easy-mcp.exe' : 'easy-mcp';
 const REBOUND = process.argv[2] || path.join(__dirname, 'rust', 'target', 'release', exe);
 const BROWSER = [
@@ -44,7 +45,7 @@ function killTree(child) {
   else child.kill('SIGKILL');
 }
 
-async function openBrowser(profile, size, zoom) {
+async function openBrowser(profile, size, zoom, more = []) {
   const port = await freePort();
   if (zoom) {
     fs.mkdirSync(path.join(profile, 'Default'), { recursive: true });
@@ -53,7 +54,7 @@ async function openBrowser(profile, size, zoom) {
   const child = spawn(BROWSER, [
     '--headless=new', '--no-first-run', '--no-default-browser-check', '--disable-gpu', `--window-size=${size}`,
     ...(process.env.CI ? ['--no-sandbox'] : []),
-    `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, 'about:blank',
+    `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, ...more, 'about:blank',
   ], { windowsHide: true, stdio: 'ignore' });
   const version = await waitFor(() => fetch(`http://127.0.0.1:${port}/json/version`).then(r => r.json()).catch(() => null), 'browser', 20000);
   const ws = new WebSocket(version.webSocketDebuggerUrl);
@@ -116,13 +117,15 @@ async function asEverydayBrowser(browser, root, home) {
   const profile = path.join(home, 'Google', 'Chrome', 'User Data');
   fs.mkdirSync(profile, { recursive: true });
   fs.writeFileSync(path.join(profile, 'DevToolsActivePort'), `${port}\n${browser.wsPath}`);
+  fs.writeFileSync(path.join(profile, 'Local State'), JSON.stringify({ profile: { info_cache: { 'Profile 6': { name: 'Work', user_name: 'boss@mail.test' } } } }));
   return { child, port: Number(port), asked: () => out.split('asked').length - 1 };
 }
 
-const PAGE = name => `<!doctype html><title>Page ${name}</title>
+const PAGE = name => `<!doctype html><title>Page ${name} - Google Gemini</title>
 <style>body{margin:0;font:16px sans-serif;height:3000px}input,button,a{position:absolute;left:40px;width:300px;height:40px}</style>
 <input id="field" style="top:40px"><button id="ask" style="top:120px" onclick="window.answer=confirm('Really?')">Ask</button>
 <a id="next" href="/next" style="top:200px">Next page</a>
+<button aria-label="Google Account: Jo Doe (jo@mail.test)" style="top:280px">Jo</button>
 <script>window.log=[];addEventListener('visibilitychange',()=>log.push(document.visibilityState));
 addEventListener('click',e=>log.push('click '+e.isTrusted));addEventListener('blur',()=>log.push('blur'));</script>`;
 
@@ -130,7 +133,9 @@ async function main() {
   if (!BROWSER) { console.log('SKIP no Chrome, Edge or Brave on this machine: the Browser tab was NOT tested.'); return; }
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rebound-view-'));
   const home = path.join(root, 'home');
+  const proj = path.join(root, 'shop');
   fs.mkdirSync(home);
+  fs.mkdirSync(proj);
   const running = [];
   let failures = 0;
   const check = (name, ok, detail) => {
@@ -142,7 +147,6 @@ async function main() {
     res.end(PAGE(req.url.slice(1)));
   });
   await new Promise(r => site.listen(0, '127.0.0.1', r));
-  const base = `http://127.0.0.1:${site.address().port}`;
   try {
     const env = {
       ...process.env, HOME: home, USERPROFILE: home, LOCALAPPDATA: home, XDG_DATA_HOME: home, XDG_CONFIG_HOME: home,
@@ -156,12 +160,27 @@ async function main() {
     ui.stdout.on('data', d => { out += d; });
     ui.stderr.on('data', d => { out += d; });
     const [, uiPort, token] = await waitFor(() => out.match(/127\.0\.0\.1:(\d+)\/\?t=([0-9a-f]+)/), 'rebound-mcp UI server', 15000);
+    // A project, and the chat of one of the pages below at work in it.
+    const projPort = await freePort();
+    running.push(spawn(REBOUND, ['serve', proj, '--port', String(projPort), '--no-tunnel', '--no-open'], { cwd: root, env: { ...env, EASY_MCP_TOKEN: TOKEN }, windowsHide: true, stdio: 'ignore' }));
+    await waitFor(() => fetch(`http://127.0.0.1:${projPort}/`).then(() => true, () => false), 'project server', 15000);
+    const mcp = async (method, params, sid) => {
+      const r = await fetch(`http://127.0.0.1:${projPort}/mcp/${TOKEN}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', ...(sid ? { 'mcp-session-id': sid } : {}) },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      });
+      await r.text();
+      return r.headers.get('mcp-session-id');
+    };
+    const sid = await mcp('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'Gemini Web', version: '1' } });
+    await mcp('tools/call', { name: 'write_file', arguments: { path: 'a.txt', content: 'hello', conversation: 'Page behind' } }, sid);
+
     const api = (route, body) => fetch(`http://127.0.0.1:${uiPort}/api/${route}`, {
       method: body ? 'POST' : 'GET', headers: { 'X-Token': token, 'Content-Type': 'application/json' }, body: body && JSON.stringify(body),
     }).then(r => r.json());
 
     const [everyday, screen] = await Promise.all([
-      openBrowser(path.join(root, 'everyday'), '1100,760', 1.25), openBrowser(path.join(root, 'screen'), '1400,860'),
+      openBrowser(path.join(root, 'everyday'), '1100,760', 1.25, ['--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1']), openBrowser(path.join(root, 'screen'), '1400,860'),
     ]);
     running.push(everyday.child, screen.child);
     console.log(everyday.version);
@@ -195,20 +214,30 @@ async function main() {
     check('with no browser linked, the tab says so and how to link one', await win.evaluate(`!document.querySelector('#nav-integrer').hidden && document.querySelector('#nav-message-titre').textContent.length > 5`));
     await shot('1-empty');
 
-    // Everyday browser: one page in front, one behind, one on a site rebound-mcp works in (blank, no network).
-    const front = await everyday.open(`${base}/front`);
+    // Everyday browser: two chats where rebound-mcp comes in, one in front and one behind, and a page of another site.
+    // No network: every https page is answered here.
     everyday.listen(d => {
+      const quiet = (method, params, sid) => everyday.send(method, params, sid).catch(() => {});
+      if (d.method === 'Target.attachedToTarget' && d.params.waitingForDebugger) {
+        quiet('Fetch.enable', { patterns: [{ urlPattern: 'https://*' }] }, d.params.sessionId);
+        quiet('Runtime.runIfWaitingForDebugger', {}, d.params.sessionId);
+        // Its first request left before this: asked again, now that it is answered here.
+        const { url } = d.params.targetInfo;
+        if (url.startsWith('https://')) sleep(500).then(() => quiet('Page.navigate', { url }, d.params.sessionId));
+      }
       if (d.method === 'Fetch.requestPaused') {
-        everyday.send('Fetch.fulfillRequest', {
-          requestId: d.params.requestId, responseCode: 200, responseHeaders: [{ name: 'Content-Type', value: 'text/html' }],
-          body: Buffer.from(PAGE('gemini')).toString('base64'),
-        }, d.sessionId).catch(() => {});
+        quiet('Fetch.fulfillRequest', {
+          requestId: d.params.requestId, responseCode: 200, responseHeaders: [{ name: 'Content-Type', value: 'text/html; charset=utf-8' }],
+          body: Buffer.from(PAGE(new URL(d.params.request.url).pathname.slice(1))).toString('base64'),
+        }, d.sessionId);
       }
     });
-    const behind = await everyday.open('about:blank');
-    await behind.send('Fetch.enable', { patterns: [{ urlPattern: 'https://*' }] });
-    await behind.send('Page.enable');
-    await behind.send('Page.navigate', { url: 'https://gemini.google.com/app' });
+    await everyday.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+    const base = 'https://gemini.google.com';
+    const other = await everyday.open(`http://127.0.0.1:${site.address().port}/private`);
+    const [front, behind] = [await everyday.open('about:blank'), await everyday.open('about:blank')];
+    await Promise.all([front.send('Page.navigate', { url: `${base}/front` }), behind.send('Page.navigate', { url: `${base}/behind` })]);
+    for (const page of [front, behind]) await waitFor(() => page.evaluate(`document.title.startsWith('Page ') && document.readyState === 'complete'`).catch(() => false), 'chat page');
     await everyday.send('Target.activateTarget', { targetId: front.targetId });
     const guarded = process.platform === 'win32' ? await asEverydayBrowser(everyday, root, home) : null;
     if (guarded) running.push(guarded.child);
@@ -220,7 +249,7 @@ async function main() {
 
     const frames = () => win.evaluate(`Number(document.querySelector('#nav-ecran').dataset.frames || 0)`);
     const choose = async target => {
-      await waitFor(() => win.evaluate(`(() => { const d = document.querySelector('.nav-autres'); if (d) d.open = true; const b = document.querySelector('[data-tab="${target}"]'); b?.click(); return Boolean(b); })()`), 'tab in the list', 10000);
+      await waitFor(() => win.evaluate(`(() => { const b = document.querySelector('[data-tab="${target}"]'); b?.click(); return Boolean(b); })()`), 'tab in the list', 10000);
       const had = await frames();
       await waitFor(async () => (await frames()) > had || null, 'picture', 8000).catch(() => null);
       await waitFor(() => win.evaluate(`!document.querySelector('#nav-ecran').hidden`), 'picture of the tab', 8000);
@@ -245,7 +274,15 @@ async function main() {
     // Nothing is seen before the user chose a tab.
     await waitFor(() => win.evaluate(`Boolean(document.querySelector('[data-tab="${front.targetId}"]'))`), 'list of tabs', 12000);
     await sleep(1500);
-    check('no tab is shown before one is chosen, and the list is open to choose from', await win.evaluate(`document.querySelector('#nav-ecran').hidden && !document.querySelector('#nav-message').hidden && document.querySelector('.nav-autres').open && !document.querySelector('.nav-active')`));
+    check('no tab is shown before one is chosen, and the list is open to choose from', await win.evaluate(`document.querySelector('#nav-ecran').hidden && !document.querySelector('#nav-message').hidden && !document.querySelector('.nav-active')`));
+    const listed = () => win.evaluate(`[...document.querySelectorAll('.nav-onglet')].map(e => e.dataset.tab)`);
+    const both = async () => { const l = await listed(); return l.length === 2 && l.includes(front.targetId) && l.includes(behind.targetId) && l; };
+    check('the list holds the tabs where rebound-mcp is, and no other', Boolean(await waitFor(both, 'both chats').catch(() => false)), [await listed(), other.targetId]);
+    check('nothing of another site leaves the server', !JSON.stringify(await api('browser/tabs')).includes('private'));
+    const row = await waitFor(() => win.evaluate(`(() => { const r = document.querySelector('[data-tab="${behind.targetId}"]'); return r.querySelector('.nav-onglet-agent') && r.innerText; })()`), 'agent of the tab').catch(e => e.message);
+    check('a tab says its chat, its site, its account, and who works from it in which project', /Page behind/.test(row) && /Gemini · jo@mail\.test/.test(row) && /shop · /.test(row), row);
+    check('the tab of nobody says nothing of an agent', !(await win.evaluate(`document.querySelector('[data-tab="${front.targetId}"]').innerText`)).includes('shop'));
+    if (guarded) check('the list names the browser profile and its account', /Work/.test(await win.evaluate(`document.querySelector('.nav-profil').innerText`)) && /boss@mail\.test/.test(await win.evaluate(`document.querySelector('.nav-profil').innerText`)), await win.evaluate(`document.querySelector('.nav-liste').innerText`));
     await shot('1-choose');
     const browserId = `cdp:${port}`;
     const live = tab => fetch(`http://127.0.0.1:${uiPort}/api/browser/live?browser=${browserId}&tab=${tab}`, { headers: { 'X-Token': token } }).then(r => r.headers.get('content-type').includes('json') ? r.json() : { ok: true });
@@ -253,13 +290,18 @@ async function main() {
     const refusedLive = await live(front.targetId);
     check('a tab that was not chosen is neither filmed nor used', /not shown/.test(refusedLive.error) && /not shown/.test(refusedAct.error), [refusedLive, refusedAct]);
 
+    const outside = [await api('browser/act', { browser: browserId, tab: other.targetId, op: 'show' }), await live(other.targetId)];
+    check('a tab without rebound-mcp cannot be shown, even when asked for', outside.every(r => r.ok === false), outside);
+
     // Chosen from the page itself, by the button of the rebound-mcp panel.
     const inPanel = text => `(() => { const all = root => [...root.querySelectorAll('*')].flatMap(e => [e, ...(e.shadowRoot ? all(e.shadowRoot) : [])]); return all(document).filter(e => e.tagName === 'BUTTON' && e.textContent.includes(${JSON.stringify(text)})); })()`;
     await waitFor(() => behind.evaluate(`(() => { const b = ${inPanel('Show in Rebound')}[0]; if (!b) document.querySelectorAll('*').forEach(e => e.shadowRoot?.querySelector('.pill')?.click()); if (b) b.click(); return Boolean(b); })()`), 'button in the page', 15000);
     await waitFor(() => win.evaluate(`document.querySelector('#nav-ecran').dataset.frames > 0`), 'first picture', 12000);
     check('a tab switched on in its page comes up in rebound-mcp', (await win.evaluate(`document.querySelector('.nav-onglet[aria-current=true]').dataset.tab`)) === behind.targetId);
     check('the button in the page says it is shown', await waitFor(() => behind.evaluate(`${inPanel('Shown in Rebound')}.length > 0`), 'state of the button').catch(() => false));
-    check('only that tab is shown, the others are folded under it', await win.evaluate(`document.querySelectorAll('.nav-active').length === 1 && !document.querySelector('.nav-autres').open && Boolean(document.querySelector('.nav-autres .nav-onglet'))`));
+    check('only that tab is shown, the other stays in the list', await win.evaluate(`document.querySelectorAll('.nav-active').length === 1 && document.querySelectorAll('.nav-onglet').length === 2`));
+    const who = await win.evaluate(`document.querySelector('#nav-qui').innerText`);
+    check('above the picture: profile, site, account, project', /Gemini/.test(who) && /jo@mail\.test/.test(who) && /shop/.test(who) && (!guarded || /Work/.test(who)), who);
     await sleep(400);
     await click(60, 60, behind);
     await type('ab');
@@ -294,7 +336,7 @@ async function main() {
     check('a link followed in the picture changes the address', (await front.evaluate('location.pathname')) === '/next' && await win.evaluate(`document.querySelector('#nav-adresse').value.endsWith('/next')`));
     await win.evaluate(`document.querySelector('#nav-precedent').click()`);
     check('Back goes back', await waitFor(() => front.evaluate(`location.pathname === '/front'`).catch(() => false), 'back').catch(() => false));
-    await win.evaluate(`(() => { const a = document.querySelector('#nav-adresse'); a.focus(); a.value = '${base.slice(7)}/typed'; document.querySelector('#nav-barre').requestSubmit(); })()`);
+    await win.evaluate(`(() => { const a = document.querySelector('#nav-adresse'); a.focus(); a.value = '${base.slice(8)}/typed'; document.querySelector('#nav-barre').requestSubmit(); })()`);
     check('an address typed is opened', await waitFor(() => front.evaluate(`location.pathname === '/typed'`).catch(() => false), 'address').catch(() => false));
 
     // Leaving the tab stops the picture, coming back starts it again.
@@ -319,6 +361,10 @@ async function main() {
     const count = async () => (await everyday.send('Target.getTargets')).targetInfos.filter(t => t.type === 'page').length;
     const had = await count();
     await win.evaluate(`document.querySelector('.nav-navigateur-tete button').click()`);
+    const offered = await win.evaluate(`[...document.querySelectorAll('.nav-sites button')].map(b => b.textContent).join()`);
+    check('+ offers the sites where rebound-mcp comes in', offered === 'Gemini,Claude,AI Studio,DeepSeek,Qwen', offered);
+    await shot('5-sites');
+    await win.evaluate(`[...document.querySelectorAll('.nav-sites button')].find(b => b.textContent === 'Claude').click()`);
     check('+ opens one tab, and only one', await waitFor(async () => (await count()) === had + 1, 'new tab').catch(() => false), [had, await count()]);
     check('a tab opened from here is shown at once', await waitFor(() => win.evaluate(`document.querySelectorAll('.nav-active').length === 3`), 'new tab shown').catch(() => false));
     await choose(behind.targetId);
@@ -331,15 +377,29 @@ async function main() {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Ext-Token': fs.readFileSync(path.join(root, extToken), 'utf8').trim() },
       body: JSON.stringify({ type: 'SHOW_IN_REBOUND', on, url, title: '', browser: 'Chrome' }),
     }).then(r => r.json());
-    const byExtension = [await fromExtension('https://gemini.google.com/app'), await fromExtension('https://gemini.google.com/app', true), await fromExtension('https://nowhere.test/', true)];
+    const byExtension = [await fromExtension(`${base}/behind`), await fromExtension(`${base}/behind`, true), await fromExtension(`http://127.0.0.1:${site.address().port}/private`, true)];
     check('the extension switches a tab on by its address, and says when it cannot', byExtension[0].shown === false && byExtension[1].shown === true && byExtension[2].ok === false, byExtension);
+    // A chat that goes to another site is no longer shown, nor listed, until it comes back.
     await choose(front.targetId);
+    await front.evaluate(`location.href = 'https://elsewhere.test/secret'; 0`);
+    await waitFor(() => front.evaluate(`location.host === 'elsewhere.test'`).catch(() => false), 'page elsewhere');
+    check('a tab that goes to another site leaves the list and the picture', await waitFor(() => win.evaluate(`!document.querySelector('[data-tab="${front.targetId}"]') && !document.querySelector('#nav-adresse').value.includes('elsewhere')`), 'tab gone').catch(() => false)
+      && (await live(front.targetId)).ok === false && !JSON.stringify(await api('browser/tabs')).includes('elsewhere'));
+    await front.evaluate(`location.href = '${base}/front'; 0`);
+    await choose(front.targetId);
+    check('and comes back with its site', await win.evaluate(`!document.querySelector('#nav-ecran').hidden`));
     await everyday.send('Target.closeTarget', { targetId: front.targetId });
     check('a tab closed in the browser leaves the list, another is shown', await waitFor(() => win.evaluate(`!document.querySelector('[data-tab="${front.targetId}"]') && !document.querySelector('#nav-ecran').hidden`), 'closed tab', 10000).catch(() => false));
 
+    // The Studio says it too, for each agent whose tab is known.
+    await win.evaluate(`ouvrirOnglet('studio')`);
+    const card = await waitFor(() => win.evaluate(`document.querySelector('.sess-card-ou')?.textContent`), 'agent card', 20000).catch(e => e.message);
+    check('the Studio says in which profile an agent works', card === (guarded ? 'Work' : 'jo@mail.test'), card);
+    await shot('6-studio');
+
     if (guarded) check('the browser was asked for its permission once, for the whole visit', guarded.asked() === 1, guarded.asked());
-    const refused = await Promise.all(['file:///C:/Windows/win.ini', 'chrome://settings'].map(url => api('browser/act', { browser: `cdp:${port}`, tab: behind.targetId, op: 'open', url })));
-    check('files of the computer and browser pages are refused', refused.every(r => r.ok === false), refused);
+    const refused = await Promise.all(['file:///C:/Windows/win.ini', 'chrome://settings', 'https://example.com/'].map(url => api('browser/act', { browser: `cdp:${port}`, tab: behind.targetId, op: 'open', url })));
+    check('files of the computer, browser pages and other sites are refused', refused.every(r => r.ok === false), refused);
     const noToken = await fetch(`http://127.0.0.1:${uiPort}/api/browser/tabs`);
     check('without the token nothing is shown', noToken.status === 401 || noToken.status === 403, noToken.status);
     check('no error in the rebound-mcp window', problems.length === 0, problems.slice(0, 4));
@@ -353,4 +413,5 @@ async function main() {
   console.log('All Browser tab checks passed');
 }
 
-main().then(() => process.exit(0), err => { console.error(`FAIL ${err.message}`); process.exit(1); });
+module.exports = { BROWSER, REBOUND, sleep, waitFor, killTree, freePort, openBrowser };
+if (require.main === module) main().then(() => process.exit(0), err => { console.error(`FAIL ${err.message}`); process.exit(1); });

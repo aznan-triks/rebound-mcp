@@ -2,12 +2,12 @@
 //!
 //! - The picture comes from the one connection the browser already approved (`AiStudioManager`): no second
 //!   browser, no second "Allow remote debugging?".
-//! - Only the tabs the user chose are shown and used (`shown_tabs.rs`); any other one is refused.
+//! - Only the tabs where rebound-mcp is injected are listed (`browser_tabs.rs`), and among them only those the
+//!   user chose are shown and used (`shown_tabs.rs`); any other one is refused.
 //! - Each view has its own protocol session, so nothing it turns on outlives it or touches the agents' sessions.
 //! - A browser linked by the extension only gives its list of tabs: the extension may not film a page.
 
 use super::*;
-use std::collections::HashSet;
 use tokio::sync::mpsc;
 
 const CMD_LIMIT: Duration = Duration::from_secs(8);
@@ -18,12 +18,14 @@ const FIRST_FRAME_LIMIT: Duration = Duration::from_millis(1500);
 const ZOOM_EVERY: Duration = Duration::from_millis(1000);
 const MAX_INPUTS_PER_CALL: usize = 64;
 const NOT_CHOSEN: &str = "This tab is not shown in rebound-mcp.";
+const NOT_INJECTED: &str = "rebound-mcp is not in this tab.";
+const OTHER_SITE: &str = "rebound-mcp does not work on this site: open it in your own browser.";
 
-fn failed(e: impl std::fmt::Display) -> Response {
+pub(super) fn failed(e: impl std::fmt::Display) -> Response {
     Json(json!({ "ok": false, "error": e.to_string() })).into_response()
 }
 
-fn text_of<'a>(v: &'a Value, key: &str) -> &'a str {
+pub(super) fn text_of<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("").trim()
 }
 
@@ -32,101 +34,11 @@ fn live_port(browser: &str) -> Option<u16> {
     browser.strip_prefix("cdp:")?.parse().ok().filter(|p| *p > 0)
 }
 
-async fn ask(state: &UiState, port: u16, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
+pub(super) async fn ask(state: &UiState, port: u16, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
     state
         .aistudio
         .send_raw_cdp_command(Some(port), session.map(str::to_string), method.to_string(), params, None, CMD_LIMIT)
         .await
-}
-
-/// A page a person can look at, not a part of the browser itself.
-fn is_viewable(url: &str) -> bool {
-    !["devtools://", "chrome-extension://", "chrome-untrusted://"].iter().any(|p| url.starts_with(p))
-}
-
-async fn live_tabs(state: &UiState, port: u16) -> Result<Vec<Value>> {
-    let found = ask(state, port, None, "Target.getTargets", json!({})).await?;
-    let infos = found["targetInfos"].as_array().cloned().unwrap_or_default();
-    let shown = crate::aistudio::shown_tabs();
-    Ok(infos
-        .iter()
-        .filter(|i| i["type"] == "page" && is_viewable(i["url"].as_str().unwrap_or("")))
-        .map(|i| {
-            let url = i["url"].as_str().unwrap_or("");
-            json!({
-                "id": i["targetId"],
-                "title": i["title"],
-                "url": url,
-                // Rank of the choice, the last one being the highest; 0 when the tab was not chosen.
-                "shown": shown.iter().position(|t| i["targetId"] == t.as_str()).map_or(0, |n| n + 1),
-                "controlled": crate::aistudio::is_bridged_page(url),
-            })
-        })
-        .collect())
-}
-
-async fn extension_tabs(state: &UiState, client: &str) -> Result<Vec<Value>> {
-    let cmd = json!({ "type": "EXT_LIST_TABS" });
-    let found = state.aistudio.send_extension_command(Some(client), cmd, Duration::from_millis(2500)).await?;
-    Ok(found["tabs"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-        .iter()
-        .map(|t| {
-            let url = t["url"].as_str().unwrap_or("");
-            json!({
-                "id": t["targetId"],
-                "title": t["title"],
-                "url": url,
-                "controlled": crate::aistudio::is_bridged_page(url),
-            })
-        })
-        .collect())
-}
-
-/// `GET /api/browser/tabs`
-pub(super) async fn handle_ui_browser_tabs(state: &UiState) -> Response {
-    let mut browsers = Vec::new();
-    for b in state.aistudio.list_connected_cdp_browsers() {
-        let Some(port) = b["port"].as_u64().and_then(|p| u16::try_from(p).ok()) else { continue };
-        let (tabs, error) = match live_tabs(state, port).await {
-            Ok(tabs) => (tabs, String::new()),
-            Err(e) => (Vec::new(), e.to_string()),
-        };
-        browsers.push(json!({
-            "id": format!("cdp:{port}"), "name": b["browser"], "family": b["family"],
-            "live": true, "tabs": tabs, "error": error,
-        }));
-    }
-    let linked: Vec<(String, HashSet<String>)> = browsers
-        .iter()
-        .map(|b| {
-            let urls = b["tabs"].as_array().map(Vec::as_slice).unwrap_or_default();
-            (text_of(b, "family").to_string(), urls.iter().map(|t| text_of(t, "url").to_string()).collect())
-        })
-        .collect();
-    for c in state.aistudio.list_extension_clients() {
-        if c["streamConnected"] != true {
-            continue;
-        }
-        let client = text_of(&c, "clientId").to_string();
-        let (tabs, error) = match extension_tabs(state, &client).await {
-            Ok(tabs) => (tabs, String::new()),
-            Err(e) => (Vec::new(), e.to_string()),
-        };
-        // The same browser, already listed with its picture.
-        let twin = linked.iter().any(|(family, urls)| {
-            c["family"] == family.as_str() && tabs.iter().all(|t| urls.contains(text_of(t, "url")))
-        });
-        if !twin {
-            browsers.push(json!({
-                "id": format!("ext:{client}"), "name": c["browser"], "family": c["family"],
-                "live": false, "tabs": tabs, "error": error,
-            }));
-        }
-    }
-    Json(json!({ "ok": true, "browsers": browsers })).into_response()
 }
 
 /// One page being watched. Dropped with the connection of the window that shows it.
@@ -183,7 +95,7 @@ impl LiveView {
                     }
                 }
                 _ = tokio::time::sleep_until(self.next_zoom) => {
-                    if !crate::aistudio::is_tab_shown(&self.tab) {
+                    if !self.state.aistudio.may_use_tab(self.port, &self.tab) {
                         self.ended = true;
                         return Some(sse("gone", json!({})));
                     }
@@ -212,6 +124,11 @@ impl LiveView {
                 Some(sse("frame", json!({
                     "data": p["data"], "width": m["deviceWidth"], "height": m["deviceHeight"], "top": m["offsetTop"],
                 })))
+            }
+            // The page went to a site where rebound-mcp is not: nothing of it is shown.
+            "Page.frameNavigated" if p["frame"]["parentId"].is_null() && !may_open(text_of(&p["frame"], "url")) => {
+                self.ended = true;
+                Some(sse("gone", json!({})))
             }
             "Page.frameNavigated" if p["frame"]["parentId"].is_null() => Some(sse("page", json!({ "url": p["frame"]["url"] }))),
             "Page.navigatedWithinDocument" => Some(sse("page", json!({ "url": p["url"] }))),
@@ -244,6 +161,11 @@ impl LiveView {
     }
 }
 
+/// A page where rebound-mcp is, or one still empty.
+fn may_open(url: &str) -> bool {
+    url.is_empty() || url.starts_with("about:") || crate::aistudio::is_bridged_page(url)
+}
+
 /// The picture counts in screen points, a click in points of the page: this many screen points for one of the page.
 fn zoom_of(metrics: &Value) -> f64 {
     metrics["cssVisualViewport"]["zoom"].as_f64().filter(|z| *z > 0.0).unwrap_or(1.0)
@@ -264,7 +186,7 @@ pub(super) async fn handle_ui_browser_live(state: &UiState, query: &HashMap<Stri
     let Some(port) = live_port(browser).filter(|_| !tab.is_empty()) else {
         return failed("This tab has no live picture.");
     };
-    if !crate::aistudio::is_tab_shown(tab) {
+    if !state.aistudio.may_use_tab(port, tab) {
         return failed(NOT_CHOSEN);
     }
     let attached = match ask(state, port, None, "Target.attachToTarget", json!({ "targetId": tab, "flatten": true })).await {
@@ -326,6 +248,11 @@ pub(super) fn address_to_url(raw: &str) -> Option<String> {
     };
     let url = url::Url::parse(&candidate).ok()?;
     (matches!(url.scheme(), "http" | "https") && url.has_host()).then(|| url.into())
+}
+
+/// The same, kept to the sites where rebound-mcp is injected.
+fn bridged_url(raw: &str) -> Result<String> {
+    address_to_url(raw).filter(|u| crate::aistudio::is_bridged_page(u)).ok_or_else(|| anyhow::anyhow!(OTHER_SITE))
 }
 
 /// One gesture of the user, as the browser expects it. `None`: not a gesture we relay.
@@ -402,7 +329,11 @@ async fn act_on_live(state: &UiState, port: u16, body: &Value) -> Result<Value> 
     let (tab, session) = (text_of(body, "tab"), text_of(body, "session"));
     let on_page = |method: &'static str, params: Value| ask(state, port, Some(session), method, params);
     let op = text_of(body, "op");
-    anyhow::ensure!(matches!(op, "show" | "hide" | "open") || crate::aistudio::is_tab_shown(tab), NOT_CHOSEN);
+    match op {
+        "hide" | "open" => {}
+        "show" => anyhow::ensure!(state.aistudio.injected_tabs(port).iter().any(|t| t.tab == tab), NOT_INJECTED),
+        _ => anyhow::ensure!(state.aistudio.may_use_tab(port, tab), NOT_CHOSEN),
+    }
     match op {
         "show" | "hide" => crate::aistudio::set_tab_shown(tab, op == "show").map(|_| json!({})),
         "input" => {
@@ -415,7 +346,7 @@ async fn act_on_live(state: &UiState, port: u16, body: &Value) -> Result<Value> 
         }
         "size" => on_page("Page.startScreencast", picture_size(body["width"].as_f64(), body["height"].as_f64())).await,
         "navigate" => {
-            let url = address_to_url(text_of(body, "url")).ok_or_else(|| anyhow::anyhow!("This address cannot be opened."))?;
+            let url = bridged_url(text_of(body, "url"))?;
             let r = on_page("Page.navigate", json!({ "url": url })).await?;
             match text_of(&r, "errorText") {
                 "" => Ok(json!({ "url": url })),
@@ -430,7 +361,7 @@ async fn act_on_live(state: &UiState, port: u16, body: &Value) -> Result<Value> 
             on_page("Page.handleJavaScriptDialog", answer).await
         }
         "open" => {
-            let url = address_to_url(text_of(body, "url")).ok_or_else(|| anyhow::anyhow!("This address cannot be opened."))?;
+            let url = bridged_url(text_of(body, "url"))?;
             open_beside(state, port, tab, &url).await
         }
         "close" => ask(state, port, None, "Target.closeTarget", json!({ "targetId": tab })).await,
@@ -445,11 +376,14 @@ async fn act_on_live(state: &UiState, port: u16, body: &Value) -> Result<Value> 
 
 async fn act_on_extension(state: &UiState, client: &str, body: &Value) -> Result<Value> {
     let tab = text_of(body, "tab");
+    if text_of(body, "op") != "open" {
+        anyhow::ensure!(extension_tabs(state, client).await?.iter().any(|t| t["id"] == tab), NOT_INJECTED);
+    }
     let cmd = match text_of(body, "op") {
         "focus" => json!({ "type": "EXT_FOCUS_TAB", "targetId": tab }),
         "close" => json!({ "type": "EXT_CLOSE_TAB", "targetId": tab }),
         "open" => {
-            let url = address_to_url(text_of(body, "url")).ok_or_else(|| anyhow::anyhow!("This address cannot be opened."))?;
+            let url = bridged_url(text_of(body, "url"))?;
             json!({ "type": "EXT_OPEN_TAB", "url": url, "parentTargetId": tab, "active": false })
         }
         _ => return Err(anyhow::anyhow!("This browser is linked by the extension: no live picture.")),
@@ -491,6 +425,15 @@ mod tests {
         for refused in ["", "  ", "file:///C:/Windows/win.ini", "chrome://settings", "ftp://a.b/c"] {
             assert_eq!(address_to_url(refused), None, "{refused}");
         }
+    }
+
+    #[test]
+    fn only_sites_where_rebound_is_injected_are_opened() {
+        assert_eq!(bridged_url("gemini.google.com/app").unwrap(), "https://gemini.google.com/app");
+        for refused in ["example.com", "two words", "http://gemini.google.com/app", "https://gemini.google.com.evil.test/", "file:///c:/x"] {
+            assert!(bridged_url(refused).is_err(), "{refused}");
+        }
+        assert!(may_open("about:blank") && !may_open("https://accounts.google.com/"));
     }
 
     #[test]

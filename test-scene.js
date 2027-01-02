@@ -117,6 +117,23 @@ ok('preview: shallowest index.html chosen', choisirEntree(['docs/a.html', 'web/i
   const chkModNav = spawnSync(process.execPath, ['--check', path.join(__dirname, 'interface', 'modules', 'browser.js')], { encoding: 'utf8' });
   ok('interface/app.js, modules/*.js & scene-logique.js valid JS syntax', [chkApp, chkScene, chkModInt, chkModNav].every(c => c.status === 0), chkApp.stderr || chkModInt.stderr || chkModNav.stderr || chkScene.stderr);
 }
+// ---- agents of one project: one section each, never mixed (2027-01-02) ----
+{
+  const { agentsDuProjet, agentDeLAction, agentsDeLOnglet, titreDiscussion } = require('./interface/scene-logique.js');
+  const ses = (id, title, more = {}) => ({ id, ids: [id], title, label: 'Gemini', displayName: title ? `Gemini \u00b7 ${title}` : 'Gemini', calls: 2, active: 0, idleSec: 5, createdAt: '2027-01-02T10:00:00Z', ...more });
+  const trois = [ses('conv-b', 'Serveur', { createdAt: '2027-01-02T10:02:00Z' }), ses('conv-a', 'Menu'), ses('p1', '', { ids: ['p1', 'p2'], label: 'Gemini #2', createdAt: '2027-01-02T10:03:00Z' }), ses('p3', '', { active: 1, label: 'Gemini #1', createdAt: '2027-01-02T10:04:00Z' })];
+  const ag = agentsDuProjet(trois);
+  ok('agents: one section per conversation, oldest first, unnamed sessions together', ag.map(a => a.nom || a.cle).join('|') === 'Gemini \u00b7 Menu|Gemini \u00b7 Serveur|?gemini', JSON.stringify(ag.map(a => a.cle)));
+  ok('agents: an action goes to its own agent', agentDeLAction(ag, 'conv-a') === ag[0] && agentDeLAction(ag, 'p3') === ag[2]);
+  ok('agents: an unknown action never joins a named agent', agentDeLAction(ag, 'p9') === ag[2] && agentDeLAction(ag.slice(0, 2), 'p9') === null && agentDeLAction(ag, 'conv-z') === null && agentDeLAction(ag, '') === null);
+  ok('agents: one agent, or one left long ago, keeps the single section', agentsDuProjet([ses('conv-a', 'Menu')]).length === 0 && agentsDuProjet([ses('conv-a', 'Menu'), ses('conv-b', 'Serveur', { idleSec: 9999 })]).length === 0);
+  ok('agents: the name of a tab is its conversation, not the site', titreDiscussion('Menu mobile - Google Gemini') === 'Menu mobile' && titreDiscussion('Google Gemini') === '' && titreDiscussion('Claude') === '' && titreDiscussion('Plan | Claude') === 'Plan');
+  const onglets = [{ id: 'T1', site: 'Gemini', title: 'Menu mobile - Google Gemini' }, { id: 'T2', site: 'Claude', title: 'Menu mobile - Claude' }, { id: 'T3', site: 'AI Studio', title: 'X', session: 'p7' }];
+  const gens = [{ id: 'a', client: 'Gemini #2', title: 'menu Mobile' }, { id: 'b', client: 'Claude Code', title: 'Menu mobile' }, { id: 'c', ids: ['c', 'p7'], client: 'AI Studio', title: 'Autre' }, { id: 'd', tabId: 'T2', client: 'Claude', title: 'Reader', idleSec: 9 }, { id: 'e', tabId: 'T2', client: 'Claude', title: 'Reader', active: 1 }];
+  const noms = (o, tous = onglets) => agentsDeLOnglet(gens, o, tous).map(a => a.id).join();
+  ok('agents: a tab is linked to its agent by its page, by who opened it, or by the title of its chat', noms(onglets[0]) === 'a' && noms(onglets[1]) === 'e,d' && noms(onglets[2]) === 'c', onglets.map(o => noms(o)));
+  ok('agents: two tabs with the same chat title are never guessed', noms(onglets[0], [...onglets, { ...onglets[0], id: 'T9' }]) === '' && noms({ id: 'T8', site: 'Gemini', title: 'Google Gemini' }) === '');
+}
 // ---- texts: what they promise is what the app does (2026-12-31 interface audit) ----
 {
   const T = JSON.parse(fs.readFileSync(path.join(__dirname, 'interface', 'textes.json'), 'utf8'));

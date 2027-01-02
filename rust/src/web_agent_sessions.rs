@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use crate::mcp::conversation::conversation_key;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,7 +18,7 @@ use crate::config::RulesConfig;
 mod identity;
 mod profiles;
 pub use identity::where_tabs_open;
-pub use profiles::{agent_profile, profile_names};
+pub use profiles::{agent_profile, page_profiles, profile_names};
 
 pub const MAX_CONCURRENT_CHILDREN: usize = 3;
 pub const MAX_SPAWN_DEPTH: u8 = 1;
@@ -464,6 +465,29 @@ fn registry() -> &'static Mutex<WebSessionRegistry> {
     REG.get_or_init(|| Mutex::new(WebSessionRegistry::default()))
 }
 
+/// The role asked for, numbered when a worker already has it: it is the name this agent signs its
+/// calls with, so two workers never share one.
+fn free_role(wanted: &str) -> String {
+    let base = match wanted.trim() {
+        "" => "worker",
+        w => w,
+    };
+    let reg = registry().lock().unwrap();
+    let taken = |name: &str| reg.children.values().any(|c| conversation_key(&c.role) == conversation_key(name));
+    if !taken(base) {
+        return base.to_string();
+    }
+    (2..).map(|n| format!("{base} {n}")).find(|name| !taken(name)).unwrap_or_default()
+}
+
+/// The tab rebound-mcp opened for this agent, if it did.
+pub fn tab_of_agent(name: &str) -> Option<String> {
+    let key = conversation_key(name);
+    let reg = registry().lock().unwrap();
+    let child = reg.children.values().find(|c| !key.is_empty() && conversation_key(&c.role) == key)?;
+    Some(child.target_id.clone())
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -781,6 +805,13 @@ pub fn prepare_spawn_worker_prompt(
         )
     } else {
         clean
+    };
+    // These sites call the tools themselves; on the others the bridge already knows its tab.
+    let signs_its_calls = matches!(surface, WebSurfaceKind::GeminiWeb | WebSurfaceKind::ClaudeWeb | WebSurfaceKind::ChatGpt);
+    let with_autonomy = if signs_its_calls {
+        format!("[In every rebound-mcp tool call, pass conversation=\"{role_label}\".]\n{with_autonomy}")
+    } else {
+        with_autonomy
     };
     let final_prompt = if is_single_turn && surface.is_chat_agent_bridge() {
         with_autonomy
@@ -1730,6 +1761,13 @@ async fn attach_tab(
     Ok(sid)
 }
 
+/// Expression giving the account a page is signed in with, as the page writes it.
+pub const ACCOUNT_LABEL_JS: &str = r#"(() => {
+  const nodes = document.querySelectorAll('a[aria-label*="Google" i], button[aria-label*="Google" i], button[aria-label*="Account" i], button[aria-label*="Compte" i], [data-testid="user-menu-button"]');
+  const labels = Array.from(nodes, el => String(el.getAttribute('aria-label') || el.innerText || '').replace(/\s+/g, ' ').trim());
+  return (labels.find(l => l.includes('@')) || '').slice(0, 120);
+})()"#;
+
 fn js_caller_probe_script(surface: WebSurfaceKind, project_needles: &[String]) -> String {
     let surf = surface.as_str();
     let needles: Vec<String> = project_needles
@@ -1750,12 +1788,7 @@ fn js_caller_probe_script(surface: WebSurfaceKind, project_needles: &[String]) -
     const cs = getComputedStyle(el);
     return cs.display !== 'none' && cs.visibility !== 'hidden';
   }};
-  let accountLabel = '';
-  const acctNodes = Array.from(document.querySelectorAll('a[aria-label*="Google" i], button[aria-label*="Google" i], button[aria-label*="Account" i], button[aria-label*="Compte" i], [data-testid="user-menu-button"]'));
-  for (const el of acctNodes) {{
-    const lbl = norm(el.getAttribute('aria-label') || el.innerText);
-    if (/@/.test(lbl)) {{ accountLabel = lbl.slice(0, 120); break; }}
-  }}
+  const accountLabel = {ACCOUNT_LABEL_JS};
   const isStopBtn = (b) => {{
     if (!isVisible(b)) return false;
     const lbl = norm((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).toLowerCase();
@@ -4036,7 +4069,7 @@ async fn try_execute_web_agent_sessions_via_extension(
                 if let Some(profile) = profiles::wanted(args, surface, identity::site_of(&ctx.client_name)) {
                     return Err(profiles::refuse_extension_only(&profile));
                 }
-                let role = args.get("role").and_then(|v| v.as_str()).unwrap_or("worker").trim().to_string();
+                let role = free_role(args.get("role").and_then(|v| v.as_str()).unwrap_or(""));
                 let one_shot = args.get("one_shot").and_then(|v| v.as_bool()).unwrap_or(false);
                 let bundle_paths: Vec<String> = args
                     .get("bundle_paths")
@@ -5574,12 +5607,7 @@ pub async fn execute_web_agent_sessions(
                 let b_idx = profile.as_ref().map(|p| p.browser).or(parent_idx.map(|idx| tab_owner[idx])).unwrap_or(0);
                 // Account and connector of the chat are only worth something in its own profile.
                 let beside = parent_tab_opt.as_ref().filter(|_| profile.is_none());
-                let role = args
-                    .get("role")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("worker")
-                    .trim()
-                    .to_string();
+                let role = free_role(args.get("role").and_then(|v| v.as_str()).unwrap_or(""));
                 let one_shot = args
                     .get("one_shot")
                     .and_then(|v| v.as_bool())
@@ -6354,6 +6382,35 @@ mod safety_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_worker_has_a_name_of_its_own_that_leads_to_its_tab() {
+        let open = |role: &str, tab: &str| {
+            let role = free_role(role);
+            registry().lock().unwrap().register(SpawnedChild {
+                target_id: tab.into(),
+                browser_context_id: String::new(),
+                surface: WebSurfaceKind::GeminiWeb,
+                url: String::new(),
+                model: String::new(),
+                effort: String::new(),
+                auto_continue: None,
+                max_turns: None,
+                cdp_port: 0,
+                parent_target_id: String::new(),
+                parent_session: String::new(),
+                depth: 1,
+                role: role.clone(),
+                created_at_ms: 0,
+            });
+            role
+        };
+        let (a, b) = (open("Name test reader", "T-READER-1"), open("name test READER", "T-READER-2"));
+        let found = (tab_of_agent("name-test reader"), tab_of_agent(&b), tab_of_agent("Name test"), tab_of_agent(""));
+        registry().lock().unwrap().children.retain(|id, _| !id.starts_with("T-READER-"));
+        assert_eq!((a.as_str(), b.as_str()), ("Name test reader", "name test READER 2"));
+        assert_eq!(found, (Some("T-READER-1".into()), Some("T-READER-2".into()), None, None));
+    }
 
     fn mk_tab(
         target_id: &str,
@@ -7194,6 +7251,7 @@ mod tests {
         assert!(gem_prompt.contains("per-turn tool-call limit"));
         assert!(gem_prompt.contains("WITHOUT [REBOUND_DONE]/[REBOUND_ASK]"));
         assert!(gem_prompt.ends_with("Audit tests"));
+        assert!(gem_prompt.contains("pass conversation=\"reviewer\""), "the worker signs its calls: {gem_prompt}");
 
         // Single-turn / 1-Shot DeepThink Brain spawn explicitly tells worker Auto-Continue is OFF AND that Rebound reads its thinking trace.
         let cfg_one = parse_auto_continue_config(&json!({ "prompt": "Summarize", "one_shot": true }), true, true).unwrap();

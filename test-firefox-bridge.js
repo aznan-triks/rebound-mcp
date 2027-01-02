@@ -199,6 +199,13 @@ async function main() {
     const tabs = (listed.result && listed.result.tabs) || [];
     check('rebound-mcp lists the Firefox tabs', tabs.some(t => t.url.startsWith('https://chat.qwen.ai/')), listed);
 
+    const inside = await askExtension({ command: { type: 'EXT_LIST_TABS', supportedOnly: true, injectedOnly: true }, timeoutMs: 8000 });
+    const insideTabs = (inside.result && inside.result.tabs) || [];
+    check('and tells the ones where its script runs', insideTabs.length === 1 && insideTabs[0].url.startsWith('https://chat.qwen.ai/'), inside);
+    await bidi.send('browsingContext.navigate', { context, url: 'about:blank', wait: 'complete' });
+    const gone = await askExtension({ command: { type: 'EXT_LIST_TABS', supportedOnly: true, injectedOnly: true }, timeoutMs: 8000 });
+    check('a tab without the script is not one of them', gone.result && gone.result.tabs.length === 0, gone);
+
     const before = server.port;
     killTree(ui);
     await sleep(500);

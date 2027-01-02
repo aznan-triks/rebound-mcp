@@ -125,8 +125,18 @@ main {
 .nav-navigateur { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .nav-navigateur-tete { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 3px; }
 .nav-note { font-size: 12px; }
-.nav-autres { display: flex; flex-direction: column; }
-.nav-autres > summary { cursor: pointer; font-size: 12px; padding: 6px 8px; font-variant-numeric: tabular-nums; }
+.nav-profil { display: flex; flex-direction: column; min-width: 0; }
+.nav-profil > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nav-profil > span { font-size: 11.5px; }
+.nav-sites { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 4px; }
+.nav-onglet-agent { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.nav-onglet-agent > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nav-point { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--sess-c); opacity: .55; }
+.nav-point.actif { opacity: 1; box-shadow: 0 0 0 3px color-mix(in srgb, var(--sess-c) 30%, transparent); }
+.nav-qui { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; padding: 0 4px; font-size: 12px; }
+.nav-qui > * { max-width: 100%; }
+.nav-puce { display: flex; gap: 5px; min-width: 0; }
+.nav-puce > strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nav-onglet {
   display: flex; flex-direction: column; align-items: flex-start; gap: 1px;
   width: 100%; min-width: 0; padding: 6px 9px; text-align: left;
@@ -5641,6 +5651,15 @@ body.vue-studio.vue-studio-multi .studio-topbar {
   background: color-mix(in srgb, var(--champ-bord) 45%, transparent);
   flex: none;
 }
+.multi-tile[data-agent] { border-top: 3px solid var(--sess-c); }
+.multi-tile[data-agent] .multi-tile-nom { flex: 0 1 auto; }
+.sess-card-ou {
+  flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 10.5px; color: var(--doux); padding: 1px 5px; border-radius: 5px;
+  background: color-mix(in srgb, var(--champ-bord) 45%, transparent);
+}
+.multi-tile-ou { font-family: inherit; }
+.multi-tile-port.dossier { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .multi-tile-status {
   font-size: 11px;
   font-weight: 600;
@@ -6264,12 +6283,12 @@ body.vue-studio.vue-studio-multi .studio-topbar {
   .multi-ed-bar { padding: 2px 6px; }
 }
 @container tile (max-width: 480px) {
-  .multi-tile-port { display: none; }
+  .multi-tile-port:not(.dossier) { display: none; }
   .multi-tile-plan .mini-progress-track { display: none; }
 }
 @container tile (max-width: 390px) {
   .multi-tile-head { padding: 5px 7px; gap: 5px; }
-  .multi-tile-port, .multi-tile-status { display: none; }
+  .multi-tile-port:not(.dossier), .multi-tile-status { display: none; }
   .multi-tile-nom { font-size: 12px; }
   .multi-tile-acts .mini-btn { padding: 0 6px; font-size: 10.5px; }
   .multi-tile-direct { padding: 3px 6px; min-height: 26px; }
@@ -9973,7 +9992,7 @@ body.geo-portrait .map-lbl { display: none; }
 
 @container tile (max-width: 540px) {
   .multi-tile-plan,
-  .multi-tile-port { display: none; }
+  .multi-tile-port:not(.dossier) { display: none; }
   .ui-more-wrap[data-more-scope="multi-head"] .ui-more-btn { display: inline-flex; }
   .ui-more-wrap[data-more-scope="multi-head"] .ui-more-menu { display: none; }
   .ui-more-wrap[data-more-scope="multi-head"].ouvert .ui-more-menu {

@@ -329,7 +329,55 @@
     if (!id || !changements.some(c => c.id <= id) || !changements.some(c => c.id >= dernier)) return [];
     return changements.filter(c => c.id >= id && !c.annule).map(c => c.id).sort((a, b) => b - a);
   }
+  // Agents of one project, one entry per conversation. A session is a pipe: several can carry one
+  // chat, so sessions without a title are kept together, apart from the named ones. Fewer than two
+  // agents: the project keeps its single section.
+  const AGENT_RECENT_SEC = 1800;
+  function agentsDuProjet(sessions, recentSec = AGENT_RECENT_SEC) {
+    const parCle = new Map();
+    for (const s of sessions || []) {
+      if (!s || !s.id || !(s.active > 0 || (s.calls > 0 && Number(s.idleSec || 0) < recentSec))) continue;
+      const client = String(s.label || s.client || 'Agent').replace(/ #\d+$/, '');
+      const cle = s.title ? s.id : '?' + client.toLowerCase();
+      const a = parCle.get(cle) || { cle, client, titre: s.title || '', nom: s.title ? (s.displayName || s.title) : '', tabId: s.tabId || '', ids: [], sessions: [], depuis: '' };
+      a.ids.push(...(Array.isArray(s.ids) && s.ids.length ? s.ids : [s.id]));
+      a.sessions.push(s);
+      if (!a.depuis || (s.createdAt && s.createdAt < a.depuis)) a.depuis = s.createdAt || '';
+      parCle.set(cle, a);
+    }
+    if (parCle.size < 2) return [];
+    return [...parCle.values()].sort((a, b) => a.depuis < b.depuis ? -1 : a.depuis > b.depuis ? 1 : a.cle < b.cle ? -1 : 1);
+  }
+  // Whose action it is. One that belongs to no agent on screen goes to the unnamed section when there
+  // is only one, else nowhere: never to a named agent.
+  function agentDeLAction(agents, sessionId) {
+    const a = agents.find(x => x.ids.includes(sessionId));
+    if (a) return a;
+    const sansNom = agents.filter(x => !x.titre);
+    return sessionId && !/^conv-/.test(sessionId) && sansNom.length === 1 ? sansNom[0] : null;
+  }
 
-  const api = { peutPorterContenu, entreeLecture, majEntreeLecture, allegerFrise, pasSuivant, annulablesDepuis, diffLignes, fenetre, surligner, echappe, choisirEntree, reperes, choisirFilm, opType, opText, diffIntraLigne, marquerPlagesHtml, enrichirOpsDiffIntra, peutAnimer, dureeCurseur, SEUILS_RATTRAPAGE };
+  // The conversation in the title of its tab, without the name of the site; '' when it has none yet.
+  function titreDiscussion(titreOnglet) {
+    const site = '(?:google\\s+)?(?:gemini|claude|chatgpt|ai studio|deepseek|qwen)(?:\\s+chat)?';
+    const titre = String(titreOnglet || '').replace(/[\u200b-\u200f\u202a-\u202e\ufeff]/g, '').replace(new RegExp('\\s*[-\u2013\u2014|]\\s*' + site + '\\s*$', 'i'), '').trim();
+    return new RegExp('^(?:' + site + '|new chat|nouvelle (?:discussion|conversation)|untitled.*)$', 'i').test(titre) ? '' : titre;
+  }
+
+  // The agents that work from a tab, the last to act first. The page says it itself, or rebound-mcp opened it;
+  // else the title of its chat tells, when a single tab of this site bears it.
+  function agentsDeLOnglet(agents, onglet, onglets) {
+    const cle = titre => titreDiscussion(titre).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+    const titre = cle(onglet.title);
+    const sessions = a => [a.id, ...(a.ids || [])];
+    let siens = agents.filter(a => onglet.session && sessions(a).includes(onglet.session));
+    if (!siens.length) siens = agents.filter(a => a.tabId && a.tabId === onglet.id);
+    if (!siens.length && titre && onglets.filter(x => x.site === onglet.site && cle(x.title) === titre).length === 1) {
+      siens = agents.filter(a => !a.tabId && a.title && cle(a.title) === titre && String(a.client).replace(/ #\d+$/, '') === onglet.site);
+    }
+    return siens.sort((a, b) => (b.active || 0) - (a.active || 0) || (a.idleSec || 0) - (b.idleSec || 0));
+  }
+
+  const api = { agentsDeLOnglet, titreDiscussion, agentsDuProjet, agentDeLAction, peutPorterContenu, entreeLecture, majEntreeLecture, allegerFrise, pasSuivant, annulablesDepuis, diffLignes, fenetre, surligner, echappe, choisirEntree, reperes, choisirFilm, opType, opText, diffIntraLigne, marquerPlagesHtml, enrichirOpsDiffIntra, peutAnimer, dureeCurseur, SEUILS_RATTRAPAGE };
   if (typeof module !== 'undefined') module.exports = api; else racine.SceneLogique = api;
 })(this);
