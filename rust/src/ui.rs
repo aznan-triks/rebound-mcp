@@ -57,6 +57,7 @@ use crate::updater::{
 const EMBED_INDEX_HTML: &[u8] = include_bytes!("../../interface/index.html");
 const EMBED_APP_JS: &[u8] = include_bytes!("../../interface/app.js");
 const EMBED_MOD_INTEGRATE_JS: &[u8] = include_bytes!("../../interface/modules/integrate.js");
+const EMBED_MOD_STARTUP_JS: &[u8] = include_bytes!("../../interface/modules/startup.js");
 const EMBED_MOD_BROWSER_JS: &[u8] = include_bytes!("../../interface/modules/browser.js");
 const EMBED_EMBED_JS: &[u8] = include_bytes!("../../interface/embed.js");
 const EMBED_SCENE_JS: &[u8] = include_bytes!("../../interface/scene-logique.js");
@@ -115,6 +116,7 @@ struct UiState {
     cli_cors_origins: Vec<String>,
     repo_root: PathBuf,
     textes: Arc<Value>,
+    startup: Arc<RwLock<Startup>>,
     themes: Arc<Vec<Value>>,
     prefs: Arc<RwLock<Map<String, Value>>>,
     assets: Arc<Mutex<HashMap<&'static str, CachedAsset>>>,
@@ -330,6 +332,14 @@ pub fn translate_ui_text(lang: &str, key: &str, vars: &[(&str, String)]) -> Stri
     s
 }
 
+mod startup;
+pub(crate) use startup::saved_theme_background;
+use startup::*;
+
+mod launch;
+pub use launch::forget_own_server;
+use launch::*;
+
 mod tray_alerts;
 pub use tray_alerts::*;
 
@@ -371,54 +381,49 @@ async fn run_ui_server_inner(
     ready_tx: Option<tokio::sync::oneshot::Sender<UiBackendStart>>,
 ) -> Result<()> {
     let no_browser = opts.no_browser;
-    // Single-instance check: wake an already-running native window (even if hidden in tray)
-    // instead of spawning a duplicate window or second tray icon.
     let srv_file = ui_server_file();
-    if let Ok(raw) = fs::read_to_string(&srv_file) {
-        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            let pid = v.get("pid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-            let port = v.get("port").and_then(|x| x.as_u64()).unwrap_or(0) as u16;
-            let tok = v.get("token").and_then(|x| x.as_str()).unwrap_or("");
-            if port > 0 && !tok.is_empty() && is_process_alive(pid) {
-                let wake_url = format!("http://127.0.0.1:{port}/api/show-window");
-                let probe = reqwest::Client::builder()
-                    .timeout(Duration::from_millis(1500))
-                    .build()
-                    .unwrap_or_else(|_| reqwest::Client::new())
-                    .post(&wake_url)
-                    .header("X-Token", tok)
-                    .json(&json!({}))
-                    .send()
-                    .await;
-                if let Ok(resp) = probe {
-                    if resp.status().is_success() {
-                        let native = resp
-                            .json::<Value>()
-                            .await
-                            .ok()
-                            .and_then(|j| j.get("native").and_then(|b| b.as_bool()))
-                            .unwrap_or(false);
-                        let url = format!("http://127.0.0.1:{port}/?t={tok}");
-                        if let Some(tx) = ready_tx {
-                            if !native {
-                                open_app_window(&url, None, None);
-                            }
-                            let _ = tx.send(UiBackendStart::AlreadyRunning);
-                            return Ok(());
-                        }
-                        if no_browser {
-                            println!("{url}");
-                        } else if !native {
-                            open_app_window(&url, None, None);
-                        }
-                        return Ok(());
+    #[cfg(target_os = "windows")]
+    crate::platform::has_private_console();
+    // Single-instance check: one Rebound, one window.
+    // Native start: the window is ours to open, so this never goes through a web browser.
+    let starting = if let Some(tx) = ready_tx {
+        let lock = launch_lock().await;
+        let say_wait = || {
+            let lang = crate::native_ui::detect_ui_lang();
+            let text = |key| translate_ui_text(&lang, key, &[]);
+            crate::platform::send_os_notification("rebound-mcp", &text("nat.rs.wait_closing"));
+        };
+        let found = match find_running(&srv_file, Some(&PATIENCE), say_wait).await {
+            Running::No => None,
+            Running::Shown { .. } => Some(UiBackendStart::AlreadyRunning),
+            Running::WithoutWindow { port, token } => Some(UiBackendStart::Started { port, token }),
+        };
+        if let Some(found) = found {
+            let _ = tx.send(found);
+            return Ok(());
+        }
+        set_window_stage(WindowStage::Starting);
+        Some((tx, lock))
+    } else {
+        // Browser start: `--web` shows the page in the browser, `--no-browser` prints its address.
+        match find_running(&srv_file, None, || {}).await {
+            Running::No => {}
+            running @ (Running::Shown { .. } | Running::WithoutWindow { .. }) => {
+                let shown = matches!(running, Running::Shown { .. });
+                if let Running::Shown { port, token } | Running::WithoutWindow { port, token } = running {
+                    let url = format!("http://127.0.0.1:{port}/?t={token}");
+                    if no_browser {
+                        println!("{url}");
+                    } else if !shown {
+                        open_app_window(&url, None, None);
                     }
                 }
-                // Stale state file (PID reused or unresponsive server): clean up and start fresh.
-                let _ = fs::remove_file(&srv_file);
+                return Ok(());
             }
         }
-    }
+        None
+    };
+    let _ = fs::remove_file(&srv_file);
 
     let init_cfg = load_config();
     let cfg_ui = init_cfg.get("ui").and_then(|v| v.as_object());
@@ -502,6 +507,7 @@ async fn run_ui_server_inner(
         cli_cors_origins,
         repo_root,
         textes: Arc::new(textes),
+        startup: Arc::new(RwLock::new(Startup::default())),
         themes: Arc::new(themes),
         prefs: Arc::new(RwLock::new(load_json_object(&UiState::ui_prefs_path()))),
         assets: Arc::new(Mutex::new(HashMap::new())),
@@ -618,6 +624,16 @@ async fn run_ui_server_inner(
                 .iter()
                 .any(|inst| effective_tunnel_mode_for_folder(&inst.folder) == "funnel");
             let mut bounced_on_launch = false;
+            let relaunch_ids: std::collections::HashSet<String> = relaunch_state
+                .map(|rs| rs.restarted_perm_ids.into_iter().collect())
+                .unwrap_or_default();
+            let wanted =
+                |inst: &PermanentInstance| (inst.autostart || relaunch_ids.contains(&inst.id)) && Path::new(&inst.folder).is_dir();
+            st.note_startup(|s| {
+                s.begun = Some(Instant::now());
+                s.total = perms_at_boot.iter().filter(|i| wanted(i)).count();
+                s.tunnel = if has_funnel_perm { "waiting" } else { "off" };
+            });
 
             if has_funnel_perm {
                 let allow_bounce = tailscale_refresh_on_launch_enabled()
@@ -652,12 +668,19 @@ async fn run_ui_server_inner(
             }
 
             refresh_funnel_routes(&st).await;
+            if has_funnel_perm {
+                let found = !st.funnel_host.read().unwrap().is_empty();
+                st.note_startup(|s| s.tunnel = if found { "ready" } else { "failed" });
+            }
             let running = st.list_instances();
             let mut spawned_any = false;
-            let relaunch_ids: std::collections::HashSet<String> = relaunch_state
-                .map(|rs| rs.restarted_perm_ids.into_iter().collect())
-                .unwrap_or_default();
             for inst in perms_at_boot {
+                let counted = wanted(&inst);
+                if counted {
+                    let name = Path::new(&inst.folder).file_name().map(|n| n.to_string_lossy().into_owned());
+                    st.note_startup(|s| s.current = name.unwrap_or_default());
+                }
+                let mut ok = true;
                 let uses_funnel = effective_tunnel_mode_for_folder(&inst.folder) == "funnel";
                 if running.iter().any(|r| runs_here(r, &inst)) {
                     if uses_funnel {
@@ -671,12 +694,18 @@ async fn run_ui_server_inner(
                             let _ = cycle_funnel_path(inst.port, &inst.slug).await;
                         }
                     }
-                } else if (inst.autostart || relaunch_ids.contains(&inst.id)) && Path::new(&inst.folder).is_dir() {
-                    if start_permanent_instance(&st, &inst).await.is_ok() {
-                        spawned_any = true;
-                    }
+                } else if counted {
+                    ok = start_permanent_instance(&st, &inst).await.is_ok();
+                    spawned_any |= ok;
+                }
+                if counted {
+                    st.note_startup(|s| if ok { s.ready += 1 } else { s.failed += 1 });
                 }
             }
+            st.note_startup(|s| {
+                s.current.clear();
+                s.done = true;
+            });
             let mut repair_tracker = FunnelRepairTracker::default();
             if spawned_any {
                 tokio::time::sleep(Duration::from_secs(4)).await;
@@ -789,7 +818,7 @@ async fn run_ui_server_inner(
     append_supervisor_log(&format!("Rust web UI listening on port {port}"));
 
     let url = format!("http://127.0.0.1:{port}/?t={token}");
-    if let Some(tx) = ready_tx {
+    if let Some((tx, _lock)) = starting {
         let _ = tx.send(UiBackendStart::Started {
             port,
             token: token.clone(),
@@ -1139,6 +1168,7 @@ async fn handle_ui_request(
                 EMBED_MOD_INTEGRATE_JS,
                 "text/javascript; charset=utf-8",
             )),
+            "/modules/startup.js" => Some(("modules/startup.js", EMBED_MOD_STARTUP_JS, "text/javascript; charset=utf-8")),
             "/modules/browser.js" => Some(("modules/browser.js", EMBED_MOD_BROWSER_JS, "text/javascript; charset=utf-8")),
             "/scene-logique.js" => Some(("scene-logique.js", EMBED_SCENE_JS, "text/javascript; charset=utf-8")),
             "/app.css" => Some(("app.css", EMBED_APP_CSS, "text/css; charset=utf-8")),
@@ -1149,7 +1179,10 @@ async fn handle_ui_request(
             _ => None,
         };
         if let Some((name, fallback, mime)) = asset {
-            let bytes = state.load_asset(name, fallback);
+            let mut bytes = state.load_asset(name, fallback);
+            if name == "index.html" {
+                bytes = first_page(&state, &bytes, &query);
+            }
             let mut resp = (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response();
             ui_security_headers(&mut resp, &embed_origins);
             return resp;
@@ -1182,6 +1215,7 @@ async fn handle_ui_request(
             && matches!(
                 path,
                 "/api/etat"
+                    | "/api/startup"
                     | "/api/env"
                     | "/api/doctor"
                     | "/api/config"
@@ -1454,11 +1488,12 @@ async fn handle_ui_request(
         "/api/action" => handle_ui_action(&state, &body).await,
         "/api/parcourir" => handle_ui_pick_start(&state, &body),
         "/api/parcourir-resultat" => handle_ui_pick_result(&state, &body),
+        "/api/startup" => handle_ui_startup(&state).await,
         "/api/theme" => handle_ui_theme(&state, &body),
         "/api/langue" => handle_ui_lang(&state, &body),
         "/api/show-window" => {
             let native = notify_native_ui(NativeUiCommand::ShowWindow);
-            Json(json!({ "ok": true, "native": native })).into_response()
+            Json(json!({ "ok": true, "native": native, "window": window_stage_name() })).into_response()
         }
         "/api/notices" => Json(json!({ "notices": crate::platform::recent_notices() })).into_response(),
         "/api/notify" => {
@@ -2136,18 +2171,7 @@ fn handle_ui_config(state: &UiState, query: &HashMap<String, String>) -> Respons
     }
 
     let prefs = state.get_ui_prefs();
-    let chosen_theme = prefs
-        .get("theme")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| {
-            state
-                .themes
-                .first()
-                .and_then(|t| t["id"].as_str())
-                .unwrap_or("neon-planetaire")
-                .to_string()
-        });
+    let chosen_theme = state.current_theme();
     let last_dir = prefs
         .get("dernierDossier")
         .and_then(|v| v.as_str())
@@ -3041,18 +3065,7 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
 
 fn handle_ui_config_readonly(state: &UiState) -> Response {
     let prefs = state.get_ui_prefs();
-    let chosen_theme = prefs
-        .get("theme")
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            state
-                .themes
-                .first()
-                .and_then(|t| t["id"].as_str())
-                .unwrap_or("neon-planetaire")
-                .to_string()
-        });
+    let chosen_theme = state.current_theme();
     Json(json!({
         "readOnlyAuth": true,
         "version": APP_VERSION,

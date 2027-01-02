@@ -2,7 +2,7 @@
 :root {
   --fond: #030712; --fond-image: none; --texte: #e2e8f0; --doux: #94a3b8;
   --police: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Inter', 'Ubuntu', 'Cantarell', 'Noto Sans', system-ui, sans-serif; --taille: 14.5px; --titre-fond: none;
-  --carte-fond: #080f20; --carte-bord: #1f2937; --carte-rayon: 14px; --carte-ombre: none; --carte-flou: 0px; --carte-marge: 18px;
+  --carte-fond: #080f20; --carte-bord: #1f2937; --carte-rayon: 14px; --carte-ombre: none; --carte-marge: 18px;
   --h2-marge: 0 0 12px; --h2-pad: 0; --h2-fond: transparent; --h2-bord: none;
   --champ-fond: #030917; --champ-bord: #243044; --champ-rayon: 8px; --champ-focus: #38bdf8;
   --btn-fond: #0f172a; --btn-bord: #2a3548; --btn-rayon: 8px; --btn-survol-bord: #38bdf8; --btn-survol-ombre: none;
@@ -184,6 +184,8 @@ body[data-mcp=non] .si-mcp, body[data-mcp=oui] .sans-mcp { display: none !import
 .deco i { position: absolute; display: none; }
 
 /* Top bar — strictly 1-row (>1180px) or 2-row (<=1180px) CSS grid, never 3 rows and never content-driven jumps */
+/* No backdrop-filter on the bar or the cards: behind them the page is still, so a blur shows nothing (0.003 % of the
+   pixels differ), yet it made every blinking dot redraw the whole window 60 times a second. */
 .barre {
   container-type: inline-size;
   container-name: topbar;
@@ -200,7 +202,6 @@ body[data-mcp=non] .si-mcp, body[data-mcp=oui] .sans-mcp { display: none !import
   border: 1px solid var(--carte-bord);
   border-radius: var(--carte-rayon);
   box-shadow: var(--carte-ombre);
-  backdrop-filter: blur(var(--carte-flou));
   position: relative;
   overflow: visible;
   z-index: 30;
@@ -610,7 +611,6 @@ body[data-etat=erreur] .pastille { background: var(--erreur); color: var(--erreu
   border: 1px solid var(--carte-bord);
   border-radius: var(--carte-rayon);
   box-shadow: var(--carte-ombre);
-  backdrop-filter: blur(var(--carte-flou));
   padding: var(--carte-marge);
   margin: 0;
   overflow: hidden;
@@ -620,6 +620,7 @@ h2 {
   margin: var(--h2-marge);
   padding: var(--h2-pad);
   background: var(--h2-fond);
+  color: var(--h2-texte, inherit);
   border-bottom: var(--h2-bord);
 }
 h3 {
@@ -1271,7 +1272,7 @@ li.refuse { color: var(--erreur); }
   color: var(--alerte-texte);
   border: 1px solid rgba(245, 158, 11, .5);
 }
-[data-theme="bankdash"] .reglages-nav-ov {
+[data-mode="clair"] .reglages-nav-ov {
   color: #b45309;
   background: rgba(245, 158, 11, .16);
 }
@@ -1291,7 +1292,7 @@ li.refuse { color: var(--erreur); }
 .reglages-nav-btn.reglages-nav-danger {
   color: var(--danger-texte);
 }
-[data-theme="bankdash"] .reglages-nav-btn.reglages-nav-danger {
+[data-mode="clair"] .reglages-nav-btn.reglages-nav-danger {
   color: #dc2626;
 }
 .reglages-nav-btn.reglages-nav-danger:hover:not(:disabled) {
@@ -2112,9 +2113,9 @@ body.modal-changelog-open .barre *::after {
   backdrop-filter: none;
   background: rgba(2, 6, 16, .74);
 }
-[data-theme="bankdash"] #modal-guide.film-modal-fond,
-[data-theme="bankdash"] #modal-doctor.film-modal-fond,
-[data-theme="bankdash"] #modal-raccourcis.film-modal-fond {
+[data-mode="clair"] #modal-guide.film-modal-fond,
+[data-mode="clair"] #modal-doctor.film-modal-fond,
+[data-mode="clair"] #modal-raccourcis.film-modal-fond {
   background: rgba(15, 23, 42, .46);
 }
 .film-modal-entete { display: flex; align-items: center; gap: 12px; }
@@ -2652,7 +2653,7 @@ body.modal-changelog-open .barre *::after {
 .proj-view-switch .seg-btn { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 .proj-rules-wrap { position: relative; display: inline-flex; }
 .proj-rules-btn { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
-.proj-rules-badge { font-size: 10px; font-weight: 700; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; background: color-mix(in srgb, var(--champ-focus) 65%, #000); color: #fff; }
+.proj-rules-badge { font-size: 10px; font-weight: 700; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; background: color-mix(in srgb, var(--champ-focus) 55%, #000); color: #fff; }
 .proj-rules-pop {
   position: absolute;
   right: 0;
@@ -9254,7 +9255,7 @@ body.geo-portrait .map-lbl { display: none; }
   backdrop-filter: none;
   background: rgba(2, 6, 16, .76);
 }
-[data-theme="bankdash"] #modal-changelog.film-modal-fond {
+[data-mode="clair"] #modal-changelog.film-modal-fond {
   background: rgba(15, 23, 42, .48);
 }
 .modal-changelog {
@@ -10686,3 +10687,49 @@ body.plein #alertes-page { position: fixed; top: 8px; left: 12px; right: 12px; z
 
 /* A single-pane widget never shows the Studio bar, whatever the size of its frame. */
 body.widget-single:not(.widget-multi) .studio-topbar { display: none !important; }
+
+/* ---- Start screen: full page until the interface is ready, then a small card that follows the connections ---- */
+#demarrage { position: fixed; inset: 0; z-index: 10000; display: grid; place-items: center; background: var(--fond); background-image: var(--fond-image); color: var(--texte); transition: opacity .2s var(--ease-standard); }
+#demarrage.change, #demarrage.fini { opacity: 0; pointer-events: none; }
+.dem-boite { width: min(620px, calc(100vw - 32px)); text-align: center; }
+.dem-logo { display: block; margin: 0 auto 14px; border-radius: 18px; }
+.dem-titre { margin: 0 0 34px; font: 650 20px/1.3 var(--police-titre, var(--police)); }
+.dem-piste { container-type: inline-size; position: relative; height: 18px; border-bottom: 2px solid var(--carte-bord); }
+.dem-balle { position: absolute; left: -8px; bottom: 0; width: 16px; height: 16px; border-radius: 50%; background: var(--champ-focus); transform: translate(12.5cqw, 0); transform-origin: 50% 100%; }
+.dem-etapes { list-style: none; margin: 0; padding: 12px 0 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.dem-etapes li { min-width: 0; display: grid; justify-items: center; gap: 3px; }
+.dem-etapes i { width: 9px; height: 9px; margin-top: -18px; border-radius: 50%; background: var(--carte-fond); box-shadow: 0 0 0 2px var(--off); }
+.dem-etapes [data-state="ok"] i { background: var(--ok); box-shadow: 0 0 0 2px var(--ok); }
+.dem-etapes [data-state="warn"] i { background: var(--attente); box-shadow: 0 0 0 2px var(--attente); }
+.dem-etapes [data-state="run"] i { background: var(--champ-focus); box-shadow: 0 0 0 2px var(--champ-focus); animation: pouls 1s infinite; }
+.dem-etapes b { margin-top: 8px; font-size: 13.5px; font-weight: 600; }
+.dem-detail { max-width: 100%; overflow: hidden; text-overflow: ellipsis; color: var(--doux); font-size: 12.5px; font-variant-numeric: tabular-nums; min-height: 1.45em; }
+.dem-fermer { display: none; }
+#demarrage[data-mode="carte"] { inset: auto 16px 16px auto; display: block; width: min(460px, calc(100vw - 32px)); padding: 12px 14px 10px; background: var(--carte-fond-plein, var(--fond)); border: 1px solid var(--carte-bord); border-radius: var(--carte-rayon); box-shadow: 0 10px 34px rgba(0, 0, 0, .35); }
+#demarrage[data-mode="carte"] .dem-boite { width: auto; }
+#demarrage[data-mode="carte"] .dem-logo { display: none; }
+#demarrage[data-mode="carte"] .dem-titre { margin: 0 32px 20px 0; font-size: 14px; text-align: left; }
+#demarrage[data-mode="carte"] .dem-fermer { display: grid; place-items: center; position: absolute; top: 6px; right: 6px; width: 30px; height: 30px; padding: 0; border: 0; background: none; color: var(--doux); font-size: 18px; }
+#demarrage[data-mode="carte"] .dem-fermer:hover { color: var(--texte); }
+@media (max-width: 480px) {
+  .dem-etapes b { font-size: 12.5px; }
+  .dem-detail { white-space: normal; text-align: center; }
+}
+
+/* ---- Theme gallery (Settings > Appearance) ---- */
+.themes { display: grid; gap: 14px; margin: 14px 0; }
+.themes h3 { margin: 0 0 8px; font-size: 13px; font-weight: 600; }
+.themes-grille { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 12px; }
+.theme-choix { position: relative; display: grid; gap: 6px; min-width: 0; cursor: pointer; }
+.theme-choix input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.theme-tuile { display: grid; align-items: end; height: 76px; padding: 12px 0 0 14px; overflow: hidden; border-radius: 10px; background: var(--fond); background-image: var(--fond-image); box-shadow: 0 0 0 1px color-mix(in srgb, var(--texte) 22%, transparent); }
+.theme-carte { display: grid; align-content: start; gap: 5px; height: 100%; padding: 8px 10px; background: var(--carte-fond); border: 1px solid var(--carte-bord); border-width: 1px 0 0 1px; border-top-left-radius: min(var(--carte-rayon), 14px); }
+.theme-carte b { color: var(--titre-couleur, var(--texte)); font: 650 15px/1 var(--police-titre, var(--police)); }
+.theme-carte i { height: 4px; width: 78%; border-radius: 2px; background: var(--doux); opacity: .6; }
+.theme-carte i + i { width: 52%; }
+.theme-carte u { width: 30px; height: 11px; border-radius: min(var(--btn-rayon), 6px); background: var(--pri-fond); box-shadow: 16px 0 0 -3px var(--ok); }
+.theme-nom { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+.theme-choix input:hover + .theme-tuile { box-shadow: 0 0 0 2px color-mix(in srgb, var(--texte) 45%, transparent); }
+.theme-choix input:checked + .theme-tuile { outline: 2px solid var(--selection, currentColor); outline-offset: 3px; }
+.theme-choix input:checked ~ .theme-nom { font-weight: 650; }
+.theme-choix input:focus-visible + .theme-tuile { outline: 3px solid currentColor; outline-offset: 3px; }

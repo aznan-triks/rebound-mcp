@@ -22,12 +22,11 @@ use wry::{WebViewBuilderExtWindows, WebViewExtWindows};
 
 use crate::config::{
     display_path, easy_mcp_home, load_config, load_json_object, local_state_dir, save_config_patch,
-    ui_server_file,
 };
 use crate::platform::{confirm_yes_no, record_notice, send_os_notification};
 use crate::supervisor::read_box_state;
 use crate::ui::{
-    clear_native_ui_handler, copy_active_mcp_link, list_running_instances, poll_background_alerts,
+    clear_native_ui_handler, copy_active_mcp_link, forget_own_server, list_running_instances, poll_background_alerts,
     set_native_ui_handler, shutdown_all_services, start_all_permanent_from_tray,
     stop_all_permanent_from_tray, translate_ui_text, tray_status_summary, NativeUiCommand,
 };
@@ -386,8 +385,11 @@ fn create_webview<'a>(
     let open_guard_nav = Arc::new(Mutex::new(ExternalOpenGuard::default()));
     let open_guard_new_win = Arc::clone(&open_guard_nav);
 
+    let (r, g, b) = crate::ui::saved_theme_background();
+    let background = (r, g, b, 255);
     let builder = WebViewBuilder::new_with_web_context(web_context)
         .with_url(url)
+        .with_background_color(background)
         .with_clipboard(true)
         .with_devtools(cfg!(debug_assertions))
         .with_drag_drop_handler(move |ev| {
@@ -567,7 +569,7 @@ fn init_macos_app_menu(is_fr: bool) -> Menu {
     app_menu
 }
 
-fn detect_ui_lang() -> String {
+pub(crate) fn detect_ui_lang() -> String {
     let prefs = load_json_object(&easy_mcp_home().join("interface.json"));
     if let Some(l) = prefs.get("langue").and_then(|v| v.as_str()) {
         if l == "fr" || l == "en" {
@@ -652,8 +654,11 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
         .as_ref()
         .and_then(|(rgba, w, h)| WindowIcon::from_rgba(rgba.clone(), *w, *h).ok());
 
+    let (r, g, b) = crate::ui::saved_theme_background();
+    let background = (r, g, b, 255);
     let mut wb = WindowBuilder::new()
         .with_title("rebound-mcp")
+        .with_background_color(background)
         .with_min_inner_size(LogicalSize::new(300.0, 260.0));
     wb = match saved_size {
         Some(phys) => wb.with_inner_size(phys),
@@ -952,7 +957,7 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
                 tray_holder = None;
                 webview = None;
                 window.set_visible(false);
-                let _ = fs::remove_file(ui_server_file());
+                forget_own_server();
                 *control_flow = ControlFlow::Exit;
             }
             Event::UserEvent(UserEvent::QuitApp) => {
@@ -987,7 +992,7 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
                 if has_sandbox || !instances.is_empty() {
                     rt.block_on(shutdown_all_services());
                 }
-                let _ = fs::remove_file(ui_server_file());
+                forget_own_server();
                 *control_flow = ControlFlow::Exit;
             }
             Event::WindowEvent { event, .. } => match event {
@@ -1054,7 +1059,7 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
                         webview = None;
                         window.set_visible(false);
                         rt.block_on(shutdown_all_services());
-                        let _ = fs::remove_file(ui_server_file());
+                        forget_own_server();
                         *control_flow = ControlFlow::Exit;
                     }
                 }

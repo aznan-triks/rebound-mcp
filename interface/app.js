@@ -155,7 +155,7 @@ function majFaviconFenetre(dossier) {
 
 // ---- Languages ----
 let TEXTES = { fr: {}, en: {} };
-let langue = (URL_LANG === 'fr' || URL_LANG === 'en') ? URL_LANG : (localStorage.getItem('langue') || 'en');
+let langue = (URL_LANG === 'fr' || URL_LANG === 'en') ? URL_LANG : (document.documentElement.lang === 'fr' ? 'fr' : 'en');   // sent by the server in the saved language
 // "{count} file(s)": the ending follows the number that comes before it in the sentence.
 function accorder(texte, vars) {
   if (!/\((?:e?s|x)\)/.test(texte)) return texte;
@@ -920,8 +920,42 @@ function toast(texte, erreur = false) {
 }
 
 // ---- Theme ----
-function appliquerTheme(id) { document.documentElement.dataset.theme = id; document.body.dataset.theme = id; localStorage.setItem('theme', id); }
-const themeMemorise = localStorage.getItem('theme'); if (themeMemorise) appliquerTheme(themeMemorise);
+let themesConnus = [];
+function appliquerTheme(id) {
+  const connu = themesConnus.find(th => th.id === id);
+  for (const el of [document.documentElement, document.body]) {
+    if (connu) el.dataset.mode = connu.mode || 'sombre';
+    el.dataset.theme = id;
+  }
+}
+// One tile per theme, drawn with the theme's own variables: what you see is what you get.
+function rendreThemes(themes, choisi) {
+  const zone = $('#theme'), sig = langue + themes.map(th => th.id).join();
+  themesConnus = themes;
+  if (zone.dataset.sig !== sig) {
+    zone.dataset.sig = sig;
+    zone.replaceChildren(...[['sombre', 'ui.settings.themes_dark'], ['clair', 'ui.settings.themes_light']].map(([mode, cle]) => {
+      const liste = themes.filter(th => (th.mode || 'sombre') === mode);
+      const groupe = document.createElement('section');
+      groupe.append(Object.assign(document.createElement('h3'), { className: 'doux', textContent: `${t(cle)} · ${liste.length}` }));
+      const grille = Object.assign(document.createElement('div'), { className: 'themes-grille' });
+      for (const th of liste) {
+        const tuile = Object.assign(document.createElement('label'), { className: 'theme-choix' });
+        const radio = Object.assign(document.createElement('input'), { type: 'radio', name: 'theme', value: th.id });
+        const vue = Object.assign(document.createElement('span'), { className: 'theme-tuile', innerHTML: '<span class="theme-carte"><b>Aa</b><i></i><i></i><u></u></span>' });
+        vue.dataset.theme = th.id;
+        vue.setAttribute('aria-hidden', 'true');
+        tuile.append(radio, vue, Object.assign(document.createElement('span'), { className: 'theme-nom', textContent: t(`ui.theme.${th.id}`) }));
+        grille.append(tuile);
+      }
+      groupe.append(grille);
+      return groupe;
+    }));
+  }
+  const radio = zone.querySelector(`input[value="${CSS.escape(choisi)}"]`);
+  if (radio) radio.checked = true;
+}
+// The server sends the page already in the saved theme: a theme kept here could only be an older one.
 
 // ---- Sandbox state ----
 let dernierMsg = -1;
@@ -1840,7 +1874,7 @@ function afficherDirect(m) {
 const ORDRE_ONGLETS = ['lancer', 'studio', 'navigateur', 'integrer', 'reglages'];
 // Alt+1..5: the numbers people already know did not move when Browser came between two tabs.
 const RACCOURCIS_ONGLETS = ['lancer', 'studio', 'integrer', 'reglages', 'navigateur'];
-let ongletActuel = localStorage.getItem('onglet') || '';
+let ongletActuel = document.documentElement.dataset.tab || localStorage.getItem('onglet') || '';
 let permRenderDiffere = false;
 function fermerMenusCartes(saufPop = null) {
   let aFerme = false;
@@ -15932,10 +15966,17 @@ async function chargerConfig() {
     }
   }
   const themeChoisi = (URL_THEME && cfg.themes.some(th => th.id === URL_THEME)) ? URL_THEME : cfg.theme;
-  const sel = $('#theme'); sel.replaceChildren();
-  for (const th of cfg.themes) sel.add(new Option(th.nom, th.id, false, th.id === themeChoisi));
+  rendreThemes(cfg.themes, themeChoisi);
   appliquerTheme(themeChoisi);
-  if (!themeBranche) { themeBranche = true; sel.addEventListener('change', () => { appliquerTheme(sel.value); garderPreference('theme', { id: sel.value }); }); }
+  if (!themeBranche) {
+    themeBranche = true;
+    $('#theme').addEventListener('change', () => {
+      const id = $('#theme input:checked')?.value;
+      if (!id) return;
+      appliquerTheme(id);
+      garderPreference('theme', { id });
+    });
+  }
   majPucesFavoris();
   majBarrePorteeReglages(cfg);
   construireFormulaire(cfg.champs);
@@ -18032,6 +18073,7 @@ async function chargerConfig() {
     if (ongletActuel === 'integrer' && typeof rendrePanneauIntegrer === 'function') {
       rendrePanneauIntegrer();
     }
+    document.dispatchEvent(new Event('rebound-ready'));
     chargerEnv(false).then(() => {
       if (!onboardingAutoChecked && !onboardingDone && !EMBED_MODE && !URL_TAB) {
         onboardingAutoChecked = true;
@@ -18152,6 +18194,7 @@ async function chargerConfig() {
       }
     });
   } catch (e) {
+    document.dispatchEvent(new Event('rebound-ready'));
     $('#connexion').hidden = false; $('#connexion').textContent = t('ui.banner.connect_failed', { err: e.message });
   }
 })();

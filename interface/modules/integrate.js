@@ -942,10 +942,7 @@ export async function rendrePanneauIntegrer(ctx) {
     );
 
     const themeOpts = [['', t('ui.integrate.theme_current')]];
-    const themeSelEl = $('#theme') || $('#select-theme');
-    if (themeSelEl) {
-      for (const opt of [...themeSelEl.options]) themeOpts.push([opt.value, opt.textContent]);
-    }
+    for (const th of themesConnus) themeOpts.push([th.id, t(`ui.theme.${th.id}`)]);
     const row2 = Object.assign(document.createElement('div'), { className: 'integrer-field-row' });
     row2.append(
       mkSelect(t('ui.integrate.theme_label'), themeOpts, st.theme, v => { st.theme = v; }),

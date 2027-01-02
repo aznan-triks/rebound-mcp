@@ -10,6 +10,7 @@ struct SysCache {
     sys: System,
     mem_gb: f64,
     mem_at: Option<Instant>,
+    #[cfg(not(target_os = "windows"))]
     pid_cache: HashMap<u32, (bool, Instant)>,
     chromium_dirs_cache: Option<(Instant, Vec<(String, std::path::PathBuf)>)>,
 }
@@ -20,6 +21,7 @@ impl SysCache {
             sys: System::new(),
             mem_gb: 0.0,
             mem_at: None,
+            #[cfg(not(target_os = "windows"))]
             pid_cache: HashMap::new(),
             chromium_dirs_cache: None,
         }
@@ -31,12 +33,59 @@ fn sys_cache() -> &'static Mutex<SysCache> {
     CACHE.get_or_init(|| Mutex::new(SysCache::new()))
 }
 
-/// Returns true if a process with `pid` is currently running (reuses a single `sysinfo::System`
+/// Asks Windows about one process only: `sysinfo` reads the whole process table for each question, which cost
+/// more than the rest of the program put together once ten projects were asked about every second.
+#[cfg(target_os = "windows")]
+mod one_process {
+    use super::win32;
+    const QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_TIMEOUT: u32 = 258;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+
+    pub fn alive(pid: u32) -> bool {
+        unsafe {
+            let h = win32::OpenProcess(SYNCHRONIZE, 0, pid);
+            if h == 0 {
+                // Another user's process exists but may not be opened.
+                return win32::GetLastError() == ERROR_ACCESS_DENIED;
+            }
+            let running = win32::WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+            win32::CloseHandle(h);
+            running
+        }
+    }
+
+    pub fn exe(pid: u32) -> Option<std::path::PathBuf> {
+        unsafe {
+            let h = win32::OpenProcess(QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid);
+            if h == 0 {
+                return None;
+            }
+            let mut buf = vec![0u16; 1024];
+            let mut len = buf.len() as u32;
+            let ok = win32::WaitForSingleObject(h, 0) == WAIT_TIMEOUT
+                && win32::QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+            win32::CloseHandle(h);
+            ok.then(|| String::from_utf16_lossy(&buf[..len as usize]).into())
+        }
+    }
+}
+
+/// Returns true if a process with `pid` is currently running (elsewhere than Windows, reuses a single `sysinfo::System`
 /// with a 1-second TTL cache to avoid repeated kernel process-table allocations on polls).
 pub fn is_process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
+    #[cfg(target_os = "windows")]
+    return one_process::alive(pid);
+    #[cfg(not(target_os = "windows"))]
+    alive_in_table(pid)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn alive_in_table(pid: u32) -> bool {
     let mut cache = sys_cache().lock().unwrap();
     let now = Instant::now();
     if let Some(&(alive, ts)) = cache.pid_cache.get(&pid) {
@@ -72,6 +121,13 @@ pub fn is_rebound_mcp_process(pid: u32) -> bool {
     let self_stem = std::env::current_exe()
         .ok()
         .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()));
+    #[cfg(target_os = "windows")]
+    if let Some(exe) = one_process::exe(pid) {
+        return exe
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .is_some_and(|stem| process_name_is_rebound(&stem) || self_stem.as_deref() == Some(stem.as_str()));
+    }
     let mut cache = sys_cache().lock().unwrap();
     let p = Pid::from_u32(pid);
     cache.sys.refresh_processes(ProcessesToUpdate::Some(&[p]), true);
@@ -862,6 +918,11 @@ mod win32 {
         pub fn GetStdHandle(which: u32) -> isize;
         pub fn SetHandleInformation(handle: isize, mask: u32, flags: u32) -> i32;
         pub fn GetUserDefaultUILanguage() -> u16;
+        pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        pub fn WaitForSingleObject(handle: isize, ms: u32) -> u32;
+        pub fn QueryFullProcessImageNameW(process: isize, flags: u32, buf: *mut u16, len: *mut u32) -> i32;
+        pub fn CloseHandle(handle: isize) -> i32;
+        pub fn GetLastError() -> u32;
     }
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -885,6 +946,19 @@ pub fn hide_own_console() {
             win32::ShowWindow(hwnd, 0); // SW_HIDE
         }
     }
+}
+
+/// Whether this process has a console that no terminal uses. Programs started without `CREATE_NO_WINDOW` then
+/// share it, instead of each bringing its own `conhost.exe`.
+#[cfg(target_os = "windows")]
+pub fn has_private_console() -> bool {
+    // Asked once, before anything was started: later our own children are counted too.
+    static ALONE: OnceLock<bool> = OnceLock::new();
+    *ALONE.get_or_init(|| unsafe {
+        let mut pids = [0u32; 4];
+        let hwnd = win32::GetConsoleWindow();
+        win32::GetConsoleProcessList(pids.as_mut_ptr(), 4) == 1 && (hwnd == 0 || win32::IsWindowVisible(hwnd) == 0)
+    })
 }
 
 /// Stops children from inheriting this process's stdout/stderr (a caller piping our output would
@@ -1142,6 +1216,10 @@ pub fn process_name_for_pid(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
     }
+    #[cfg(target_os = "windows")]
+    if let Some(exe) = one_process::exe(pid) {
+        return exe.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase());
+    }
     let mut cache = sys_cache().lock().unwrap();
     let p = Pid::from_u32(pid);
     cache
@@ -1155,6 +1233,10 @@ pub fn process_name_for_pid(pid: u32) -> Option<String> {
 
 /// Program file of a running process.
 pub fn process_exe_for_pid(pid: u32) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    if let Some(exe) = one_process::exe(pid) {
+        return Some(exe).filter(|e| e.is_file());
+    }
     let p = Pid::from_u32(pid);
     let mut cache = sys_cache().lock().unwrap();
     let what = ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet);
@@ -1949,7 +2031,8 @@ pub fn is_process_named_running(target_stem: &str) -> bool {
         return false;
     }
     let mut cache = sys_cache().lock().unwrap();
-    cache.sys.refresh_processes(ProcessesToUpdate::All, true);
+    let what = ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet);
+    cache.sys.refresh_processes_specifics(ProcessesToUpdate::All, true, what);
     for proc_info in cache.sys.processes().values() {
         let pname = proc_info.name().to_string_lossy().to_ascii_lowercase();
         let pstem = pname.strip_suffix(".exe").unwrap_or(&pname);

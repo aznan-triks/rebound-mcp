@@ -3,6 +3,39 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.70.0] - 2027-01-02 — A Real Start, a Lighter Window, 33 Themes
+
+### Added
+
+**Plain** :
+- **A start screen that says what is happening**: server, internet link, projects (3 of 10, and which one), browser. A ball bounces on as each is really connected, then the screen shrinks to a small card.
+- **27 new themes, 33 in all**: 22 dark and 11 light, from Blueprint and Night Drive to Newsprint and Retro Desktop, two of them high-contrast. Pick one from the gallery in Settings.
+
+**Technical** :
+- `/api/startup` reports the start as it goes (`rust/src/ui/startup.rs`); `interface/modules/startup.js` runs before `app.js`.
+- A theme is one block of its own colours: scrollbars, resets and everything light themes share are derived once (`[data-theme]`, `[data-mode="clair"]` in `themes.css`, `mode` in `themes.json`). The contrast test now reads every theme of the list.
+- `test-startup.js` notes what the page looks like at every frame of a start.
+
+### Changed
+
+**Plain** :
+- **Much lighter at rest.** With ten projects open, the program itself uses about twenty times less processor, and ten hidden console processes are gone (about 60 MB). A blinking dot no longer makes the whole window draw itself again. Nothing was removed.
+
+**Technical** :
+- On Windows a process is asked about by its number (`OpenProcess`) instead of reading the whole process table for each project. Project servers share the hidden console of the window.
+- No `backdrop-filter` on the bar and the cards: the page behind them is still, so it showed nothing (0.003 % of the pixels differ) but forced a full redraw at each step of any animation.
+- Background alerts ask all projects at the same time.
+
+### Fixed
+
+**Plain** :
+- **rebound-mcp no longer opens a dead browser window when it starts.** Started while it was still closing, it opened Edge or Chrome on a server about to stop. It now waits, then opens its own window.
+- The window no longer flashes: first image in your theme, your language and your tab, instead of English, then French, then another tab.
+
+**Technical** :
+- A native start never goes through `open_app_window()` (`rust/src/ui/launch.rs`); `/api/show-window` says whether the window is starting, open, closing or absent. A start lock covers the check up to the moment the new server is written down, and a closing process only forgets its own record.
+- The page is sent with its theme, mode, language and tab (`first_page()`); the window takes the theme's background before the page is there.
+
 ## [3.69.0] - 2027-01-02 — One Section per Agent
 
 ### Added

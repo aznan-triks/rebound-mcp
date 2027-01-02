@@ -11,6 +11,20 @@
 <link rel="stylesheet" href="./themes.css">
 </head>
 <body data-theme="neon-planetaire" data-etat="eteint" data-mcp="non">
+<div id="demarrage" data-mode="plein" role="status" aria-live="polite" data-ok="{{ui.boot.ok}}" data-connecting="{{ui.boot.connecting}}" data-tunnel-failed="{{ui.boot.tunnel_failed}}" data-offline="{{ui.boot.offline}}" data-unused="{{ui.boot.unused}}" data-no-projects="{{ui.boot.no_projects}}" data-progress="{{ui.boot.progress}}" data-failed="{{ui.boot.failed}}" data-searching="{{ui.boot.searching}}" data-no-browser="{{ui.boot.no_browser}}" data-ready="{{ui.boot.ready}}">
+  <div class="dem-boite">
+    <img class="dem-logo" src="./icone.png" alt="" width="72" height="72">
+    <p class="dem-titre">{{ui.boot.title}}</p>
+    <div class="dem-piste" aria-hidden="true"><span class="dem-balle"></span></div>
+    <ol class="dem-etapes">
+      <li data-step="server" data-state="ok"><i aria-hidden="true"></i><b>{{ui.boot.server}}</b><span class="dem-detail"></span></li>
+      <li data-step="tunnel" data-state="wait"><i aria-hidden="true"></i><b>{{ui.boot.tunnel}}</b><span class="dem-detail"></span></li>
+      <li data-step="projects" data-state="wait"><i aria-hidden="true"></i><b>{{ui.boot.projects}}</b><span class="dem-detail"></span></li>
+      <li data-step="browser" data-state="wait"><i aria-hidden="true"></i><b>{{ui.boot.browser}}</b><span class="dem-detail"></span></li>
+    </ol>
+    <button type="button" class="dem-fermer" aria-label="{{ui.boot.hide}}" title="{{ui.boot.hide}}">×</button>
+  </div>
+</div>
 <div class="deco" aria-hidden="true"><i></i><i></i><i></i></div>
 <main>
   <!-- Unified single-row top bar: brand, 4 primary tabs, active project selector & link actions -->
@@ -1177,10 +1191,6 @@
             </div>
           </div>
           <div class="apparence-grille">
-            <label class="apparence-item">
-              <span class="doux" data-t="ui.bar.theme">Theme</span>
-              <select id="theme" data-t-aria-label="ui.bar.theme" aria-label="Theme"></select>
-            </label>
             <div class="apparence-item">
               <span class="doux" data-t="ui.bar.language">Language</span>
               <div class="seg-group" role="group">
@@ -1196,6 +1206,7 @@
               </div>
             </div>
           </div>
+          <div id="theme" class="themes" role="radiogroup" data-t-aria-label="ui.bar.theme" aria-label="Theme"></div>
           <div class="ligne ligne-toggle apparence-motion-row">
             <label for="set-reduced-motion" data-t="ui.studio.reduced_motion">Reduced motion</label>
             <input type="checkbox" class="interrupteur" id="set-reduced-motion">
@@ -1997,6 +2008,7 @@
   </div>
 </div>
 
+<script src="./modules/startup.js"></script>
 <script src="./scene-logique.js"></script>
 <script src="./app.js"></script>
 </body>

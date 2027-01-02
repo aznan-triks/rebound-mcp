@@ -1357,7 +1357,8 @@ async function controlesDefauts({ cdp, ok, ui, mcpA, mcpB, projA, projB, nouveau
     style.textContent = '*,*::before,*::after{animation:none!important;transition:none!important}';
     document.head.append(style);
     const depart = document.documentElement.dataset.theme, faibles = [];
-    const themes = ['neon-planetaire', 'reactif-tech', 'unity-editor', 'serendale', 'dashdark-x', 'bankdash'];
+    const themes = themesConnus.map(th => th.id);
+    if (themes.length < 30) return { themes };
     for (const theme of themes) {
       appliquerTheme(theme);
       for (const [lot, seuil] of [[cas3, 3], [cas45, 4.5]]) for (const [nom, html] of Object.entries(lot)) {
@@ -1371,7 +1372,17 @@ async function controlesDefauts({ cdp, ok, ui, mcpA, mcpB, projA, projB, nouveau
     }
     boite.remove(); style.remove();
     appliquerTheme(depart);
+    if (document.querySelectorAll('#theme input').length !== themes.length) faibles.push('gallery: a theme is missing');
     return faibles.length === 0 || faibles;
+  }));
+
+  await cas('the widget page offers every theme of the gallery', async () => dans(async () => {
+    ouvrirOnglet('integrer');
+    await QA.att(() => document.querySelectorAll('#integrer-blocs .integrer-cat-btn').length > 1, 6000);
+    const liste = () => [...document.querySelectorAll('#integrer-blocs select')].find(s => [...s.options].some(o => o.value === 'retro-desktop'));
+    for (const b of document.querySelectorAll('#integrer-blocs .integrer-cat-btn')) { b.click(); if (await QA.att(liste, 1500)) break; }
+    const n = liste()?.options.length;
+    return n === themesConnus.length + 1 || { n, themes: themesConnus.length };
   }));
 
   // Last on purpose: on a broken build this one freezes the page.

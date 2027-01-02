@@ -106,7 +106,9 @@ pub(super) fn spawn_permanent_child(inst: &PermanentInstance) -> std::result::Re
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+        if !crate::platform::has_private_console() {
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
     }
     crate::debug_log::info(
         "spawn",

@@ -1,12 +1,49 @@
-/* The 6 themes (adapted from the six original HTML mockups). One theme = one block of variables + optional decoration (.deco i).
-   Add a theme: one block here + one entry in reglages\themes.json. Available variables: see :root in app.css. */
+/* The themes (the first six come from the original HTML mockups). One theme = one block of variables + optional decoration (.deco i).
+   Add a theme: one block here + one entry in reglages/themes.json + its name in interface/textes.json (ui.theme.<id>). Available variables: see :root in app.css.
+   --fond is a plain #hex colour: the window takes it before the page is there. Contrasts are checked by test-ui-browser.js. */
+
+/* Shared by every theme: derived values. A theme only writes its own colours, font and shapes. */
+[data-theme] {
+  --texte: #e2e8f0; --doux: #94a3b8;
+  --accent: var(--champ-focus); --pastille-taille: 11px; --pastille-rayon: 50%; --pastille-ombre: none;
+  --fond-image: none; --carte-ombre: none; --pri-ombre: none; --police-titre: initial; --titre-couleur: initial;
+  --sb-piste: var(--fond); --sb-piste-bord: transparent; --sb-coin: var(--fond);
+  --sb-pouce: color-mix(in srgb, var(--doux) 45%, transparent); --sb-pouce-survol: color-mix(in srgb, var(--accent) 70%, transparent); --sb-pouce-actif: var(--accent);
+  --sb-ff-pouce: var(--off); --sb-ff-piste: var(--fond);
+}
+/* Shared by every light theme ("mode": "clair" in reglages/themes.json). */
+[data-mode="clair"] {
+  color-scheme: light;
+  --code-mot: #7c3aed; --code-texte: #047857; --code-nombre: #b45309; --code-commentaire: #64748b;
+  --modal-fond: rgba(30, 41, 59, .45); --apercu-fond: var(--champ-fond);
+  --alerte-texte: #92400e; --alerte-vif: #92400e; --info-texte: #0369a1; --violet-texte: #7e22ce;
+  --danger-texte: #b91c1c; --danger-doux: #b91c1c; --succes-texte: #047857;
+  --rate-ms-fg: #9f1239; --rate-ms-bg: rgba(225, 29, 72, .14);
+}
+[data-mode="clair"] .editeur,
+[data-mode="clair"] .terminal,
+[data-mode="clair"] .integrer-pre,
+[data-mode="clair"] .upd-notes-pre,
+[data-mode="clair"] .upd-notes-box { background: var(--champ-fond); color: var(--texte); border-color: var(--champ-bord); }
+[data-mode="clair"] .cl-release { background: var(--carte-fond); border-color: var(--carte-bord); }
+[data-mode="clair"] .cl-subblock-plain { background: color-mix(in srgb, var(--accent) 7%, var(--carte-fond)); border-color: color-mix(in srgb, var(--accent) 22%, var(--carte-fond)); }
+[data-mode="clair"] .cl-subblock-tech { background: var(--champ-fond); color: var(--doux); border-color: var(--champ-bord); }
+[data-mode="clair"] .ed-vide { background: var(--champ-fond); }
+[data-mode="clair"] .l.plus { background: rgba(16, 185, 129, .14); }
+[data-mode="clair"] .l.moins { background: rgba(244, 63, 94, .12); }
+[data-mode="clair"] kbd { background: var(--champ-fond); color: var(--texte); border-color: var(--champ-bord); }
+[data-mode="clair"] .fil-tour { background: var(--champ-fond); color: var(--texte); }
+[data-mode="clair"] .agent-bulle,
+[data-mode="clair"] .studio-popover { background: var(--carte-fond); color: var(--texte); box-shadow: 0 8px 24px rgba(20, 24, 40, .16); }
+[data-mode="clair"] .ed-recherche { background: var(--champ-fond); }
+[data-mode="clair"] .direct { background: linear-gradient(120deg, color-mix(in srgb, var(--accent) 10%, transparent), color-mix(in srgb, var(--ok) 9%, transparent)); }
 
 /* 1. Planetary Neon */
 [data-theme="neon-planetaire"] {
   --fond: #030712;
   --fond-image: radial-gradient(circle at 82% 14%, rgba(0,240,255,.12), transparent 36%), radial-gradient(circle at 15% 85%, rgba(59,130,246,.12), transparent 40%), linear-gradient(rgba(0,240,255,.03) 1px, transparent 1px), linear-gradient(90deg, rgba(0,240,255,.03) 1px, transparent 1px);
   --police: Inter, 'Segoe UI', system-ui, sans-serif; --police-titre: Orbitron, Bahnschrift, 'Segoe UI', sans-serif; --titre-couleur: #e0fbff;
-  --carte-fond: rgba(8,15,32,.82); --carte-bord: rgba(0,240,255,.2); --carte-rayon: 16px; --carte-flou: 12px;
+  --carte-fond: rgba(8,15,32,.82); --carte-bord: rgba(0,240,255,.2); --carte-rayon: 16px;
   --carte-ombre: 0 8px 32px rgba(0,0,0,.55), inset 0 1px 0 rgba(0,240,255,.14);
   --champ-fond: rgba(3,9,23,.9); --champ-bord: rgba(0,240,255,.25); --champ-rayon: 10px; --champ-focus: #00f0ff;
   --btn-fond: rgba(15,23,42,.85); --btn-bord: rgba(0,240,255,.3); --btn-rayon: 10px; --btn-survol-bord: #00f0ff; --btn-survol-ombre: 0 0 14px rgba(0,240,255,.28);
@@ -119,18 +156,12 @@
 
 /* 6. BankDash (light) */
 [data-theme="bankdash"] {
-  color-scheme: light;
   --fond: #f5f7fa; --texte: #232b52; --doux: #556e9c; --police: Inter, 'Segoe UI', system-ui, sans-serif;
   --carte-fond: #fff; --carte-bord: #dce7f0; --carte-rayon: 20px; --carte-ombre: 0 4px 18px rgba(52,60,106,.06); --titre-couleur: #232b52;
   --champ-fond: #f8fafd; --champ-bord: #cbdbe8; --champ-rayon: 12px; --champ-focus: #2d60ff;
   --btn-fond: #fff; --btn-bord: #cbdbe8; --btn-rayon: 12px; --btn-survol-bord: #2d60ff;
   --pri-fond: #1814f3; --pri-bord: #1814f3; --pri-texte: #fff; --pri-ombre: 0 4px 14px rgba(24,20,243,.22);
   --off: #64748b; --ok: #0d9488; --attente: #d97706; --erreur: #e11d48; --pastille-taille: 11px;
-  --code-mot: #7c3aed; --code-texte: #047857; --code-nombre: #b45309; --code-commentaire: #64748b;
-  --modal-fond: rgba(30, 41, 59, .45); --apercu-fond: #e9eff7;
-  --alerte-texte: #92400e; --alerte-vif: #92400e; --info-texte: #0369a1; --violet-texte: #7e22ce;
-  --danger-texte: #b91c1c; --danger-doux: #b91c1c; --succes-texte: #047857;
-  --rate-ms-fg: #9f1239; --rate-ms-bg: rgba(225, 29, 72, .14);
   --sb-taille: 10px; --sb-rayon: 999px; --sb-piste: #eef2f7; --sb-piste-bord: #dce7f0;
   --sb-pouce: #bdd0e5; --sb-pouce-survol: #5a7ff0; --sb-pouce-actif: #2d60ff;
   --sb-pouce-bord: rgba(35,43,82,.08); --sb-coin: #eef2f7;
@@ -138,20 +169,369 @@
 }
 [data-theme="bankdash"] .interrupteur:checked { background: #16dbcc; border-color: #16dbcc; }
 [data-theme="bankdash"] #toast { box-shadow: 0 8px 28px rgba(52,60,106,.2); }
-[data-theme="bankdash"] .editeur,
-[data-theme="bankdash"] .terminal,
-[data-theme="bankdash"] .integrer-pre,
-[data-theme="bankdash"] .upd-notes-pre,
-[data-theme="bankdash"] .upd-notes-box { background: #f8fafc; color: #1e293b; border-color: #dbe6f0; }
-[data-theme="bankdash"] .cl-release { background: #ffffff; border-color: #dbe6f0; }
-[data-theme="bankdash"] .cl-subblock-plain { background: #f0f6ff; border-color: #d6e4ff; }
-[data-theme="bankdash"] .cl-subblock-tech { background: #f8fafc; color: #475569; border-color: #e2e8f0; }
-[data-theme="bankdash"] .ed-vide { background: #f8fafc; }
-[data-theme="bankdash"] .l.plus { background: rgba(16, 185, 129, .14); }
-[data-theme="bankdash"] .l.moins { background: rgba(244, 63, 94, .12); }
-[data-theme="bankdash"] kbd { background: #edf2f7; color: #1e293b; border-color: #cbd5e1; }
-[data-theme="bankdash"] .fil-tour { background: #f1f5f9; color: #334155; }
-[data-theme="bankdash"] .agent-bulle,
-[data-theme="bankdash"] .studio-popover { background: #ffffff; color: #232b52; box-shadow: 0 8px 24px rgba(52, 60, 106, .16); }
-[data-theme="bankdash"] .ed-recherche { background: #f1f5f9; }
-[data-theme="bankdash"] .direct { background: linear-gradient(120deg, rgba(45, 96, 255, .10), rgba(22, 219, 204, .10), rgba(124, 58, 237, .08)); }
+
+/* 7. Graphite */
+[data-theme="graphite"] {
+  --fond: #161616; --carte-fond: #1f1f1f; --carte-bord: #333333; --carte-rayon: 8px;
+  --texte: #ececec; --doux: #a6a6a6; --champ-focus: #e6e6e6;
+  --champ-fond: #181818; --champ-bord: #333333; --champ-rayon: 8px;
+  --btn-fond: #181818; --btn-bord: #333333; --btn-rayon: 8px; --btn-survol-bord: #e6e6e6;
+  --pri-fond: #f0f0f0; --pri-bord: #e6e6e6; --pri-texte: #141414;
+  --ok: #34d399; --attente: #fbbf24; --erreur: #f87171; --off: #7c8798;
+  --police: Inter, 'Segoe UI', system-ui, sans-serif;
+}
+
+/* 8. Pure Black */
+[data-theme="pure-black"] {
+  --fond: #000000; --carte-fond: #080808; --carte-bord: #262626; --carte-rayon: 12px;
+  --texte: #f2f2f2; --doux: #a3a3a3; --champ-focus: #4da3ff;
+  --champ-fond: #000000; --champ-bord: #262626; --champ-rayon: 12px;
+  --btn-fond: #000000; --btn-bord: #262626; --btn-rayon: 12px; --btn-survol-bord: #4da3ff;
+  --pri-fond: #1f6fd0; --pri-bord: #4da3ff; --pri-texte: #ffffff;
+  --ok: #34d399; --attente: #fbbf24; --erreur: #f87171; --off: #7c8798;
+  --police: Inter, 'Segoe UI', system-ui, sans-serif;
+}
+
+/* 9. Forest Night */
+[data-theme="forest-night"] {
+  --fond: #0d1410; --carte-fond: #142019; --carte-bord: #26392d; --carte-rayon: 12px;
+  --texte: #e4efe7; --doux: #9db5a4; --champ-focus: #7fd19b;
+  --champ-fond: #0f1813; --champ-bord: #26392d; --champ-rayon: 12px;
+  --btn-fond: #0f1813; --btn-bord: #26392d; --btn-rayon: 12px; --btn-survol-bord: #7fd19b;
+  --pri-fond: #2f7d4f; --pri-bord: #7fd19b; --pri-texte: #ffffff;
+  --ok: #7fd19b; --attente: #e9c46a; --erreur: #f08a7a; --off: #6f8577;
+  --police: Corbel, Candara, 'Segoe UI', system-ui, sans-serif;
+  --taille: 15px;
+}
+
+/* 10. Deep Sea */
+[data-theme="deep-sea"] {
+  --fond: #04141c; --carte-fond: #08222e; --carte-bord: #143c4c; --carte-rayon: 16px;
+  --texte: #dff3f5; --doux: #8fb7c0; --champ-focus: #35c9c0;
+  --champ-fond: #051923; --champ-bord: #143c4c; --champ-rayon: 12px;
+  --btn-fond: #051923; --btn-bord: #143c4c; --btn-rayon: 12px; --btn-survol-bord: #35c9c0;
+  --pri-fond: linear-gradient(135deg, #0f7f88, #1467a8); --pri-bord: transparent; --pri-texte: #ffffff;
+  --ok: #35c9c0; --attente: #f2c14e; --erreur: #ff8a7a; --off: #64828c;
+  --police: Inter, 'Segoe UI', system-ui, sans-serif;
+  --fond-image: radial-gradient(120% 70% at 50% -10%, rgba(53,201,192,.16), transparent 60%);
+}
+[data-theme="deep-sea"] .deco i:nth-child(1) { display: block; left: 5%; bottom: 8%; width: 26px; height: 26px; border-radius: 50%; border: 1px solid rgba(53,201,192,.45); }
+[data-theme="deep-sea"] .deco i:nth-child(2) { display: block; left: 8%; bottom: 15%; width: 12px; height: 12px; border-radius: 50%; border: 1px solid rgba(53,201,192,.4); }
+
+/* 11. Ember */
+[data-theme="ember"] {
+  --fond: #170d0a; --carte-fond: #23140f; --carte-bord: #41251b; --carte-rayon: 10px;
+  --texte: #f8e9e1; --doux: #c6a595; --champ-focus: #ff8a4d;
+  --champ-fond: #1b100c; --champ-bord: #41251b; --champ-rayon: 10px;
+  --btn-fond: #1b100c; --btn-bord: #41251b; --btn-rayon: 10px; --btn-survol-bord: #ff8a4d;
+  --pri-fond: linear-gradient(135deg, #c2410c, #a3241b); --pri-bord: transparent; --pri-texte: #ffffff;
+  --ok: #8fce7a; --attente: #ffc24d; --erreur: #ff7a6b; --off: #8d7469;
+  --police: 'Trebuchet MS', 'Segoe UI', system-ui, sans-serif;
+  --fond-image: radial-gradient(90% 60% at 50% 110%, rgba(255,110,50,.20), transparent 65%);
+}
+
+/* 12. Phosphor Terminal */
+[data-theme="phosphor"] {
+  --fond: #050a05; --carte-fond: #081108; --carte-bord: #1d3f22; --carte-rayon: 0px;
+  --texte: #b9f5c1; --doux: #7fbf8a; --champ-focus: #5cff7a;
+  --champ-fond: #040804; --champ-bord: #1d3f22; --champ-rayon: 0px;
+  --btn-fond: #040804; --btn-bord: #1d3f22; --btn-rayon: 0px; --btn-survol-bord: #5cff7a;
+  --pri-fond: #5cff7a; --pri-bord: #5cff7a; --pri-texte: #041006;
+  --ok: #5cff7a; --attente: #e6e04d; --erreur: #ff7b6b; --off: #5c7d62;
+  --police: 'Cascadia Mono', Consolas, 'DejaVu Sans Mono', monospace;
+  --taille: 13.5px;
+  --fond-image: repeating-linear-gradient(0deg, rgba(92,255,122,.035) 0 1px, transparent 1px 3px);
+  --pastille-rayon: 0;
+}
+
+/* 13. Amber Screen */
+[data-theme="amber-screen"] {
+  --fond: #0d0800; --carte-fond: #160e02; --carte-bord: #4a3208; --carte-rayon: 0px;
+  --texte: #ffd48a; --doux: #c79a52; --champ-focus: #ffb000;
+  --champ-fond: #0a0600; --champ-bord: #4a3208; --champ-rayon: 0px;
+  --btn-fond: #0a0600; --btn-bord: #4a3208; --btn-rayon: 0px; --btn-survol-bord: #ffb000;
+  --pri-fond: #ffb000; --pri-bord: #ffb000; --pri-texte: #1a0f00;
+  --ok: #ffb000; --attente: #fff0a8; --erreur: #ff7a52; --off: #846a3c;
+  --police: 'Cascadia Mono', Consolas, 'DejaVu Sans Mono', monospace;
+  --taille: 13.5px;
+  --fond-image: repeating-linear-gradient(0deg, rgba(255,176,0,.035) 0 1px, transparent 1px 3px);
+  --pastille-rayon: 0;
+}
+
+/* 14. Night Drive */
+[data-theme="night-drive"] {
+  --fond: #170a2b; --carte-fond: #22103d; --carte-bord: #47246f; --carte-rayon: 6px;
+  --texte: #f7eaff; --doux: #bfa3d9; --champ-focus: #ff6fcb;
+  --champ-fond: #1a0c31; --champ-bord: #47246f; --champ-rayon: 6px;
+  --btn-fond: #1a0c31; --btn-bord: #47246f; --btn-rayon: 6px; --btn-survol-bord: #ff6fcb;
+  --pri-fond: linear-gradient(90deg, #c2258f, #c2410c); --pri-bord: transparent; --pri-texte: #ffffff;
+  --ok: #4fe3c1; --attente: #ffc857; --erreur: #ff7d8c; --off: #8b74a6;
+  --police: Bahnschrift, 'DIN Alternate', 'Segoe UI', system-ui, sans-serif;
+}
+[data-theme="night-drive"] .deco i:nth-child(1) { display: block; left: 50%; bottom: -150px; width: 420px; height: 420px; margin-left: -210px; border-radius: 50%; opacity: .34; background: repeating-linear-gradient(180deg, transparent 0 13px, #170a2b 13px 19px), linear-gradient(180deg, #ffb13d, #ff3d9a); }
+[data-theme="night-drive"] .deco i:nth-child(2) { display: block; left: 0; right: 0; bottom: 0; height: 90px; background: repeating-linear-gradient(90deg, rgba(255,111,203,.20) 0 1px, transparent 1px 64px), linear-gradient(#170a2b, #2b0f4a); }
+
+/* 15. Nordic Night */
+[data-theme="nordic-night"] {
+  --fond: #262b35; --carte-fond: #303744; --carte-bord: #465062; --carte-rayon: 8px;
+  --texte: #e9edf3; --doux: #b2bccb; --champ-focus: #8fc7dc;
+  --champ-fond: #282e39; --champ-bord: #465062; --champ-rayon: 8px;
+  --btn-fond: #282e39; --btn-bord: #465062; --btn-rayon: 8px; --btn-survol-bord: #8fc7dc;
+  --pri-fond: #3f7690; --pri-bord: #8fc7dc; --pri-texte: #ffffff;
+  --ok: #a3cf95; --attente: #ebcb8b; --erreur: #e5939b; --off: #8491a5;
+  --police: Inter, 'Segoe UI', system-ui, sans-serif;
+}
+
+/* 16. Burgundy Velvet */
+[data-theme="burgundy"] {
+  --fond: #1c0a12; --carte-fond: #2a101b; --carte-bord: #4b2031; --carte-rayon: 14px;
+  --texte: #fbe9ee; --doux: #cfa3b1; --champ-focus: #f0a3b6;
+  --champ-fond: #210c15; --champ-bord: #4b2031; --champ-rayon: 12px;
+  --btn-fond: #210c15; --btn-bord: #4b2031; --btn-rayon: 12px; --btn-survol-bord: #f0a3b6;
+  --pri-fond: #a02648; --pri-bord: #f0a3b6; --pri-texte: #ffffff;
+  --ok: #8fd3a4; --attente: #f2c46d; --erreur: #ff8b8b; --off: #92717d;
+  --police: Corbel, Candara, 'Segoe UI', system-ui, sans-serif;
+  --police-titre: Georgia, 'Noto Serif', serif;
+  --taille: 15px;
+}
+
+/* 17. Midnight Gold */
+[data-theme="midnight-gold"] {
+  --fond: #0b0f1e; --carte-fond: #121830; --carte-bord: #2b3557; --carte-rayon: 4px;
+  --texte: #f3efe2; --doux: #aab0c8; --champ-focus: #e2b857;
+  --champ-fond: #0d1226; --champ-bord: #2b3557; --champ-rayon: 4px;
+  --btn-fond: #0d1226; --btn-bord: #2b3557; --btn-rayon: 4px; --btn-survol-bord: #e2b857;
+  --pri-fond: linear-gradient(135deg, #e9c66b, #c8952f); --pri-bord: transparent; --pri-texte: #17120a;
+  --ok: #6fcf97; --attente: #f2b134; --erreur: #f2837b; --off: #707a9a;
+  --police: Inter, 'Segoe UI', system-ui, sans-serif;
+  --police-titre: Constantia, Georgia, 'Noto Serif', serif;
+}
+
+/* 18. Blueprint */
+[data-theme="blueprint"] {
+  --fond: #0d3160; --carte-fond: #123c73; --carte-bord: #4b79b4; --carte-rayon: 0px;
+  --texte: #f0f7ff; --doux: #bcd6f3; --champ-focus: #9fd4ff;
+  --champ-fond: #0e3465; --champ-bord: #4b79b4; --champ-rayon: 0px;
+  --btn-fond: #0e3465; --btn-bord: #4b79b4; --btn-rayon: 0px; --btn-survol-bord: #9fd4ff;
+  --pri-fond: #e8f4ff; --pri-bord: #9fd4ff; --pri-texte: #0d3160;
+  --ok: #8ff0c4; --attente: #ffd980; --erreur: #ffb3a8; --off: #8fb0d6;
+  --police: Bahnschrift, 'DIN Alternate', 'Segoe UI', system-ui, sans-serif;
+  --taille: 15px;
+  --danger-texte: #ffc2ba;
+  --succes-texte: #8ff0c4;
+  --info-texte: #aee0ff;
+  --violet-texte: #dcc8ff;
+  --fond-image: linear-gradient(rgba(255,255,255,.07) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,.07) 1px, transparent 1px);
+  --pastille-rayon: 0;
+}
+body[data-theme="blueprint"], .theme-tuile[data-theme="blueprint"] { background-size: 24px 24px; }
+
+/* 19. Aurora */
+[data-theme="aurora"] {
+  --fond: #07121a; --carte-fond: #0d1d27; --carte-bord: #1f3b48; --carte-rayon: 18px;
+  --texte: #e6f6f4; --doux: #9dbcc2; --champ-focus: #7cf5c4;
+  --champ-fond: #091720; --champ-bord: #1f3b48; --champ-rayon: 12px;
+  --btn-fond: #091720; --btn-bord: #1f3b48; --btn-rayon: 12px; --btn-survol-bord: #7cf5c4;
+  --pri-fond: linear-gradient(90deg, #0e7a5f, #5b3fb5); --pri-bord: transparent; --pri-texte: #ffffff;
+  --ok: #7cf5c4; --attente: #f6d36b; --erreur: #ff8f9c; --off: #6d8890;
+  --police: Inter, 'Segoe UI', system-ui, sans-serif;
+  --fond-image: radial-gradient(70% 45% at 20% 0%, rgba(80,240,180,.20), transparent 70%), radial-gradient(70% 50% at 85% 5%, rgba(140,90,255,.22), transparent 70%);
+}
+
+/* 20. Arcade */
+[data-theme="arcade"] {
+  --fond: #12122b; --carte-fond: #1c1c42; --carte-bord: #5252a8; --carte-rayon: 0px;
+  --texte: #fdfcff; --doux: #b9b8e0; --champ-focus: #ffe14d;
+  --champ-fond: #151534; --champ-bord: #5252a8; --champ-rayon: 0px;
+  --btn-fond: #151534; --btn-bord: #5252a8; --btn-rayon: 0px; --btn-survol-bord: #ffe14d;
+  --pri-fond: #ffe14d; --pri-bord: #ffe14d; --pri-texte: #1a1636;
+  --ok: #55e88f; --attente: #ffb84d; --erreur: #ff7592; --off: #7e7db5;
+  --police: 'Lucida Console', 'Cascadia Mono', 'DejaVu Sans Mono', monospace;
+  --taille: 13px;
+  --carte-ombre: 4px 4px 0 #07071a;
+  --pri-ombre: 3px 3px 0 #b3245c;
+  --pastille-rayon: 0;
+}
+
+/* 21. Dark Roast */
+[data-theme="dark-roast"] {
+  --fond: #1d1612; --carte-fond: #2a201a; --carte-bord: #47372d; --carte-rayon: 12px;
+  --texte: #f4e8dc; --doux: #c4ad99; --champ-focus: #dfa970;
+  --champ-fond: #211914; --champ-bord: #47372d; --champ-rayon: 12px;
+  --btn-fond: #211914; --btn-bord: #47372d; --btn-rayon: 12px; --btn-survol-bord: #dfa970;
+  --pri-fond: #8a5226; --pri-bord: #dfa970; --pri-texte: #ffffff;
+  --ok: #a8c686; --attente: #eebc5f; --erreur: #ee8c78; --off: #8c7a6c;
+  --police: Corbel, Candara, 'Segoe UI', system-ui, sans-serif;
+  --police-titre: Constantia, Georgia, 'Noto Serif', serif;
+  --taille: 15px;
+}
+
+/* 22. Cockpit */
+[data-theme="cockpit"] {
+  --fond: #10161a; --carte-fond: #182126; --carte-bord: #33434b; --carte-rayon: 2px;
+  --texte: #e8eef0; --doux: #a3b4bb; --champ-focus: #ffab3d;
+  --champ-fond: #121a1e; --champ-bord: #33434b; --champ-rayon: 2px;
+  --btn-fond: #121a1e; --btn-bord: #33434b; --btn-rayon: 2px; --btn-survol-bord: #ffab3d;
+  --pri-fond: #ffab3d; --pri-bord: #ffab3d; --pri-texte: #16100a;
+  --ok: #58d68d; --attente: #ffd23f; --erreur: #ff7566; --off: #728189;
+  --police: Bahnschrift, 'DIN Alternate', 'Segoe UI', system-ui, sans-serif;
+  --taille: 15px;
+  --h2-pad: 0 0 6px;
+  --h2-bord: 1px solid #33434b;
+}
+
+/* 23. High Contrast */
+[data-theme="high-contrast"] {
+  --fond: #000000; --carte-fond: #000000; --carte-bord: #ffffff; --carte-rayon: 4px;
+  --texte: #ffffff; --doux: #e0e0e0; --champ-focus: #ffe600;
+  --champ-fond: #000000; --champ-bord: #ffffff; --champ-rayon: 4px;
+  --btn-fond: #000000; --btn-bord: #ffffff; --btn-rayon: 4px; --btn-survol-bord: #ffe600;
+  --pri-fond: #ffe600; --pri-bord: #ffe600; --pri-texte: #000000;
+  --ok: #3dff8b; --attente: #ffe600; --erreur: #ff9b9b; --off: #cccccc;
+  --police: Inter, 'Segoe UI', system-ui, sans-serif;
+  --taille: 15.5px;
+  --danger-texte: #ffb0b0;
+  --succes-texte: #3dff8b;
+  --info-texte: #7ad7ff;
+  --violet-texte: #e0b8ff;
+}
+
+/* 24. Daylight */
+[data-theme="daylight"] {
+  --fond: #f1f3f5; --carte-fond: #ffffff; --carte-bord: #d5dade; --carte-rayon: 8px;
+  --texte: #1c2126; --doux: #56616b; --champ-focus: #0b63bd;
+  --champ-fond: #f8f9fa; --champ-bord: #d5dade; --champ-rayon: 8px;
+  --btn-fond: #ffffff; --btn-bord: #d5dade; --btn-rayon: 8px; --btn-survol-bord: #0b63bd;
+  --pri-fond: #0b63bd; --pri-bord: #0b63bd; --pri-texte: #ffffff;
+  --ok: #0f766e; --attente: #b45309; --erreur: #be123c; --off: #64748b;
+  --police: Inter, 'Segoe UI', system-ui, sans-serif;
+}
+
+/* 25. Newsprint */
+[data-theme="newsprint"] {
+  --fond: #eeeeea; --carte-fond: #fbfbf9; --carte-bord: #1f1f1d; --carte-rayon: 0px;
+  --texte: #171716; --doux: #55554f; --champ-focus: #a3211a;
+  --champ-fond: #f4f4f1; --champ-bord: #1f1f1d; --champ-rayon: 0px;
+  --btn-fond: #fbfbf9; --btn-bord: #1f1f1d; --btn-rayon: 0px; --btn-survol-bord: #a3211a;
+  --pri-fond: #171716; --pri-bord: #a3211a; --pri-texte: #ffffff;
+  --ok: #0f766e; --attente: #b45309; --erreur: #be123c; --off: #64748b;
+  --police: Georgia, 'Noto Serif', serif;
+  --taille: 15px;
+  --h2-pad: 0 0 6px;
+  --h2-bord: 3px double #1f1f1d;
+  --pastille-rayon: 0;
+}
+
+/* 26. Mint */
+[data-theme="mint"] {
+  --fond: #e9f5ef; --carte-fond: #ffffff; --carte-bord: #c3ddd0; --carte-rayon: 16px;
+  --texte: #12332a; --doux: #4a6b5f; --champ-focus: #0b7350;
+  --champ-fond: #f4faf7; --champ-bord: #c3ddd0; --champ-rayon: 12px;
+  --btn-fond: #ffffff; --btn-bord: #c3ddd0; --btn-rayon: 12px; --btn-survol-bord: #0b7350;
+  --pri-fond: #0b7350; --pri-bord: #0b7350; --pri-texte: #ffffff;
+  --ok: #0b7350; --attente: #a8570a; --erreur: #c02a45; --off: #6b8a7e;
+  --police: Corbel, Candara, 'Segoe UI', system-ui, sans-serif;
+  --taille: 15px;
+}
+
+/* 27. Sakura */
+[data-theme="sakura"] {
+  --fond: #fbeff3; --carte-fond: #fffafb; --carte-bord: #edcdd8; --carte-rayon: 20px;
+  --texte: #43202e; --doux: #82566a; --champ-focus: #ab2b5b;
+  --champ-fond: #fdf4f7; --champ-bord: #edcdd8; --champ-rayon: 12px;
+  --btn-fond: #fffafb; --btn-bord: #edcdd8; --btn-rayon: 12px; --btn-survol-bord: #ab2b5b;
+  --pri-fond: #ab2b5b; --pri-bord: #ab2b5b; --pri-texte: #ffffff;
+  --ok: #2c7a5a; --attente: #a4560f; --erreur: #b3203a; --off: #9a7584;
+  --police: 'Trebuchet MS', 'Segoe UI', system-ui, sans-serif;
+}
+[data-theme="sakura"] .deco i:nth-child(1) { display: block; right: 3%; top: 12%; width: 34px; height: 34px; border-radius: 60% 0 60% 60%; transform: rotate(18deg); background: rgba(224,110,150,.28); }
+[data-theme="sakura"] .deco i:nth-child(2) { display: block; right: 9%; bottom: 9%; width: 22px; height: 22px; border-radius: 60% 0 60% 60%; transform: rotate(-40deg); background: rgba(224,110,150,.24); }
+[data-theme="sakura"] .deco i:nth-child(3) { display: block; left: 2%; bottom: 22%; width: 18px; height: 18px; border-radius: 60% 0 60% 60%; transform: rotate(75deg); background: rgba(224,110,150,.22); }
+
+/* 28. Dune */
+[data-theme="dune"] {
+  --fond: #efe2cf; --carte-fond: #fbf4e9; --carte-bord: #d8c2a3; --carte-rayon: 10px;
+  --texte: #3b2a1a; --doux: #74593f; --champ-focus: #96450f;
+  --champ-fond: #f6ecdd; --champ-bord: #d8c2a3; --champ-rayon: 10px;
+  --btn-fond: #fbf4e9; --btn-bord: #d8c2a3; --btn-rayon: 10px; --btn-survol-bord: #96450f;
+  --pri-fond: #96450f; --pri-bord: #96450f; --pri-texte: #ffffff;
+  --ok: #4b6f23; --attente: #94520a; --erreur: #b02a1e; --off: #8d7860;
+  --police: Corbel, Candara, 'Segoe UI', system-ui, sans-serif;
+  --police-titre: Constantia, Georgia, 'Noto Serif', serif;
+  --taille: 15px;
+  --fond-image: radial-gradient(140% 60% at 20% 110%, rgba(190,130,70,.28), transparent 60%);
+}
+
+/* 29. Lavender Field */
+[data-theme="lavender"] {
+  --fond: #efecf9; --carte-fond: #ffffff; --carte-bord: #d3cbec; --carte-rayon: 14px;
+  --texte: #2a2147; --doux: #625886; --champ-focus: #6236b8;
+  --champ-fond: #f7f5fd; --champ-bord: #d3cbec; --champ-rayon: 12px;
+  --btn-fond: #ffffff; --btn-bord: #d3cbec; --btn-rayon: 12px; --btn-survol-bord: #6236b8;
+  --pri-fond: linear-gradient(135deg, #6a3fc4, #4b3bb0); --pri-bord: transparent; --pri-texte: #ffffff;
+  --ok: #16755d; --attente: #9a540c; --erreur: #b8224a; --off: #7f769c;
+  --police: Inter, 'Segoe UI', system-ui, sans-serif;
+}
+
+/* 30. Clear Sky */
+[data-theme="clear-sky"] {
+  --fond: #dfeefa; --carte-fond: #ffffff; --carte-bord: #bdd8ec; --carte-rayon: 22px;
+  --texte: #0f2f47; --doux: #456a85; --champ-focus: #0a62a0;
+  --champ-fond: #f3f9fe; --champ-bord: #bdd8ec; --champ-rayon: 12px;
+  --btn-fond: #ffffff; --btn-bord: #bdd8ec; --btn-rayon: 12px; --btn-survol-bord: #0a62a0;
+  --pri-fond: #0a62a0; --pri-bord: #0a62a0; --pri-texte: #ffffff;
+  --ok: #0f766e; --attente: #a3560a; --erreur: #bd2440; --off: #6b8ba3;
+  --police: Inter, 'Segoe UI', system-ui, sans-serif;
+  --fond-image: linear-gradient(180deg, #c9e4f8, #eef7fd 60%);
+}
+[data-theme="clear-sky"] .deco i:nth-child(1) { display: block; right: -40px; top: 40px; width: 260px; height: 74px; border-radius: 60px; background: rgba(255,255,255,.7); }
+[data-theme="clear-sky"] .deco i:nth-child(2) { display: block; right: 70px; top: 10px; width: 120px; height: 90px; border-radius: 60px; background: rgba(255,255,255,.7); }
+
+/* 31. Citrus */
+[data-theme="citrus"] {
+  --fond: #f7f8dc; --carte-fond: #fffff6; --carte-bord: #d9dea2; --carte-rayon: 12px;
+  --texte: #2c300f; --doux: #61672f; --champ-focus: #566b00;
+  --champ-fond: #fbfceb; --champ-bord: #d9dea2; --champ-rayon: 12px;
+  --btn-fond: #fffff6; --btn-bord: #d9dea2; --btn-rayon: 12px; --btn-survol-bord: #566b00;
+  --pri-fond: #566b00; --pri-bord: #566b00; --pri-texte: #ffffff;
+  --ok: #3f7510; --attente: #a04f00; --erreur: #b3261e; --off: #868b5c;
+  --police: 'Trebuchet MS', 'Segoe UI', system-ui, sans-serif;
+}
+
+/* 32. Retro Desktop */
+[data-theme="retro-desktop"] {
+  --fond: #78b7b7; --carte-fond: #c6c6c6; --carte-bord: #7b7b7b; --carte-rayon: 0px;
+  --texte: #000000; --doux: #2f2f2f; --champ-focus: #000080;
+  --champ-fond: #ffffff; --champ-bord: #7b7b7b; --champ-rayon: 0px;
+  --btn-fond: #c6c6c6; --btn-bord: #4d4d4d; --btn-rayon: 0px; --btn-survol-bord: #000080;
+  --pri-fond: #000080; --pri-bord: #000080; --pri-texte: #ffffff;
+  --ok: #005f2e; --attente: #7a3e00; --erreur: #a00000; --off: #5c5c5c;
+  --police: Tahoma, 'Segoe UI', 'DejaVu Sans', sans-serif;
+  --taille: 13px;
+  --carte-ombre: inset 1px 1px 0 #ffffff, inset -1px -1px 0 #4d4d4d;
+  --h2-marge: -14px -14px 12px;
+  --h2-pad: 4px 10px;
+  --h2-fond: linear-gradient(90deg, #000080, #2a6fb8);
+  --h2-texte: #ffffff;
+  --pastille-rayon: 0;
+  --alerte-texte: #5c2e00;
+  --alerte-vif: #5c2e00;
+  --danger-texte: #8b0000;
+  --danger-doux: #8b0000;
+  --succes-texte: #00451f;
+  --info-texte: #00407a;
+  --violet-texte: #4b0a78;
+}
+[data-theme="retro-desktop"] button { box-shadow: inset 1px 1px 0 #ffffff; }
+
+/* 33. High Contrast (light) */
+[data-theme="high-contrast-light"] {
+  --fond: #ffffff; --carte-fond: #ffffff; --carte-bord: #000000; --carte-rayon: 4px;
+  --texte: #000000; --doux: #262626; --champ-focus: #0000c8;
+  --champ-fond: #ffffff; --champ-bord: #000000; --champ-rayon: 4px;
+  --btn-fond: #ffffff; --btn-bord: #000000; --btn-rayon: 4px; --btn-survol-bord: #0000c8;
+  --pri-fond: #000000; --pri-bord: #0000c8; --pri-texte: #ffffff;
+  --ok: #00552b; --attente: #6b3400; --erreur: #a80000; --off: #404040;
+  --police: Inter, 'Segoe UI', system-ui, sans-serif;
+  --taille: 15.5px;
+}

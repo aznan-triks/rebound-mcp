@@ -361,20 +361,28 @@ pub async fn poll_background_alerts(lang: &str) -> (usize, Vec<BackgroundAlert>)
     });
     let mut pending_total = 0usize;
     let mut alerts = Vec::new();
-    for inst in running {
+    // Asked together: one after the other, ten projects kept the program busy for a good part of the five seconds.
+    let answers = futures_util::future::join_all(running.iter().map(|inst| async move {
+        tokio::join!(
+            admin_get_json(client, inst, "/api/scene?depuis=999999999&arbre=0"),
+            admin_get_json(client, inst, "/api/dashboard")
+        )
+    }))
+    .await;
+    for (inst, (scene, dash)) in running.iter().zip(answers) {
         let proj = Path::new(&inst.project)
             .file_name()
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty())
             .unwrap_or("rebound-mcp");
-        if let Some(scene) = admin_get_json(client, &inst, "/api/scene?depuis=999999999&arbre=0").await {
+        if let Some(scene) = scene {
             let pending = access_alerts(proj, inst.port, &scene, lang);
             pending_total += pending.len();
             if ask_notifs_enabled {
                 alerts.extend(pending);
             }
         }
-        if let Some(dash) = admin_get_json(client, &inst, "/api/dashboard").await {
+        if let Some(dash) = dash {
             alerts.extend(dashboard_alerts(proj, inst.port, &dash, idle_alert_min, lang));
         }
     }
@@ -467,10 +475,12 @@ where
     F: Fn(NativeUiCommand) + Send + Sync + 'static,
 {
     *native_ui_slot().lock().unwrap() = Some(Arc::new(handler));
+    set_window_stage(WindowStage::Open);
 }
 
 pub fn clear_native_ui_handler() {
     *native_ui_slot().lock().unwrap() = None;
+    set_window_stage(WindowStage::Closing);
 }
 
 pub fn notify_native_ui(cmd: NativeUiCommand) -> bool {
